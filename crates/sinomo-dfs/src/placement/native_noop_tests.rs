@@ -1763,9 +1763,52 @@ async fn native_routed_noop_revalidates_live_permit_without_namespace_journal_ch
         matches!(rejected.result, crate::DfsNamespaceResult::Rejected { .. }),
         "an old no-op reply cannot authorize through a currently held real consistency permit"
     );
+    let mut page = case.job.clone();
+    page.state = DfsPlacementReconciliationState::Scanning;
+    page.path = object.path.clone();
+    page.scope = DfsPlacementScope::SelfOnly;
+    // Without a certified assignment the page must route even this no-op.
+    let proof = PlacementPageAuthority {
+        config: config.clone(),
+        shards: Vec::new(),
+        compares: Vec::new(),
+    };
+    let before_retry = page.clone();
+    let error = case
+        .service
+        .advance_placement_reconciliation_page_async(
+            &config,
+            &mut page,
+            1,
+            Some(&proof),
+            Instant::now(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("permit"), "{error}");
+    assert_eq!(
+        page, before_retry,
+        "the failed object is still ahead of the cursor"
+    );
     case.service
         .release_placement_authority_permit(&mut permit)
         .unwrap();
+    case.service
+        .advance_placement_reconciliation_page_async(
+            &config,
+            &mut page,
+            1,
+            Some(&proof),
+            Instant::now(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (page.scanned_object_count, page.matched_object_count),
+        (1, 1)
+    );
     assert_eq!(case.node_store().journal_last_sequence().unwrap(), before);
     case.close();
 }

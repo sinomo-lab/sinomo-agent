@@ -174,6 +174,9 @@ pub(crate) fn receipt_recorded_alone_refusal(
     let Some(receipt) = sole_receipt_effect(&payload.metadata_effects) else {
         return Some("the change publishes more than a content receipt");
     };
+    if crate::single_round::receipt_is_planned(receipt) {
+        return Some("a planned holder has not confirmed this receipt");
+    }
     if receipt.receipt.file_system_id != payload.file_system_id {
         return Some("the receipt names another filesystem");
     }
