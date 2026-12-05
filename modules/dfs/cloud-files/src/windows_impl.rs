@@ -252,12 +252,18 @@ fn writable_worker_ready(status: &CloudFilesLocalChangeSyncStatus) -> bool {
     status.mode == CloudFilesLocalChangeSyncMode::Active
 }
 
-fn after_durable_materialization_intent<T, E>(
+fn run_materialization_page<T, E>(
     persist_intent: impl FnOnce() -> Result<(), E>,
     effect: impl FnOnce() -> T,
+    wake_audit: impl FnOnce(),
 ) -> Result<T, E> {
     persist_intent()?;
-    Ok(effect())
+    let result = effect();
+    // The background audit uses the same mounted DFS client as this page.
+    // Wake it after the foreground transfer and page-lease release, including
+    // a failed transfer whose durable intent still needs reconciliation.
+    wake_audit();
+    Ok(result)
 }
 
 #[derive(Clone, Debug)]
@@ -4582,19 +4588,9 @@ unsafe extern "system" fn fetch_placeholders_callback(
         };
         return;
     }
-    let page_state = match after_durable_materialization_intent(
-        || {
-            windows_adapter::record_materialization_audit_intent(
-                &provider.materialization_audit_intents,
-                &path,
-            )?;
-            provider.writable_worker_wake.signal_materialization();
-            Ok::<(), String>(())
-        },
-        || provider.begin_placeholder_page(&path),
-    ) {
-        Ok(Ok(state)) => state,
-        Ok(Err(status)) => {
+    let page_state = match provider.begin_placeholder_page(&path) {
+        Ok(state) => state,
+        Err(status) => {
             let _ = unsafe {
                 transfer_placeholders(
                     info,
@@ -4606,42 +4602,62 @@ unsafe extern "system" fn fetch_placeholders_callback(
             };
             return;
         }
-        Err(detail) => {
-            host_log(&format!(
-                "Cloud Files materialization audit intent was not durable for `{path}`: {detail}"
-            ));
+    };
+    if let Err(detail) = run_materialization_page(
+        || {
+            windows_adapter::record_materialization_audit_intent(
+                &provider.materialization_audit_intents,
+                &path,
+            )
+        },
+        || unsafe { fetch_placeholder_page(info, &request, &path, &page_state) },
+        || provider.writable_worker_wake.signal_materialization(),
+    ) {
+        provider.finish_placeholder_page(&path, None, page_state.entries_processed, false);
+        host_log(&format!(
+            "Cloud Files materialization audit intent was not durable for `{path}`: {detail}"
+        ));
+        let _ = unsafe {
+            transfer_placeholders(
+                info,
+                Vec::new(),
+                0,
+                CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE,
+                STATUS_CLOUD_FILE_UNSUCCESSFUL,
+            )
+        };
+    }
+}
+
+unsafe fn fetch_placeholder_page(
+    info: &CF_CALLBACK_INFO,
+    request: &CloudFilesCallbackRequest<'_>,
+    path: &str,
+    page_state: &CloudFilesPlaceholderPageState,
+) {
+    let provider = request.provider;
+    let (placeholders, next_cursor) = match provider.placeholder_payload_page(
+        path,
+        page_state.cursor.as_ref(),
+        info.RequestKey,
+    ) {
+        Ok(page) => page,
+        Err(status) => {
+            provider.finish_placeholder_page(path, None, page_state.entries_processed, false);
             let _ = unsafe {
                 transfer_placeholders(
                     info,
                     Vec::new(),
                     0,
                     CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE,
-                    STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                    status,
                 )
             };
             return;
         }
     };
-    let (placeholders, next_cursor) =
-        match provider.placeholder_payload_page(&path, page_state.cursor.as_ref(), info.RequestKey)
-        {
-            Ok(page) => page,
-            Err(status) => {
-                provider.finish_placeholder_page(&path, None, page_state.entries_processed, false);
-                let _ = unsafe {
-                    transfer_placeholders(
-                        info,
-                        Vec::new(),
-                        0,
-                        CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE,
-                        status,
-                    )
-                };
-                return;
-            }
-        };
     if request.is_cancelled() {
-        provider.finish_placeholder_page(&path, None, page_state.entries_processed, false);
+        provider.finish_placeholder_page(path, None, page_state.entries_processed, false);
         let _ = unsafe {
             transfer_placeholders(
                 info,
@@ -4673,13 +4689,13 @@ unsafe extern "system" fn fetch_placeholders_callback(
             "Cloud Files placeholder page was not committed for `{path}`: {}",
             page_outcome.detail()
         ));
-        provider.finish_placeholder_page(&path, None, page_state.entries_processed, false);
+        provider.finish_placeholder_page(path, None, page_state.entries_processed, false);
         return;
     }
     let next_entries_processed = page_state
         .entries_processed
         .saturating_add(page_outcome.entries_processed);
-    provider.finish_placeholder_page(&path, next_cursor, next_entries_processed, true);
+    provider.finish_placeholder_page(path, next_cursor, next_entries_processed, true);
 }
 
 fn placeholder_page_transfer_plan(
@@ -8476,9 +8492,9 @@ mod tests {
     }
 
     #[test]
-    fn materialization_intent_precedes_effect_and_failure_skips_effect() {
+    fn materialization_persists_intent_before_the_page_and_wakes_the_audit_afterward() {
         let order = std::cell::RefCell::new(Vec::new());
-        let succeeded = after_durable_materialization_intent(
+        let succeeded = run_materialization_page(
             || {
                 order.borrow_mut().push("durable-intent");
                 Ok::<(), &'static str>(())
@@ -8487,20 +8503,22 @@ mod tests {
                 order.borrow_mut().push("placeholder-effect");
                 7
             },
+            || order.borrow_mut().push("audit-wake"),
         );
         assert_eq!(succeeded, Ok(7));
         assert_eq!(
             order.into_inner(),
-            vec!["durable-intent", "placeholder-effect"]
+            vec!["durable-intent", "placeholder-effect", "audit-wake"]
         );
 
         let effect_called = std::cell::Cell::new(false);
-        let failed = after_durable_materialization_intent(
+        let failed = run_materialization_page(
             || Err::<(), _>("persist-failed"),
             || {
                 effect_called.set(true);
                 9
             },
+            || panic!("no durable audit intent to wake"),
         );
         assert_eq!(failed, Err("persist-failed"));
         assert!(!effect_called.get());
