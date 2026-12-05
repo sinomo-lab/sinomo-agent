@@ -5402,9 +5402,11 @@ impl WorkerLifecycleEmitter {
 fn worker_lifecycle_emission_due(
     previous_status: Option<&CloudFilesLocalChangeSyncStatus>,
     status: &CloudFilesLocalChangeSyncStatus,
+    phase_changed: bool,
     elapsed_since_previous: Option<Duration>,
 ) -> bool {
-    previous_status != Some(status)
+    phase_changed
+        || previous_status != Some(status)
         || elapsed_since_previous
             .is_none_or(|elapsed| elapsed >= WORKER_LIFECYCLE_MIN_EMIT_INTERVAL)
 }
@@ -5475,6 +5477,7 @@ impl WindowsWritableWorkerHandle {
                 let progress_emitter = emitter;
                 let last_generation = AtomicU64::new(initial_generation);
                 let mut last_emitted_status = None;
+                let mut last_emitted_phase = None;
                 let mut last_lifecycle_emit = None;
                 let mut cursor_recovery_terminal_emitted = false;
                 let run_result = catch_unwind(AssertUnwindSafe(|| {
@@ -5520,21 +5523,18 @@ impl WindowsWritableWorkerHandle {
                         let ready = status.mode == CloudFilesLocalChangeSyncMode::Active;
                         last_generation.store(generation, Ordering::SeqCst);
                         let now = Instant::now();
+                        let phase = worker.ordinary_reconciliation_phase();
                         if worker_lifecycle_emission_due(
                             last_emitted_status.as_ref(),
                             &status,
+                            phase != last_emitted_phase,
                             last_lifecycle_emit
                                 .map(|emitted: Instant| now.saturating_duration_since(emitted)),
                         ) {
                             last_emitted_status = Some(status.clone());
+                            last_emitted_phase = phase;
                             last_lifecycle_emit = Some(now);
-                            progress_emitter.emit(
-                                status,
-                                true,
-                                ready,
-                                generation,
-                                worker.ordinary_reconciliation_phase(),
-                            );
+                            progress_emitter.emit(status, true, ready, generation, phase);
                         }
                         if ready {
                             let _ = progress_sender.try_send(generation);
@@ -6108,20 +6108,30 @@ mod tests {
         let active = CloudFilesLocalChangeSyncStatus::writable_active(0, 0, 0, 0);
         let changed = CloudFilesLocalChangeSyncStatus::writable_active(1, 0, 0, 0);
 
-        assert!(worker_lifecycle_emission_due(None, &active, None));
+        assert!(worker_lifecycle_emission_due(None, &active, false, None));
         assert!(!worker_lifecycle_emission_due(
             Some(&active),
             &active,
+            false,
             Some(WORKER_LIFECYCLE_MIN_EMIT_INTERVAL - Duration::from_millis(1)),
         ));
         assert!(worker_lifecycle_emission_due(
             Some(&active),
             &active,
+            false,
             Some(WORKER_LIFECYCLE_MIN_EMIT_INTERVAL),
         ));
         assert!(worker_lifecycle_emission_due(
             Some(&active),
             &changed,
+            false,
+            Some(Duration::ZERO),
+        ));
+        // A final audit pass may park indefinitely after this emission.
+        assert!(worker_lifecycle_emission_due(
+            Some(&active),
+            &active,
+            true,
             Some(Duration::ZERO),
         ));
     }
