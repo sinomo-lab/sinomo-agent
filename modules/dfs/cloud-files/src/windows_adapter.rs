@@ -3006,13 +3006,12 @@ fn find_data_alternate_name(data: &WIN32_FIND_DATAW) -> Result<Option<OsString>,
     Ok((length != 0).then(|| OsString::from_wide(&data.cAlternateFileName[..length])))
 }
 
-/// Enumerate only entries represented on disk. With a virtualization filter,
-/// FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY excludes projected-but-unmaterialized
-/// children and therefore cannot request provider population. Unsupported
-/// filtering is deliberately an error, never a fallback to ordinary listing.
-fn physical_directory_entries(path: &Path) -> Result<Vec<PhysicalDirectoryEntryName>, String> {
-    let pattern = path.join("*");
-    let pattern_wide = wide_path(&pattern);
+/// Probe only entries represented on disk. A normal lookup can call back into
+/// this provider for population while startup recovery still has it parked.
+fn first_physical_entry(
+    pattern: &Path,
+) -> Result<Option<(OwnedFindHandle, WIN32_FIND_DATAW)>, String> {
+    let pattern_wide = wide_path(pattern);
     let mut data = WIN32_FIND_DATAW::default();
     let find = match unsafe {
         FindFirstFileExW(
@@ -3031,14 +3030,21 @@ fn physical_directory_entries(path: &Path) -> Result<Vec<PhysicalDirectoryEntryN
             if error.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
                 || error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) =>
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         Err(error) => {
             return Err(format!(
-                "enumerate physical children of {} without population: {error}",
-                path.display()
+                "find physical entry {} without population: {error}",
+                pattern.display()
             ));
         }
+    };
+    Ok(Some((find, data)))
+}
+
+fn physical_directory_entries(path: &Path) -> Result<Vec<PhysicalDirectoryEntryName>, String> {
+    let Some((find, mut data)) = first_physical_entry(&path.join("*"))? else {
+        return Ok(Vec::new());
     };
     let mut children = Vec::new();
     loop {
@@ -4512,6 +4518,85 @@ impl<T: DfsMessageTransport> WindowsPlaceholderEffects<T> {
         Ok(true)
     }
 
+    fn create_remote_placeholder(&self, local: &Path, stat: dfs::DfsStat) -> Result<(), String> {
+        let parent = local
+            .parent()
+            .ok_or_else(|| format!("{} has no parent", local.display()))?;
+        let name = local
+            .file_name()
+            .ok_or_else(|| format!("{} has no name", local.display()))?;
+        let expected = self.identity(&stat);
+        let payload = PlaceholderPayload::new(
+            name.to_string_lossy().into_owned(),
+            expected.clone(),
+            stat,
+            PlaceholderCreateDisposition::CreateAbsent,
+        )
+        .map_err(|error| error.to_string())?;
+        self.check_cancelled()?;
+        self.suppress_local_path(local)?;
+        if let Err(error) = create_placeholders(parent, vec![payload]) {
+            // Population may have won the create. Only its exact clean result
+            // satisfies this operation.
+            if query_placeholder_state(local)? != Some((true, Some(expected))) {
+                return Err(error.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_remote_parent_directories(&self, local: &Path) -> Result<(), String> {
+        let parent = local
+            .parent()
+            .ok_or_else(|| format!("{} has no parent", local.display()))?;
+        let relative = parent.strip_prefix(&self.sync_root).map_err(|_| {
+            format!(
+                "placeholder parent {} is outside {}",
+                parent.display(),
+                self.sync_root.display()
+            )
+        })?;
+        let mut ancestor = PathBuf::new();
+        for component in relative.components() {
+            self.check_cancelled()?;
+            let Component::Normal(name) = component else {
+                return Err(format!("invalid placeholder parent {}", parent.display()));
+            };
+            if name.to_string_lossy().contains(['*', '?']) {
+                return Err(format!("invalid placeholder directory name {name:?}"));
+            }
+            ancestor.push(name);
+            let directory = self.sync_root.join(&ancestor);
+            let sifs_path = local_relative_to_sifs(&self.root_path, &ancestor)?;
+            if let Some((_find, data)) = first_physical_entry(&directory)? {
+                if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+                    || !matches!(query_placeholder_state(&directory)?, Some((true, Some(id)))
+                        if id.mount == self.mount_identity && id.root == self.root_path && id.path == sifs_path)
+                {
+                    return Err(format!(
+                        "placeholder parent {} is not an in-sync directory owned by this mount",
+                        directory.display()
+                    ));
+                }
+                continue;
+            }
+            // A feed entry can be the first local observation of a deep DFS
+            // path. Create only its missing ancestor chain, each with its own
+            // authoritative identity, before issuing the child CFAPI effect.
+            let stat = self.authoritative_stat(&sifs_path)?;
+            if cloud_files_object_projection(&stat.kind) != CloudFilesObjectProjection::Directory
+                || stat.path != sifs_path
+            {
+                return Err(format!(
+                    "DFS placeholder parent `{sifs_path}` resolved as {:?} at `{}`",
+                    stat.kind, stat.path
+                ));
+            }
+            self.create_remote_placeholder(&directory, stat)?;
+        }
+        Ok(())
+    }
+
     fn ensure_remote_placeholder(&self, path: &str, dehydrate_clean: bool) -> Result<(), String> {
         self.check_cancelled()?;
         let stat = self.authoritative_stat(path)?;
@@ -4529,30 +4614,8 @@ impl<T: DfsMessageTransport> WindowsPlaceholderEffects<T> {
         let local = self.local_path(path)?;
         let is_directory = projection == CloudFilesObjectProjection::Directory;
         if !local.exists() {
-            let parent = local
-                .parent()
-                .ok_or_else(|| format!("local placeholder {} has no parent", local.display()))?;
-            let name = local
-                .file_name()
-                .ok_or_else(|| format!("local placeholder {} has no name", local.display()))?
-                .to_string_lossy()
-                .into_owned();
-            self.suppress_local_path(&local)?;
-            create_placeholders(
-                parent,
-                vec![
-                    PlaceholderPayload::new(
-                        name,
-                        self.identity(&stat),
-                        stat,
-                        PlaceholderCreateDisposition::CreateAbsent,
-                    )
-                    .map_err(|error| error.to_string())?,
-                ],
-            )
-            .map(|_| ())
-            .map_err(|error| error.to_string())?;
-            return Ok(());
+            self.ensure_remote_parent_directories(&local)?;
+            return self.create_remote_placeholder(&local, stat);
         }
         let Some((in_sync, observed)) = query_placeholder_state(&local)? else {
             return Err(format!(
@@ -4713,18 +4776,7 @@ impl<T: DfsMessageTransport> WindowsPlaceholderEffects<T> {
                 source.display()
             ));
         }
-        let parent = destination.parent().ok_or_else(|| {
-            format!(
-                "remote rename destination {} has no parent",
-                destination.display()
-            )
-        })?;
-        if !parent.exists() {
-            return Err(format!(
-                "remote rename destination parent {} is absent",
-                parent.display()
-            ));
-        }
+        self.ensure_remote_parent_directories(&destination)?;
         self.suppress_local_path(&source)?;
         self.suppress_local_path(&destination)?;
         self.check_cancelled()?;
@@ -5906,6 +5958,85 @@ mod tests {
             policy: sinomo_runtime::core::DfsObjectPolicy::ReplicatedEventual,
             current_locations: Vec::new(),
         }
+    }
+
+    #[test]
+    fn deep_remote_upsert_creates_exact_directory_placeholders_before_the_file() {
+        use super::super::{
+            RecoveredRegistration, RegistrationJournal, prepare_registration_activation,
+            register_sync_root, unregister_journal_owned_registration,
+        };
+        use crate::local_change_queue::CloudFilesLocalChangeQueue;
+        use crate::protocol::CloudFilesMountRequest;
+        use dfs::test_support::DfsTestRuntime;
+
+        struct Registration(RegistrationJournal);
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                let _ = unregister_journal_owned_registration(&self.0);
+            }
+        }
+        let dir = WindowsFilesystemTestDir::new("deep-placeholder");
+        let ordinary = dir.path().join("user-folder");
+        fs::create_dir(&ordinary).unwrap();
+        let mut request = CloudFilesMountRequest::new(dir.path());
+        request.root_path = "/services".into();
+        request.read_only = false;
+        request.sync_local_changes = true;
+        let (runtime, nodes) = DfsTestRuntime::start_cluster("deep-placeholder", 1).unwrap();
+        let data = runtime.data_dir(&nodes[0]);
+        let (journal, _) =
+            prepare_registration_activation(&request, data, RecoveredRegistration::Fresh, false)
+                .unwrap();
+        register_sync_root(&request, &journal, false).unwrap();
+        let registration = Registration(journal);
+        let mount = dir.path().to_string_lossy().into_owned();
+        let queue = CloudFilesLocalChangeQueue::open(data, &mount, "/services").unwrap();
+        let path = "/services/channel/session/checkpoint.json";
+        let mut service = runtime.client(&nodes[0]).unwrap();
+        service
+            .posix_mkdir_all("/services/channel/session")
+            .unwrap();
+        service
+            .posix_write_file(
+                path,
+                b"checkpoint",
+                dfs::DfsWriteOptions::replicated_eventual(nodes.clone()),
+            )
+            .unwrap();
+        let effects = WindowsPlaceholderEffects::new(
+            Arc::new(Mutex::new(service)),
+            dir.path().into(),
+            "/services".into(),
+            Arc::default(),
+            Arc::default(),
+            queue.content_stager(),
+        );
+        let child = ordinary.join("subdir").join("file");
+        assert!(effects.ensure_remote_parent_directories(&child).is_err());
+        assert!(
+            first_physical_entry(&ordinary.join("subdir"))
+                .unwrap()
+                .is_none()
+        );
+        effects
+            .ensure_remote_placeholder(path, true)
+            .expect("apply nested file with absent local parents");
+        effects
+            .ensure_remote_placeholder(path, true)
+            .expect("replay the same effect");
+        for path in ["/services/channel", "/services/channel/session", path] {
+            let local = effects.local_path(path).unwrap();
+            let expected = effects.identity(&effects.authoritative_stat(path).unwrap());
+            assert_eq!(
+                query_placeholder_state(&local).unwrap(),
+                Some((true, Some(expected)))
+            );
+        }
+        drop(effects);
+        drop(queue);
+        drop(registration);
+        runtime.close().unwrap();
     }
 
     #[test]
