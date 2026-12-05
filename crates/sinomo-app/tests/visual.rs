@@ -2007,6 +2007,216 @@ fn capture_chat_composed() {
     }
 }
 
+/// Transcript layout captures: a channel whose replies name their speakers, with a notice and an
+/// error between turns, at the wide row layout and at a pane narrow enough for bubbles.
+#[test]
+#[ignore = "dev screenshot capture; run explicitly with --ignored --nocapture"]
+fn capture_chat_transcript_layout() {
+    use sinomo_app::theme::AppThemeMode;
+    use sinomo_app::ui::chat::ChatMessage;
+    use sui::{Event, Size, WindowEvent};
+
+    let dir = target_shots_dir();
+    std::fs::create_dir_all(&dir).expect("create shots dir");
+
+    for (mode, width, name) in [
+        (AppThemeMode::Dark, 1280.0, "chat-transcript-channel-dark"),
+        (AppThemeMode::Light, 1280.0, "chat-transcript-channel-light"),
+        (AppThemeMode::Dark, 900.0, "chat-transcript-channel-narrow"),
+    ] {
+        let (shared, _cleanup) = boot_with_visual_data_dir(Tab::Sinomo, name);
+        shared.borrow_mut().theme_mode = mode;
+        {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            let mut chat = shared.chat_mut();
+            chat.messages = vec![
+                ChatMessage::user("Is the release ready to publish?"),
+                ChatMessage::model(
+                    "main-agent: The changelog and the upgrade notes are complete. I asked \
+                     coding-agent to confirm the build before we tag it.",
+                )
+                .with_speaker("main-agent")
+                .with_created_unix(now - 6 * 60),
+                ChatMessage::model("main-agent: The docs link check also passes.")
+                    .with_speaker("main-agent")
+                    .with_created_unix(now - 5 * 60),
+                ChatMessage::model(
+                    "coding-agent: CI is green on all three targets and the installer smoke \
+                     test passed.",
+                )
+                .with_speaker("coding-agent")
+                .with_created_unix(now - 4 * 60),
+                ChatMessage::system_info("coding-agent left the channel"),
+                ChatMessage::user(
+                    "Good. Tag it, publish the notes, and tell me if anything in the rollout \
+                     needs attention while the first nodes upgrade tonight.",
+                ),
+                ChatMessage::system_error("Error: provider unavailable"),
+            ];
+            chat.stick_bottom = true;
+            chat.scroll = f32::MAX;
+        }
+        let runtime = build_runtime(shared).expect("build runtime");
+        let app = TestApp::from_runtime(runtime).expect("headless test app");
+        let window = app.main_window().expect("main window");
+        window
+            .dispatch_event_now(Event::Window(WindowEvent::Resized(Size::new(width, 720.0))))
+            .expect("size transcript layout window");
+        app.run_until_idle().expect("settle transcript layout");
+
+        let shot = window.capture_screenshot().expect("capture screenshot");
+        let path = dir.join(format!("sinomo-app-{name}.png"));
+        shot.write_png(&path).expect("write png");
+        println!("wrote {}", path.display());
+    }
+}
+
+/// Message captures: a reply written in Markdown with its actions under it, and the bar an
+/// earlier question shows beside its bubble while the pointer is over it.
+#[test]
+#[ignore = "dev screenshot capture; run explicitly with --ignored --nocapture"]
+fn capture_chat_message_actions() {
+    use sinomo_app::theme::AppThemeMode;
+    use sinomo_app::ui::chat::ChatMessage;
+    use sui::SemanticsRole;
+
+    let dir = target_shots_dir();
+    std::fs::create_dir_all(&dir).expect("create shots dir");
+    let question = "How should I roll the new placement policy out?";
+
+    for (mode, hover, name) in [
+        (AppThemeMode::Dark, false, "chat-message-actions-dark"),
+        (AppThemeMode::Light, false, "chat-message-actions-light"),
+        (AppThemeMode::Dark, true, "chat-message-actions-hover"),
+    ] {
+        let (shared, _cleanup) = boot_with_visual_data_dir(Tab::Sinomo, name);
+        shared.borrow_mut().theme_mode = mode;
+        {
+            let mut chat = shared.chat_mut();
+            chat.info.agent = "main-agent".to_string();
+            chat.messages = vec![
+                ChatMessage::user(question),
+                ChatMessage::model(
+                    "# Rollout plan\n\nStage the policy on one rack before the fleet takes it.\n\n\
+                     ## Before you start\n\n\
+                     - Confirm every node reports the same manifest generation, including the \
+                     ones that rejoined after last week's maintenance window.\n\
+                     - Pause rebalancing.\n\n\
+                     ### Apply\n\n\
+                     ```bash\nsinomo cluster policy apply --stage rack-a\nsinomo cluster policy status\n```\n\n\
+                     Watch the status until the stage reports **settled**.",
+                ),
+            ];
+            chat.stick_bottom = true;
+            chat.scroll = f32::MAX;
+        }
+        let runtime = build_runtime(shared).expect("build runtime");
+        let app = TestApp::from_runtime(runtime).expect("headless test app");
+        let window = app.main_window().expect("main window");
+        app.run_until_idle().expect("settle message actions");
+        if hover {
+            window
+                .get_by_role(SemanticsRole::ListItem)
+                .with_name(format!("You: {question}"))
+                .hover()
+                .expect("hover the question");
+            app.run_until_idle().expect("settle hovered row");
+        }
+
+        let shot = window.capture_screenshot().expect("capture screenshot");
+        let path = dir.join(format!("sinomo-app-{name}.png"));
+        shot.write_png(&path).expect("write png");
+        println!("wrote {}", path.display());
+    }
+}
+
+/// Running-turn captures: the activity row at the tail of a reply, a trace summary row with a
+/// call in flight, and the banner for a problem the turn reports. The activity pulse must move
+/// between two frames one step apart.
+#[test]
+#[ignore = "dev screenshot capture; run explicitly with --ignored --nocapture"]
+fn capture_chat_turn_progress() {
+    use sinomo_app::ui::chat::{ChatMessage, ChatToolActivity, ChatWorkTrace, ChatWorkTraceEntry};
+
+    let dir = target_shots_dir();
+    std::fs::create_dir_all(&dir).expect("create shots dir");
+    let call = |tool: &str, input: serde_json::Value, status: &str| ChatToolActivity {
+        step_index: 0,
+        call_id: Some(format!("progress-{tool}")),
+        tool: tool.to_string(),
+        input: input.to_string(),
+        status: status.to_string(),
+        ..ChatToolActivity::default()
+    };
+
+    for (name, reply, notice) in [
+        ("chat-turn-progress-thinking", "", "thinking…"),
+        (
+            "chat-turn-progress-tools",
+            "I am checking the manifests before I change anything.",
+            "tool call requested",
+        ),
+        (
+            "chat-turn-progress-problem",
+            "I am checking the manifests before I change anything.",
+            "session save failed: DFS services shard replay delayed",
+        ),
+    ] {
+        let (shared, _cleanup) = boot_with_visual_data_dir(Tab::Sinomo, name);
+        {
+            let mut chat = shared.chat_mut();
+            chat.info.agent = "main-agent".to_string();
+            chat.messages = vec![
+                ChatMessage::user("Audit the workspace manifests."),
+                ChatMessage::model(reply),
+            ];
+            if !reply.is_empty() {
+                chat.messages[1].work_trace = Some(ChatWorkTrace::from_entries(
+                    [
+                        call(
+                            "read_file",
+                            serde_json::json!({ "path": "Cargo.toml" }),
+                            "completed",
+                        ),
+                        ChatToolActivity {
+                            process_command: Some("cargo metadata --format-version 1".to_string()),
+                            elapsed_ms: Some(3_200),
+                            ..call(
+                                "exec_command",
+                                serde_json::json!({ "cmd": "cargo metadata" }),
+                                "running",
+                            )
+                        },
+                    ]
+                    .into_iter()
+                    .map(ChatWorkTraceEntry::Tool)
+                    .collect(),
+                ));
+            }
+            chat.streaming = true;
+            chat.notice = Some(notice.to_string());
+            chat.stick_bottom = true;
+            chat.scroll = f32::MAX;
+        }
+        let runtime = build_runtime(shared).expect("build runtime");
+        let app = TestApp::from_runtime(runtime).expect("headless test app");
+        let window = app.main_window().expect("main window");
+        app.run_until_idle().expect("settle turn progress layout");
+
+        let first = window.capture_screenshot().expect("capture screenshot");
+        window.advance_time(0.45).expect("advance one pulse step");
+        window.run_until_idle().expect("settle pulse step");
+        let second = window.capture_screenshot().expect("capture screenshot");
+        assert!(
+            pixel_diff(&first, &second) > 0,
+            "{name}: the activity pulse should move while the turn runs"
+        );
+        let path = dir.join(format!("sinomo-app-{name}.png"));
+        second.write_png(&path).expect("write png");
+        println!("wrote {}", path.display());
+    }
+}
+
 /// Deterministic capture for the runtime telemetry chrome: the context budget bar, model usage,
 /// active background-task counts, and the right-side activity rail.
 #[test]
