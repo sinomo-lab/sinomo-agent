@@ -4,7 +4,9 @@ use crate::{
 };
 use fs2::FileExt;
 use sinomo_core::local::SinomoDataDir;
-use sinomo_core::network::{DaemonRpcTimeouts, ObjectRpcRequest};
+use sinomo_core::network::{
+    ClusterObjectRpcOptions, DaemonRpcTimeouts, ObjectRpcCall, ObjectRpcRequest,
+};
 use sinomo_core::node::{ClusterId, NodeId};
 use sinomo_core::{
     ClusterMemberRole, ClusterMemberState, ClusterNodeAvailability, ClusterNodeRolloutStatus,
@@ -378,15 +380,7 @@ pub fn cluster_node_status_from_daemon_status(
 }
 
 pub fn probe_daemon_status(paths: &DaemonPaths, timeout: Duration) -> DaemonProbeStatus {
-    let status = read_daemon_status(paths).ok();
-    if let Some(status) = &status
-        && let Some(remote_status) = probe_daemon_status_at_address(&status.address, timeout)
-        && daemon_status_matches_probe(status, &remote_status)
-    {
-        return DaemonProbeStatus::Running(remote_status);
-    }
-
-    stale_daemon_lock_probe(paths, status)
+    probe_saved_daemon_status(paths, timeout, None)
 }
 
 pub fn probe_daemon_status_on_runtime(
@@ -394,10 +388,32 @@ pub fn probe_daemon_status_on_runtime(
     timeout: Duration,
     runtime: &tokio::runtime::Handle,
 ) -> DaemonProbeStatus {
+    probe_saved_daemon_status(paths, timeout, Some(runtime))
+}
+
+fn saved_status_request(paths: &DaemonPaths) -> Option<(SinomoDataDir, ObjectRpcCall)> {
+    // A status probe uses the identity of the installation being inspected.
+    let data_dir = SinomoDataDir::new(paths.root.parent()?);
+    let call = ObjectRpcCall::encode_value(DAEMON_STATUS_ROUTE, DAEMON_RPC_CATEGORY, ()).ok()?;
+    Some((data_dir, call))
+}
+
+fn probe_saved_daemon_status(
+    paths: &DaemonPaths,
+    timeout: Duration,
+    runtime: Option<&tokio::runtime::Handle>,
+) -> DaemonProbeStatus {
     let status = read_daemon_status(paths).ok();
     if let Some(status) = &status
-        && let Some(remote_status) =
-            probe_daemon_status_at_address_on_runtime(&status.address, timeout, runtime)
+        && let Some((data_dir, call)) = saved_status_request(paths)
+        && let Ok(remote_status) = crate::client::send_daemon_call_value_on_runtime(
+            data_dir,
+            &status.address,
+            None,
+            call,
+            timeout,
+            runtime,
+        )
         && daemon_status_matches_probe(status, &remote_status)
     {
         return DaemonProbeStatus::Running(remote_status);
@@ -430,9 +446,16 @@ pub async fn probe_daemon_status_with_timeouts_async(
         .await
         .unwrap_or(None);
     if let Some(status) = &status
-        && let Some(remote_status) =
-            probe_daemon_status_at_address_with_timeouts_async(&status.address, timeouts, runtime)
-                .await
+        && let Some((data_dir, call)) = saved_status_request(paths)
+        && let Ok(response) = crate::client::call_daemon_address_rpc_async(
+            data_dir,
+            &status.address,
+            call,
+            ClusterObjectRpcOptions::new(timeouts),
+            runtime,
+        )
+        .await
+        && let Ok(remote_status) = response.decode_body().await
         && daemon_status_matches_probe(status, &remote_status)
     {
         return DaemonProbeStatus::Running(remote_status);

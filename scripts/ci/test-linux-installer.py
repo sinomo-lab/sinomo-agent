@@ -58,7 +58,11 @@ def main():
             return result.stdout
 
         if mode == "gui":
+            # An external installer must probe the selected DATA even if the default is unusable.
+            (home / ".sinomo").touch()
+            del env["SINOMO_DATA_DIR"]
             run("install", [image, "--appimage-extract-and-run", "install", "--install-dir", setup, "--data-dir", data, "--no-dialogs"])
+            env["SINOMO_DATA_DIR"] = str(data)
         else:
             run("install", [payload / "sinomo", "install", "--install-dir", setup, "--data-dir", data])
         cli = data / "bin/sinomo"
