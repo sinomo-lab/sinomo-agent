@@ -202,8 +202,12 @@ fn mounted(status: &SifsMountRuntimeStatus, path: &str) -> Option<PathBuf> {
         return None;
     }
     match status.platform {
-        SifsMountPlatform::ExternalProvider if status.phase==SifsMountRuntimePhase::Connected && status.sync_local_changes && crate::backend::mounts::validate_connected_host_filesystem_provider_status_at(status,time::OffsetDateTime::now_utc()).is_ok() => {},
-        SifsMountPlatform::UnixFuse if status.phase==SifsMountRuntimePhase::Mounted => {}, _ => return None,
+        SifsMountPlatform::ExternalProvider
+            if status.phase == SifsMountRuntimePhase::Connected
+                && status.sync_local_changes
+                && crate::backend::mounts::validate_connected_host_filesystem_provider_status(status).is_ok() => {}
+        SifsMountPlatform::UnixFuse if status.phase == SifsMountRuntimePhase::Mounted => {}
+        _ => return None,
     }
     let root = status.root_path.trim_end_matches('/');
     let relative = path.strip_prefix(root)?.strip_prefix('/')?;

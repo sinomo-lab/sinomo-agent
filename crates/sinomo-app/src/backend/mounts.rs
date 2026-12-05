@@ -10,7 +10,6 @@ use sinomo_runtime::dfs::{
     SIFS_MOUNT_CONFIG_KEY, SIFS_MOUNT_STATUS_CONFIG_KEY, SIFS_MOUNT_STATUS_ROUTE, SifsMountConfig,
     SifsMountPlatform, SifsMountRuntimeStatus, SifsMountStatusRequest, SifsMountStatusResponse,
 };
-use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::backend::Backend;
 
@@ -172,8 +171,12 @@ fn validate_sifs_mount_status_on_platform(
     source: ConfigValueSource,
     platform: SifsMountPlatform,
 ) -> Result<(), String> {
+    // Older supervisors pass through unstamped provider events. Their explicit
+    // lifecycle phase still distinguishes them from the initial disabled value.
     if config.enabled
-        && (source == ConfigValueSource::Default || status.updated_at.trim().is_empty())
+        && (source == ConfigValueSource::Default
+            || (status.phase == sinomo_runtime::dfs::SifsMountRuntimePhase::Disabled
+                && status.updated_at.trim().is_empty()))
     {
         return Err(
             "the enabled mount has no observation from the local supervisor yet".to_string(),
@@ -225,15 +228,8 @@ fn validate_sifs_mount_status_on_platform(
     Ok(())
 }
 
-fn validate_connected_host_filesystem_provider_status(
+pub(crate) fn validate_connected_host_filesystem_provider_status(
     status: &SifsMountRuntimeStatus,
-) -> Result<(), String> {
-    validate_connected_host_filesystem_provider_status_at(status, OffsetDateTime::now_utc())
-}
-
-pub(crate) fn validate_connected_host_filesystem_provider_status_at(
-    status: &SifsMountRuntimeStatus,
-    now: OffsetDateTime,
 ) -> Result<(), String> {
     if !status.provider_registered || !status.provider_connected {
         return Err(
@@ -241,29 +237,10 @@ pub(crate) fn validate_connected_host_filesystem_provider_status_at(
                 .to_string(),
         );
     }
-    if !status.worker_alive
-        || !status.worker_ready
-        || status.worker_health_generation == 0
-        || status
-            .last_worker_heartbeat_at
-            .as_deref()
-            .is_none_or(|observed| observed.trim().is_empty())
-    {
+    if !status.worker_alive || !status.worker_ready || status.worker_health_generation == 0 {
         return Err(
-            "host-filesystem provider reported connected without a live, ready writeback worker heartbeat"
-                .to_string(),
+            "the connected provider has not reported a live, ready writeback worker".into(),
         );
-    }
-    let heartbeat = status
-        .last_worker_heartbeat_at
-        .as_deref()
-        .and_then(|observed| OffsetDateTime::parse(observed, &Rfc3339).ok())
-        .ok_or_else(|| "host-filesystem provider heartbeat is not valid RFC3339".to_string())?;
-    let heartbeat_age = now - heartbeat;
-    if heartbeat_age > Duration::seconds(5) || heartbeat_age < -Duration::seconds(1) {
-        return Err(format!(
-            "host-filesystem provider heartbeat is outside the live freshness window ({heartbeat_age})"
-        ));
     }
     if status.writeback_mode != sinomo_runtime::dfs::SifsMountWritebackMode::Active {
         return Err("host-filesystem provider writeback is not active".to_string());
@@ -622,17 +599,19 @@ mod tests {
                 status.worker_alive = true;
                 status.worker_ready = true;
                 status.worker_health_generation = 1;
-                status.last_worker_heartbeat_at = Some(
-                    OffsetDateTime::now_utc()
-                        .format(&Rfc3339)
-                        .expect("heartbeat timestamp"),
-                );
                 status.writeback_mode = sinomo_runtime::dfs::SifsMountWritebackMode::Active;
                 sinomo_runtime::dfs::SifsMountRuntimePhase::Connected
             }
             SifsMountPlatform::UnixFuse => sinomo_runtime::dfs::SifsMountRuntimePhase::Mounted,
             SifsMountPlatform::Unsupported => sinomo_runtime::dfs::SifsMountRuntimePhase::Starting,
         };
+        if status.phase == sinomo_runtime::dfs::SifsMountRuntimePhase::Connected {
+            assert_eq!(
+                validate_sifs_mount_status(&config, &status, ConfigValueSource::Local),
+                Ok(()),
+                "a live callback from an older supervisor can lack a timestamp"
+            );
+        }
         status.updated_at = "2026-08-10T20:00:00Z".to_string();
         assert_eq!(
             validate_sifs_mount_status(&config, &status, ConfigValueSource::Local),
@@ -648,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn connected_cloud_status_requires_a_fresh_worker_progress_heartbeat() {
+    fn connected_cloud_status_uses_worker_progress_and_readiness() {
         let mut status = SifsMountRuntimeStatus {
             phase: sinomo_runtime::dfs::SifsMountRuntimePhase::Connected,
             platform: SifsMountPlatform::ExternalProvider,
@@ -660,25 +639,20 @@ mod tests {
             writeback_mode: sinomo_runtime::dfs::SifsMountWritebackMode::Active,
             ..SifsMountRuntimeStatus::default()
         };
-        status.last_worker_heartbeat_at = Some(
-            (OffsetDateTime::now_utc() - Duration::seconds(6))
-                .format(&Rfc3339)
-                .expect("stale heartbeat"),
-        );
-        assert!(
-            validate_connected_host_filesystem_provider_status(&status)
-                .expect_err("stale progress must not be shown as connected")
-                .contains("freshness window")
-        );
-
-        status.last_worker_heartbeat_at = Some(
-            OffsetDateTime::now_utc()
-                .format(&Rfc3339)
-                .expect("fresh heartbeat"),
-        );
         assert_eq!(
             validate_connected_host_filesystem_provider_status(&status),
             Ok(())
         );
+        status.last_worker_heartbeat_at = Some("2026-01-01T00:00:00Z".into());
+        assert_eq!(
+            validate_connected_host_filesystem_provider_status(&status),
+            Ok(())
+        );
+        for (alive, ready, generation) in [(false, true, 7), (true, false, 7), (true, true, 0)] {
+            status.worker_alive = alive;
+            status.worker_ready = ready;
+            status.worker_health_generation = generation;
+            assert!(validate_connected_host_filesystem_provider_status(&status).is_err());
+        }
     }
 }

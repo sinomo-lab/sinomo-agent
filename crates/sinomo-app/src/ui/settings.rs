@@ -83,7 +83,7 @@ use crate::backend::config::{
 };
 use crate::backend::modules::{ModuleConfigSnapshot, ModuleObservedState, module_ids_match};
 use crate::backend::mounts::{
-    SifsMountSettingsSnapshot, validate_connected_host_filesystem_provider_status_at,
+    SifsMountSettingsSnapshot, validate_connected_host_filesystem_provider_status,
     validate_sifs_mount_config,
 };
 use crate::backend::remote_management::{
@@ -6457,10 +6457,9 @@ pub fn section_preview(shared: &Shared, section: SettingsSection) -> String {
         }
         SettingsSection::Storage => {
             let settings = shared.settings();
-            sifs_mount_section_presentation_at(
+            sifs_mount_section_presentation(
                 &settings.sifs_mount_snapshot,
                 settings.sifs_mount_action_error.as_deref(),
-                time::OffsetDateTime::now_utc(),
             )
             .label
         }
@@ -8003,13 +8002,10 @@ fn sifs_mount_runtime_status(shared: &Shared, reader: &ThemeReader) -> impl Widg
     let key_shared = shared.clone();
     let build_shared = shared.clone();
     let build_reader = Rc::clone(reader);
-    // Read-only observation rows. The presentation depends on the clock as well as the snapshot,
-    // so the key is read on each pass rather than projected.
     let rows = RebuildOnChange::key_when(
         move || {
             let snapshot = key_shared.settings().sifs_mount_snapshot.clone();
-            let presentation =
-                sifs_mount_presentation_at(&snapshot, time::OffsetDateTime::now_utc());
+            let presentation = sifs_mount_presentation(&snapshot);
             SifsMountRuntimePresentationKey {
                 snapshot,
                 presentation,
@@ -8152,7 +8148,7 @@ fn build_sifs_mount_runtime_status(
         ));
         if status.worker_health_generation > 0 {
             technical.push(value(
-                "Worker heartbeat",
+                "Worker progress",
                 status
                     .last_worker_heartbeat_at
                     .clone()
@@ -8678,10 +8674,7 @@ struct SifsMountPresentation {
     operator_action: Option<String>,
 }
 
-fn sifs_mount_presentation_at(
-    snapshot: &SifsMountSettingsSnapshot,
-    now: time::OffsetDateTime,
-) -> SifsMountPresentation {
+fn sifs_mount_presentation(snapshot: &SifsMountSettingsSnapshot) -> SifsMountPresentation {
     let status = &snapshot.status;
     let needs_attention = |detail: String, operator_action: &str| SifsMountPresentation {
         label: "Needs attention".to_string(),
@@ -8697,11 +8690,11 @@ fn sifs_mount_presentation_at(
         );
     }
     if status.phase == SifsMountRuntimePhase::Connected
-        && let Err(error) = validate_connected_host_filesystem_provider_status_at(status, now)
+        && let Err(error) = validate_connected_host_filesystem_provider_status(status)
     {
         return needs_attention(
             format!("{error}; last observation: {}", status.detail),
-            "Refresh status. Local writes must not be treated as synchronized until a new worker progress heartbeat is observed.",
+            "Refresh status to check whether the writeback worker is ready.",
         );
     }
     if status.unregister_pending {
@@ -8804,10 +8797,9 @@ fn sifs_mount_presentation_at(
     }
 }
 
-fn sifs_mount_section_presentation_at(
+fn sifs_mount_section_presentation(
     snapshot: &SifsMountSettingsSnapshot,
     action_error: Option<&str>,
-    now: time::OffsetDateTime,
 ) -> SifsMountPresentation {
     if let Some(error) = snapshot.config_error.as_deref().or(action_error) {
         return SifsMountPresentation {
@@ -8817,7 +8809,7 @@ fn sifs_mount_section_presentation_at(
             operator_action: None,
         };
     }
-    sifs_mount_presentation_at(snapshot, now)
+    sifs_mount_presentation(snapshot)
 }
 
 /// Host access for the selected node: the local consent controls when it is this device, or the
@@ -18426,23 +18418,15 @@ mod tests {
     }
 
     #[test]
-    fn sifs_mount_connected_presentation_expires_without_a_new_rpc() {
-        let observed_at = time::OffsetDateTime::parse(
-            "2026-08-10T21:00:00Z",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .expect("fixed observation time");
-        let snapshot = connected_sifs_mount_snapshot_at(observed_at);
+    fn sifs_mount_connected_presentation_accepts_idle_progress() {
+        let mut snapshot = connected_sifs_mount_snapshot_at(time::OffsetDateTime::UNIX_EPOCH);
+        snapshot.status.last_worker_heartbeat_at = None;
+        let connected = sifs_mount_presentation(&snapshot);
+        assert_eq!(connected.label, "Connected");
+        assert_eq!(connected.tone, SemanticTone::Success);
 
-        let fresh = sifs_mount_presentation_at(&snapshot, observed_at);
-        assert_eq!(fresh.label, "Connected");
-        assert_eq!(fresh.tone, SemanticTone::Success);
-
-        let expired =
-            sifs_mount_presentation_at(&snapshot, observed_at + time::Duration::seconds(6));
-        assert_eq!(expired.label, "Needs attention");
-        assert_eq!(expired.tone, SemanticTone::Danger);
-        assert!(expired.detail.contains("freshness window"));
+        snapshot.status.worker_ready = false;
+        assert_eq!(sifs_mount_presentation(&snapshot).label, "Needs attention");
     }
 
     #[test]
@@ -18455,7 +18439,7 @@ mod tests {
         let mut snapshot = connected_sifs_mount_snapshot_at(observed_at);
         snapshot.status.failed_operations = 1;
 
-        let presentation = sifs_mount_presentation_at(&snapshot, observed_at);
+        let presentation = sifs_mount_presentation(&snapshot);
         assert_eq!(presentation.label, "Needs attention");
         assert_eq!(presentation.tone, SemanticTone::Danger);
         assert!(presentation.operator_action.is_some());
@@ -18471,7 +18455,7 @@ mod tests {
         let mut snapshot = connected_sifs_mount_snapshot_at(observed_at);
         snapshot.status.conflict_count = 1;
 
-        let presentation = sifs_mount_presentation_at(&snapshot, observed_at);
+        let presentation = sifs_mount_presentation(&snapshot);
         assert_eq!(presentation.label, "Mounted with conflicts");
         assert_eq!(presentation.tone, SemanticTone::Warning);
         assert!(
@@ -18507,7 +18491,7 @@ mod tests {
         snapshot.status.attention = vec![attention.clone()];
         snapshot.status.attention_overflow = 3;
 
-        let presentation = sifs_mount_presentation_at(&snapshot, observed_at);
+        let presentation = sifs_mount_presentation(&snapshot);
         assert_eq!(presentation.label, "Mounted with conflicts");
         assert_eq!(presentation.tone, SemanticTone::Warning);
         assert!(presentation.detail.contains("/teams/design/socket"));
@@ -18533,7 +18517,7 @@ mod tests {
             snapshot.status.pending_operations = pending_operations;
             snapshot.status.retrying_operations = retrying_operations;
 
-            let presentation = sifs_mount_presentation_at(&snapshot, observed_at);
+            let presentation = sifs_mount_presentation(&snapshot);
             assert_eq!(presentation.label, "Syncing");
             assert_eq!(presentation.tone, SemanticTone::Warning);
         }

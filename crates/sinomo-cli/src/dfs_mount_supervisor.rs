@@ -336,7 +336,14 @@ fn run_supervisor(
                 &inner,
                 starting_status(&config, &mount_point, daemon_pid, restart_count),
             );
-            match ActiveMount::start(&data_dir, &config, &mount_point, Arc::clone(&inner)) {
+            match ActiveMount::start(
+                &data_dir,
+                &config,
+                &mount_point,
+                Arc::clone(&inner),
+                daemon_pid,
+                restart_count,
+            ) {
                 Ok(mount) => {
                     active = Some(mount);
                     active_config = Some(config.clone());
@@ -360,7 +367,11 @@ fn run_supervisor(
                     // A newly mounted provider and callback-driven Windows
                     // updates are state transitions. Linux's bounded health
                     // poll is intentionally memory-only while healthy.
-                    if needs_start || cfg!(windows) {
+                    if cfg!(windows) {
+                        // The callback already published this observation. A newer
+                        // callback can arrive while the config file is written.
+                        persist_status(&store, &data_dir, &inner, &status);
+                    } else if needs_start {
                         publish(&store, &data_dir, &inner, status);
                     }
                 }
@@ -559,9 +570,11 @@ impl ActiveMount {
         config: &SifsMountConfig,
         mount_point: &Path,
         inner: Arc<SupervisorInner>,
+        daemon_pid: u32,
+        restart_count: u64,
     ) -> Result<Self, String> {
         #[cfg(not(windows))]
-        let _ = &inner;
+        let _ = (&inner, daemon_pid, restart_count);
         #[cfg(all(target_os = "linux", feature = "dfs-fuse"))]
         {
             let mut options = sinomo_dfs_fuse::DfsFuseMountOptions::new(mount_point)
@@ -582,7 +595,15 @@ impl ActiveMount {
         }
         #[cfg(windows)]
         {
-            return ExternalMount::start(data_dir, config, mount_point, inner).map(Self::External);
+            return ExternalMount::start(
+                data_dir,
+                config,
+                mount_point,
+                inner,
+                daemon_pid,
+                restart_count,
+            )
+            .map(Self::External);
         }
         #[cfg(not(any(all(target_os = "linux", feature = "dfs-fuse"), windows)))]
         {
@@ -659,6 +680,8 @@ impl ExternalMount {
         config: &SifsMountConfig,
         mount_point: &Path,
         inner: Arc<SupervisorInner>,
+        daemon_pid: u32,
+        restart_count: u64,
     ) -> Result<Self, String> {
         let data_dir_root = data_dir.root();
         let cancellation = sinomo_runtime::dfs::HostFilesystemCancellation::default();
@@ -670,6 +693,8 @@ impl ExternalMount {
         let sink: Arc<dyn sinomo_runtime::dfs::HostFilesystemStatusSink> =
             Arc::new(ExternalStatusSink {
                 inner: Arc::clone(&inner),
+                daemon_pid,
+                restart_count,
             });
         let (finished_tx, finished) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
@@ -725,17 +750,14 @@ impl ExternalMount {
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        let mut status = self
+        Ok(self
             .inner
             .status
             .read()
             .map(|status| status.clone())
             .unwrap_or_else(|_| {
                 starting_status(&self.config, &self.mount_point, daemon_pid, restart_count)
-            });
-        status.daemon_pid = Some(daemon_pid);
-        status.restart_count = restart_count;
-        Ok(status)
+            }))
     }
 
     fn stop(&mut self, disposition: ActiveMountStopDisposition) -> Result<(), String> {
@@ -777,11 +799,16 @@ impl ExternalMount {
 #[cfg(windows)]
 struct ExternalStatusSink {
     inner: Arc<SupervisorInner>,
+    daemon_pid: u32,
+    restart_count: u64,
 }
 
 #[cfg(windows)]
 impl sinomo_runtime::dfs::HostFilesystemStatusSink for ExternalStatusSink {
-    fn status(&self, status: SifsMountRuntimeStatus) {
+    fn status(&self, mut status: SifsMountRuntimeStatus) {
+        status.updated_at = now();
+        status.daemon_pid = Some(self.daemon_pid);
+        status.restart_count = self.restart_count;
         publish_observed(&self.inner, status);
         self.inner.wake.signal();
     }
@@ -889,20 +916,31 @@ fn publish(
     inner: &SupervisorInner,
     status: SifsMountRuntimeStatus,
 ) {
+    if persist_status(store, data_dir, inner, &status) {
+        publish_observed(inner, status);
+    }
+}
+
+fn persist_status(
+    store: &ConfigStore,
+    data_dir: &SinomoDataDir,
+    inner: &SupervisorInner,
+    status: &SifsMountRuntimeStatus,
+) -> bool {
     let unchanged = inner
         .persisted_status
         .lock()
         .ok()
         .and_then(|persisted| persisted.as_ref().cloned())
-        .is_some_and(|persisted| mount_status_persistence_equal(&persisted, &status));
+        .is_some_and(|persisted| mount_status_persistence_equal(&persisted, status));
     if unchanged {
-        return;
+        return false;
     }
     let persisted = match store.set_typed(
         data_dir,
         None,
         SIFS_MOUNT_STATUS_CONFIG_KEY,
-        &status,
+        status,
         ConfigWriteTarget::Local,
     ) {
         Ok(_) => true,
@@ -914,7 +952,7 @@ fn publish(
     if persisted && let Ok(mut previous) = inner.persisted_status.lock() {
         *previous = Some(status.clone());
     }
-    publish_observed(inner, status);
+    true
 }
 
 fn mount_status_persistence_equal(
@@ -1134,20 +1172,65 @@ mod tests {
         assert!(mount_status_persistence_equal(&current, &next));
     }
 
-    #[test]
-    fn mount_status_persistence_is_transition_driven() {
-        let root = sinomo_testdir::TestDir::new("sifs-mount-status-transition");
-        let data_dir = SinomoDataDir::new(&root);
-        data_dir.ensure_root_layout().expect("data layout");
-        let store = mount_config_store().expect("config store");
-        let inner = SupervisorInner {
+    fn test_supervisor_inner() -> Arc<SupervisorInner> {
+        Arc::new(SupervisorInner {
             status: RwLock::new(SifsMountRuntimeStatus::default()),
             persisted_status: Mutex::new(None),
             config_dirty: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             wake: Arc::new(SupervisorWake::default()),
             worker: Mutex::new(None),
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn provider_observation_time_survives_reads_and_persisting_an_older_snapshot() {
+        use sinomo_runtime::dfs::HostFilesystemStatusSink;
+        let root = sinomo_testdir::TestDir::new("sifs-provider-observation");
+        let data_dir = SinomoDataDir::new(&root);
+        data_dir.ensure_root_layout().unwrap();
+        let store = mount_config_store().unwrap();
+        let inner = test_supervisor_inner();
+        let service = SifsMountSupervisorService {
+            inner: Arc::clone(&inner),
         };
+        let sink = ExternalStatusSink {
+            inner: Arc::clone(&inner),
+            daemon_pid: 42,
+            restart_count: 1,
+        };
+        let mut event = SifsMountRuntimeStatus {
+            phase: SifsMountRuntimePhase::Connected,
+            worker_health_generation: 1,
+            ..SifsMountRuntimeStatus::default()
+        };
+        sink.status(event.clone());
+        let first = service.status();
+        OffsetDateTime::parse(&first.updated_at, &Rfc3339).expect("supervisor timestamp");
+        assert_eq!((first.daemon_pid, first.restart_count), (Some(42), 1));
+        assert_eq!(service.status(), first);
+        event.worker_health_generation = 2;
+        sink.status(event);
+        let latest = service.status();
+        assert!(persist_status(&store, &data_dir, &inner, &first));
+        assert_eq!(service.status(), latest);
+        assert!(persist_status(&store, &data_dir, &inner, &latest));
+        assert_eq!(
+            store
+                .get_typed::<SifsMountRuntimeStatus>(&data_dir, None, SIFS_MOUNT_STATUS_CONFIG_KEY)
+                .unwrap(),
+            latest
+        );
+    }
+
+    #[test]
+    fn mount_status_persistence_is_transition_driven() {
+        let root = sinomo_testdir::TestDir::new("sifs-mount-status-transition");
+        let data_dir = SinomoDataDir::new(&root);
+        data_dir.ensure_root_layout().expect("data layout");
+        let store = mount_config_store().expect("config store");
+        let inner = test_supervisor_inner();
         let initial = SifsMountRuntimeStatus {
             phase: SifsMountRuntimePhase::Mounted,
             updated_at: "2026-08-29T00:00:00Z".to_string(),
