@@ -9,10 +9,14 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGER_VERSION = "0.11.8"
+APPRUN_URL = "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64"
+APPRUN_SHA256 = "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f"
 
 
 def run(*args, **kwargs):
@@ -22,6 +26,27 @@ def run(*args, **kwargs):
 def write_icon(path):
     """Stage the Sinomo logo without requiring image conversion tools in CI."""
     shutil.copyfile(ROOT / "crates/sinomo-app/assets/logo.png", path)
+
+
+def prepare_appimage_launcher():
+    # cargo-packager 0.11.8 copies this cached executable to AppDir/AppRun.
+    # Its downloader sets mode 0764, which prevents other users from launching the image.
+    cache = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    if not cache.is_absolute():
+        cache = Path.home() / ".cache"
+    launcher = cache / ".cargo-packager/AppImage/AppRun-x86_64"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=launcher.parent) as temporary:
+        candidate = launcher
+        if not launcher.exists():
+            candidate = Path(temporary) / launcher.name
+            with urlopen(APPRUN_URL, timeout=60) as source:
+                candidate.write_bytes(source.read())
+        if hashlib.sha256(candidate.read_bytes()).hexdigest() != APPRUN_SHA256:
+            raise RuntimeError(f"AppRun checksum mismatch: {candidate}")
+        candidate.chmod(0o755)
+        if candidate != launcher:
+            candidate.replace(launcher)
 
 
 def configuration(stage, output, target, version):
@@ -122,7 +147,11 @@ def main():
     tool_version = subprocess.check_output([args.packager, "--version"], text=True).strip()
     if tool_version != f"cargo-packager {PACKAGER_VERSION}":
         raise RuntimeError(f"Expected cargo-packager {PACKAGER_VERSION}, found {tool_version}")
-    run(args.packager, "--config", config)
+    if windows:
+        run(args.packager, "--config", config)
+    else:
+        prepare_appimage_launcher()
+        run(args.packager, "--config", config, umask=0o022)
     artifacts = sorted(output.glob("*.exe" if windows else "*.AppImage"))
     if not artifacts:
         raise RuntimeError("Packager produced no installer")
