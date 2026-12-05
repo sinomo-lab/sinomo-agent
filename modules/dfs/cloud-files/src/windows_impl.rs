@@ -114,7 +114,6 @@ const CLOUD_FILES_REGISTRATION_RECEIPT_MAX_BYTES: u64 = 64 * 1024;
 /// than a healthy routed namespace commit under load and converted successful
 /// stable operations into `PossiblyApplied` recovery cycles.
 use crate::endpoint_transport::{CLOUD_FILES_DFS_CALL_TIMEOUT, DfsCloudFilesEndpointTransport};
-const CLOUD_FILES_DFS_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const CLOUD_FILES_DFS_LOCK_RETRY: Duration = Duration::from_millis(5);
 const CLOUD_FILES_TRANSFER_ALIGNMENT_BYTES: u64 = 4 * 1024;
 const CLOUD_FILES_TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
@@ -4249,7 +4248,9 @@ fn mount_sifs_cloud_files_inner(
             }
         }
     } else {
-        let generation = match writable_worker.wait_for_first_progress(Duration::from_secs(5)) {
+        // A real post-startup pass can await a routed read against its normal
+        // DFS deadline. Do not cancel healthy work on a shorter watchdog.
+        let generation = match writable_worker.wait_for_first_progress(CLOUD_FILES_DFS_CALL_TIMEOUT) {
             Ok(generation) => generation,
             Err(error) => {
                 let error =
@@ -5063,7 +5064,7 @@ impl CloudFilesProvider {
     }
 
     fn lock_dfs(&self) -> Result<MutexGuard<'_, SifsService>, NTSTATUS> {
-        let Some(deadline) = Instant::now().checked_add(CLOUD_FILES_DFS_LOCK_TIMEOUT) else {
+        let Some(deadline) = Instant::now().checked_add(CLOUD_FILES_DFS_CALL_TIMEOUT) else {
             return Err(STATUS_UNSUCCESSFUL);
         };
         loop {
@@ -5092,6 +5093,7 @@ impl CloudFilesProvider {
             .run_captured_read_ingest(
                 &self.dfs,
                 "cloud-files.provider-placeholder-directory-page",
+                CLOUD_FILES_DFS_CALL_TIMEOUT,
                 |dfs| {
                     dfs.capture_mounted_mutation(|dfs| {
                         dfs.posix_list_dir_distributed_page(

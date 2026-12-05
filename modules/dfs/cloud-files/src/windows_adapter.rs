@@ -111,6 +111,7 @@ const DIRECTORY_CHANGES_PER_PASS: usize = 64;
 const DEFERRED_CAPTURE_RETRIES_MAX: usize = 4_096;
 const LOCAL_STARTUP_SCAN_WORK_PER_PASS: usize = 32;
 const NAMESPACE_FULL_SCAN_OBSERVATIONS_PER_PASS: usize = 32;
+const NAMESPACE_FULL_SCAN_TIME_SLICE: Duration = Duration::from_millis(250);
 const SERVICE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const SERVICE_LOCK_RETRY: Duration = Duration::from_millis(5);
 const CURSOR_RECOVERY_SENTINEL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -563,9 +564,10 @@ impl<T: DfsMessageTransport> CloudFilesNamespaceSource for WindowsDfsNamespaceSo
         let mut removed_paths = BTreeSet::new();
         let mut audited_materialized_directories = BTreeSet::new();
 
-        // One durable worker pass should cover one bounded page of remote
-        // observations, rather than fsyncing state after every individual
-        // stat. The in-memory plan remains resumable between these quanta.
+        // Batch fast observations, but yield after a slow routed read. A count
+        // limit alone can spend the entire startup watchdog on a single pass.
+        // The in-memory plan retains its position until the terminal delta.
+        let started = Instant::now();
         for _ in 0..NAMESPACE_FULL_SCAN_OBSERVATIONS_PER_PASS {
             let known_path = if plan.known_complete {
                 None
@@ -602,6 +604,7 @@ impl<T: DfsMessageTransport> CloudFilesNamespaceSource for WindowsDfsNamespaceSo
                         .run_captured_read_ingest(
                             &self.service,
                             "cloud-files.namespace-full-scan-directory-page",
+                            SERVICE_LOCK_TIMEOUT,
                             |service| {
                                 service.capture_mounted_mutation(|service| {
                                     service.posix_list_dir_distributed_page(
@@ -726,7 +729,9 @@ impl<T: DfsMessageTransport> CloudFilesNamespaceSource for WindowsDfsNamespaceSo
                 }
             }
 
-            if plan.known_complete && plan.directories.is_empty() && plan.active_page.is_none() {
+            if started.elapsed() >= NAMESPACE_FULL_SCAN_TIME_SLICE
+                || (plan.known_complete && plan.directories.is_empty() && plan.active_page.is_none())
+            {
                 break;
             }
         }

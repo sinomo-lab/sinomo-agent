@@ -700,6 +700,7 @@ impl<C: CloudFilesMountedMutationDaemon> CloudFilesMountedMutationHandoff<C> {
         &self,
         service: &Arc<Mutex<S>>,
         operation: &'static str,
+        service_lock_timeout: Duration,
         read: impl FnOnce(&mut S) -> dfs::MountedSifsMutationReport<Result<R, E>>,
     ) -> Result<Result<R, E>, String> {
         // Use the same mount-wide lane as writes. A directory refresh must not
@@ -737,8 +738,7 @@ impl<C: CloudFilesMountedMutationDaemon> CloudFilesMountedMutationHandoff<C> {
             ));
         }
 
-        let mut service = match lock_service_with_timeout(service, CLOUD_FILES_SERVICE_LOCK_TIMEOUT)
-        {
+        let mut service = match lock_service_with_timeout(service, service_lock_timeout) {
             Ok(service) => service,
             Err(error) => {
                 const PROOF: &str = "cloud-files-read-ingest-service-lock-not-entered";
@@ -6234,6 +6234,7 @@ mod tests {
             .run_captured_read_ingest(
                 &service,
                 "cloud-files.test-directory-refresh",
+                CLOUD_FILES_SERVICE_LOCK_TIMEOUT,
                 move |service| {
                     *service += 1;
                     events_at_service
@@ -6281,6 +6282,7 @@ mod tests {
                     .run_captured_read_ingest(
                         &service,
                         "cloud-files.test-directory-refresh",
+                        CLOUD_FILES_SERVICE_LOCK_TIMEOUT,
                         |service| {
                             *service += 1;
                             empty_mutation_report(Ok::<_, &'static str>(()))
@@ -6293,6 +6295,7 @@ mod tests {
                     .run_captured_read_ingest(
                         &service,
                         "cloud-files.test-directory-refresh",
+                        CLOUD_FILES_SERVICE_LOCK_TIMEOUT,
                         |service| {
                             *service += 1;
                             empty_mutation_report(Ok::<_, &'static str>(()))
