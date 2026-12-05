@@ -730,7 +730,9 @@ impl<T: DfsMessageTransport> CloudFilesNamespaceSource for WindowsDfsNamespaceSo
             }
 
             if started.elapsed() >= NAMESPACE_FULL_SCAN_TIME_SLICE
-                || (plan.known_complete && plan.directories.is_empty() && plan.active_page.is_none())
+                || (plan.known_complete
+                    && plan.directories.is_empty()
+                    && plan.active_page.is_none())
             {
                 break;
             }
@@ -2958,7 +2960,7 @@ fn classify_local_divergence(
             // there is no content write to perform for an existing directory.
             continue;
         }
-        if let Some(capture) = capture_local_upsert(
+        match capture_local_upsert_attempt(
             sync_root,
             root_path,
             &entry.relative_path,
@@ -2967,7 +2969,19 @@ fn classify_local_divergence(
             content_stager,
             cancelled,
         )? {
-            output.captures.push(capture);
+            LocalUpsertCapture::Captured(capture) => output.captures.push(*capture),
+            LocalUpsertCapture::Deferred => {
+                output.deferred_upserts.push(entry.relative_path.clone())
+            }
+            LocalUpsertCapture::NoChange => {}
+            LocalUpsertCapture::NeedsMaterialization(identity) => {
+                output
+                    .sparse_placeholders
+                    .push(CloudFilesSparsePlaceholderObservation {
+                        local_path: entry.sifs_path.clone(),
+                        identity,
+                    });
+            }
         }
     }
 
@@ -3628,32 +3642,6 @@ enum LocalUpsertCapture {
     NeedsMaterialization(CloudFilesPlaceholderIdentity),
 }
 
-fn capture_local_upsert(
-    sync_root: &Path,
-    root_path: &str,
-    relative: &Path,
-    sifs_path: &str,
-    manifest: &BTreeMap<String, CloudFilesReconciledManifestEntry>,
-    content_stager: &CloudFilesContentStager,
-    cancelled: &AtomicBool,
-) -> Result<Option<CloudFilesCapturedLocalChange>, String> {
-    match capture_local_upsert_with_reader(
-        sync_root,
-        root_path,
-        relative,
-        sifs_path,
-        manifest,
-        |path| read_stable_local_file(path, content_stager, cancelled),
-    )? {
-        LocalUpsertCapture::NoChange => Ok(None),
-        LocalUpsertCapture::Captured(capture) => Ok(Some(*capture)),
-        LocalUpsertCapture::Deferred => unreachable!("bounded reader cannot defer"),
-        LocalUpsertCapture::NeedsMaterialization(_) => Err(format!(
-            "sparse placeholder `{sifs_path}` requires authoritative identity recovery before capture"
-        )),
-    }
-}
-
 fn capture_local_upsert_attempt(
     sync_root: &Path,
     root_path: &str,
@@ -3663,26 +3651,6 @@ fn capture_local_upsert_attempt(
     content_stager: &CloudFilesContentStager,
     cancelled: &AtomicBool,
 ) -> Result<LocalUpsertCapture, String> {
-    capture_local_upsert_with_reader(
-        sync_root,
-        root_path,
-        relative,
-        sifs_path,
-        manifest,
-        |path| read_stable_local_file_once(path, content_stager, cancelled),
-    )
-}
-
-fn capture_local_upsert_with_reader(
-    sync_root: &Path,
-    root_path: &str,
-    relative: &Path,
-    sifs_path: &str,
-    manifest: &BTreeMap<String, CloudFilesReconciledManifestEntry>,
-    read_file: impl FnOnce(
-        &Path,
-    ) -> Result<(CloudFilesCapturedContent, String), StableLocalFileReadError>,
-) -> Result<LocalUpsertCapture, String> {
     let local_path = sync_root.join(relative);
     let metadata = match fs::symlink_metadata(&local_path) {
         Ok(metadata) => metadata,
@@ -3691,7 +3659,11 @@ fn capture_local_upsert_with_reader(
         }
         Err(error) => return Err(format!("stat local path {}: {error}", local_path.display())),
     };
-    let placeholder = query_placeholder_state(&local_path)?;
+    let placeholder = match probe_placeholder_state(&local_path) {
+        Ok(state) => state,
+        Err(StableLocalFileReadError::Retryable(_)) => return Ok(LocalUpsertCapture::Deferred),
+        Err(StableLocalFileReadError::Fatal(detail)) => return Err(detail),
+    };
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         && !crate::windows_sync::owned_placeholder_reparse_point(
             placeholder
@@ -3768,11 +3740,12 @@ fn capture_local_upsert_with_reader(
             local_path.display()
         ));
     }
-    let (content, signature) = match read_file(&local_path) {
-        Ok(capture) => capture,
-        Err(StableLocalFileReadError::Retryable(_)) => return Ok(LocalUpsertCapture::Deferred),
-        Err(StableLocalFileReadError::Fatal(detail)) => return Err(detail),
-    };
+    let (content, signature) =
+        match read_stable_local_file_once(&local_path, content_stager, cancelled) {
+            Ok(capture) => capture,
+            Err(StableLocalFileReadError::Retryable(_)) => return Ok(LocalUpsertCapture::Deferred),
+            Err(StableLocalFileReadError::Fatal(detail)) => return Err(detail),
+        };
     if let (Some(previous), CloudFilesCapturedContent::Staged(staged)) = (previous, &content)
         && staged_content_matches_manifest_entry(staged, previous)
     {
@@ -4193,6 +4166,16 @@ fn sifs_to_local(sync_root: &Path, root_path: &str, path: &str) -> Result<PathBu
 fn query_placeholder_state(
     path: &Path,
 ) -> Result<Option<(bool, Option<CloudFilesPlaceholderIdentity>)>, String> {
+    probe_placeholder_state(path).map_err(|error| match error {
+        StableLocalFileReadError::Retryable(detail) | StableLocalFileReadError::Fatal(detail) => {
+            detail
+        }
+    })
+}
+
+fn probe_placeholder_state(
+    path: &Path,
+) -> Result<Option<(bool, Option<CloudFilesPlaceholderIdentity>)>, StableLocalFileReadError> {
     let wide = wide_path(path);
     // A projected directory can exist in the Cloud Files namespace without a
     // normal NTFS name-open being available yet. CreateFileW then fails with
@@ -4210,13 +4193,19 @@ fn query_placeholder_state(
                 return Ok(None);
             }
             Err(error) => {
-                return Err(format!(
+                let detail = format!(
                     "open placeholder {} through Cloud Files: {error}",
                     path.display()
-                ));
+                );
+                return Err(if is_retryable_file_capture_error(&error) {
+                    StableLocalFileReadError::Retryable(detail)
+                } else {
+                    StableLocalFileReadError::Fatal(detail)
+                });
             }
         };
-    let state = query_placeholder_state_handle(handle.0, path)?;
+    let state =
+        query_placeholder_state_handle(handle.0, path).map_err(StableLocalFileReadError::Fatal)?;
     Ok(state.map(|state| (state.in_sync, state.identity)))
 }
 
@@ -5963,6 +5952,55 @@ mod tests {
             policy: sinomo_runtime::core::DfsObjectPolicy::ReplicatedEventual,
             current_locations: Vec::new(),
         }
+    }
+
+    #[test]
+    fn exclusive_writer_defers_capture_until_close() {
+        use crate::local_change_queue::CloudFilesLocalChangeQueue;
+        use std::{io::Write, os::windows::fs::OpenOptionsExt};
+
+        let root = WindowsFilesystemTestDir::new("busy-capture");
+        let data = WindowsFilesystemTestDir::new("busy-capture-data");
+        let queue = CloudFilesLocalChangeQueue::open(
+            &SinomoDataDir::new(data.path()),
+            root.path().to_string_lossy(),
+            "/",
+        )
+        .unwrap();
+        let stager = queue.content_stager();
+        let path = Path::new("saved.txt");
+        let mut writer = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(root.path().join(path))
+            .unwrap();
+        let capture = || {
+            capture_local_upsert_attempt(
+                root.path(),
+                "/",
+                path,
+                "/saved.txt",
+                &BTreeMap::new(),
+                &stager,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+        };
+        writer.write_all(b"complete save").unwrap();
+        assert!(matches!(capture(), LocalUpsertCapture::Deferred));
+        drop(writer);
+        let LocalUpsertCapture::Captured(change) = capture() else {
+            panic!("closed file must be captured")
+        };
+        assert_eq!(change.kind, CloudFilesLocalOperationKind::CreateFile);
+        let Some(CloudFilesCapturedContent::Staged(staged)) = change.captured_content else {
+            panic!("expected staged bytes")
+        };
+        assert_eq!(
+            staged.content_hash,
+            format!("blake3:{}", blake3::hash(b"complete save"))
+        );
     }
 
     #[test]
