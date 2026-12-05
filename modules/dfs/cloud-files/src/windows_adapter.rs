@@ -4591,9 +4591,12 @@ impl<T: DfsMessageTransport> WindowsPlaceholderEffects<T> {
         Ok(())
     }
 
-    fn ensure_remote_placeholder(&self, path: &str, dehydrate_clean: bool) -> Result<(), String> {
-        self.check_cancelled()?;
+    fn ensure_remote_placeholder(&self, path: &str) -> Result<(), String> {
         let stat = self.authoritative_stat(path)?;
+        self.project_remote_stat(path, stat)
+    }
+
+    fn project_remote_stat(&self, path: &str, stat: dfs::DfsStat) -> Result<(), String> {
         self.check_cancelled()?;
         if stat.kind == DfsObjectKind::Tombstone {
             return self.remove_local_path(path);
@@ -4628,13 +4631,7 @@ impl<T: DfsMessageTransport> WindowsPlaceholderEffects<T> {
             return Ok(());
         }
         self.suppress_local_path(&local)?;
-        update_placeholder(
-            &local,
-            stat,
-            expected,
-            dehydrate_clean && !is_directory,
-            true,
-        )
+        update_placeholder(&local, stat, expected, !is_directory, true)
     }
 
     fn remove_local_path(&self, path: &str) -> Result<(), String> {
@@ -4744,7 +4741,7 @@ impl<T: DfsMessageTransport> WindowsPlaceholderEffects<T> {
         let destination = self.local_path(to)?;
         if !source.exists() {
             if destination.exists() {
-                return self.ensure_remote_placeholder(to, true);
+                return self.ensure_remote_placeholder(to);
             }
             return Err(format!(
                 "remote rename source {} and destination {} are both absent locally",
@@ -4790,7 +4787,7 @@ impl<T: DfsMessageTransport> WindowsPlaceholderEffects<T> {
                 destination.display()
             )
         })?;
-        self.ensure_remote_placeholder(to, true)
+        self.ensure_remote_placeholder(to)
     }
 
     fn convert_local_completion(
@@ -4931,7 +4928,20 @@ impl<T: DfsMessageTransport> CloudFilesNamespaceEffectAdapter for WindowsPlaceho
     fn apply(&mut self, action: &CloudFilesNamespaceAction) -> Result<(), String> {
         match action {
             CloudFilesNamespaceAction::Upsert { path, .. } => {
-                self.ensure_remote_placeholder(path, true)
+                self.check_cancelled()?;
+                let observed = lock_service(&self.service)?.posix_lstat_distributed(path);
+                match observed {
+                    // Replay can lag a committed delete. There is no current
+                    // placeholder to publish. The remove event or the scan owns
+                    // any local removal and its dirty-file checks.
+                    Err(
+                        dfs::DfsPosixError::NotFound { .. }
+                        | dfs::DfsPosixError::MissingParent { .. },
+                    ) => Ok(()),
+                    Ok(stat) if stat.kind == DfsObjectKind::Tombstone => Ok(()),
+                    Ok(stat) => self.project_remote_stat(path, stat),
+                    Err(error) => Err(error.to_string()),
+                }
             }
             CloudFilesNamespaceAction::Remove { path, .. } => self.remove_local_path(path),
             CloudFilesNamespaceAction::Rename {
@@ -5119,7 +5129,7 @@ impl<T: DfsMessageTransport> CloudFilesWindowsPlaceholderEffect for WindowsPlace
                     continue;
                 }
             }
-            self.ensure_remote_placeholder(&entry.path, true)?;
+            self.ensure_remote_placeholder(&entry.path)?;
         }
         for path in &snapshot.removed_paths {
             record_local_removal_outcome(
@@ -6047,7 +6057,7 @@ mod tests {
                 dfs::DfsWriteOptions::replicated_eventual(nodes.clone()),
             )
             .unwrap();
-        let effects = WindowsPlaceholderEffects::new(
+        let mut effects = WindowsPlaceholderEffects::new(
             Arc::new(Mutex::new(service)),
             dir.path().into(),
             "/services".into(),
@@ -6063,10 +6073,10 @@ mod tests {
                 .is_none()
         );
         effects
-            .ensure_remote_placeholder(path, true)
+            .ensure_remote_placeholder(path)
             .expect("apply nested file with absent local parents");
         effects
-            .ensure_remote_placeholder(path, true)
+            .ensure_remote_placeholder(path)
             .expect("replay the same effect");
         for path in ["/services/channel", "/services/channel/session", path] {
             let local = effects.local_path(path).unwrap();
@@ -6076,6 +6086,24 @@ mod tests {
                 Some((true, Some(expected)))
             );
         }
+        let stat = effects.authoritative_stat(path).unwrap();
+        let upsert = CloudFilesNamespaceAction::Upsert {
+            path: path.into(),
+            object_id: stat.object_id.to_string(),
+            version: stat.version.to_string(),
+            content_hash: stat.content_hash.clone(),
+            content_size_bytes: stat.size_bytes,
+            kind: "file".into(),
+        };
+        effects.service.lock().unwrap().posix_unlink(path).unwrap();
+        effects
+            .apply(&upsert)
+            .expect("replay a create after its authoritative delete");
+        assert_eq!(
+            query_placeholder_state(&effects.local_path(path).unwrap()).unwrap(),
+            Some((true, Some(effects.identity(&stat)))),
+            "the later remove owns deletion"
+        );
         drop(effects);
         drop(queue);
         drop(registration);
