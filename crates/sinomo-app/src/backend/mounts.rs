@@ -417,6 +417,28 @@ fn canonical_absolute_path_allow_missing(path: &Path) -> Result<PathBuf, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sinomo_runtime::config::{ConfigRegistry, ConfigStore, LocalConfigClient};
+    use sinomo_runtime::dfs::{sifs_mount_config_definition, sifs_mount_status_config_definition};
+    use std::sync::Arc;
+
+    fn backend_with_mount_settings() -> (Backend, Arc<ConfigStore>) {
+        let mut backend = Backend::local_fallback();
+        // The Windows provider normally contributes these definitions to the
+        // daemon. A disconnected test backend has no loaded native provider.
+        let registry = ConfigRegistry::builder()
+            .register(sifs_mount_config_definition())
+            .unwrap()
+            .register(sifs_mount_status_config_definition())
+            .unwrap()
+            .build();
+        let store = Arc::new(ConfigStore::new(registry));
+        backend.config = Arc::new(LocalConfigClient::new(
+            Arc::clone(&store),
+            (*backend.data_dir).clone(),
+            None,
+        ));
+        (backend, store)
+    }
 
     #[test]
     fn mount_validation_rejects_unsafe_or_ambiguous_paths() {
@@ -524,7 +546,7 @@ mod tests {
 
     #[test]
     fn local_mount_configuration_round_trips_through_the_config_service() {
-        let backend = Backend::local_fallback();
+        let (backend, _) = backend_with_mount_settings();
         let initial = backend.sifs_mount_settings_snapshot();
         assert_eq!(initial.config_error, None);
         assert_eq!(initial.status_error, None);
@@ -548,7 +570,7 @@ mod tests {
 
     #[test]
     fn enabled_mount_never_treats_a_persisted_status_as_live() {
-        let backend = Backend::local_fallback();
+        let (backend, store) = backend_with_mount_settings();
         let config = SifsMountConfig {
             enabled: true,
             read_only: false,
@@ -564,7 +586,25 @@ mod tests {
             .set_local_sifs_mount_config(&config)
             .expect("save enabled node-local mount configuration");
 
+        let observed = SifsMountRuntimeStatus {
+            phase: sinomo_runtime::dfs::SifsMountRuntimePhase::Starting,
+            configured_mount_point: config.mount_point.clone(),
+            read_only: config.read_only,
+            sync_local_changes: config.sync_local_changes,
+            updated_at: "2026-08-10T20:00:00Z".into(),
+            ..SifsMountRuntimeStatus::default()
+        };
+        store
+            .set_typed(
+                &backend.data_dir,
+                None,
+                SIFS_MOUNT_STATUS_CONFIG_KEY,
+                &observed,
+                ConfigWriteTarget::Local,
+            )
+            .expect("persist supervisor observation");
         let snapshot = backend.sifs_mount_settings_snapshot();
+        assert_eq!(snapshot.status, observed);
         assert!(
             snapshot
                 .status_error
