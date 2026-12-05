@@ -123,6 +123,41 @@ fn finish_placement_reconciliation_page(
     }
 }
 
+fn record_placement_match(
+    job: &mut DfsPlacementReconciliationJob,
+    change_needed: bool,
+    missing_before: usize,
+    transfer_bytes: u64,
+) {
+    job.processed_content_bytes = job.processed_content_bytes.saturating_add(transfer_bytes);
+    if job.state == DfsPlacementReconciliationState::Scanning {
+        job.matched_object_count = job.matched_object_count.saturating_add(1);
+        if change_needed {
+            job.updated_object_count = job.updated_object_count.saturating_add(1);
+            job.scheduled_repair_count = job.scheduled_repair_count.saturating_add(missing_before);
+        }
+    }
+}
+
+// A page may persist its completed prefix alongside a later object's error.
+// Keep the counters and pending-repair subtotal at the same cut as its cursor.
+fn checkpoint_placement_object(
+    job: &mut DfsPlacementReconciliationJob,
+    next_cursor: Option<DfsObjectPageCursor>,
+    pass_pending_repairs: usize,
+) {
+    job.cursor = next_cursor;
+    match job.state {
+        DfsPlacementReconciliationState::Scanning => {
+            job.scanned_object_count = job.scanned_object_count.saturating_add(1);
+        }
+        DfsPlacementReconciliationState::Repairing => {
+            job.pending_repair_count = pass_pending_repairs
+        }
+        _ => {}
+    }
+}
+
 enum PlacementNoopCheck {
     CertifiedLocal,
     LookupRemote(crate::DfsMetadataShardConfig),
@@ -3279,16 +3314,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let page = self.placement_object_page(job, 1)?;
             for object in &page.objects {
                 processed_objects = processed_objects.saturating_add(1);
-                if job.state == DfsPlacementReconciliationState::Scanning {
-                    job.scanned_object_count = job.scanned_object_count.saturating_add(1);
-                }
                 if object.kind == DfsObjectKind::Tombstone
                     || !placement_job_matches(job, &object.path)
                 {
                     continue;
-                }
-                if job.state == DfsPlacementReconciliationState::Scanning {
-                    job.matched_object_count = job.matched_object_count.saturating_add(1);
                 }
                 let pinned_node_ids = self.content_pin_nodes(&object.object_id);
                 let (resolved, replication, placement) = self
@@ -3326,18 +3355,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     .unwrap_or_default()
                     .saturating_mul(u64::try_from(missing_before).unwrap_or(u64::MAX));
                 processed_bytes = processed_bytes.saturating_add(object_transfer_bytes);
-                job.processed_content_bytes = job
-                    .processed_content_bytes
-                    .saturating_add(object_transfer_bytes);
                 let placement_change_needed = object.policy != resolved.policy.consistency
                     || missing_before > 0
                     || obsolete_before > 0;
-                if job.state == DfsPlacementReconciliationState::Scanning && placement_change_needed
-                {
-                    job.updated_object_count = job.updated_object_count.saturating_add(1);
-                    job.scheduled_repair_count =
-                        job.scheduled_repair_count.saturating_add(missing_before);
-                }
                 let confirmed_noop = match self.placement_noop_check(
                     object,
                     placement_change_needed,
@@ -3373,8 +3393,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             .count(),
                     );
                 }
+                record_placement_match(
+                    job,
+                    placement_change_needed,
+                    missing_before,
+                    object_transfer_bytes,
+                );
             }
-            job.cursor = page.next_cursor;
+            if page.objects.is_empty() {
+                job.cursor = page.next_cursor;
+            } else {
+                checkpoint_placement_object(job, page.next_cursor, pass_pending_repairs);
+            }
             if job.cursor.is_none() || page.objects.is_empty() {
                 break;
             }
@@ -4288,7 +4318,7 @@ pub(crate) fn acquire_placement_permit(
     }
     Err(DfsError::Distributed {
         message: format!(
-            "placement reconciliation job {job_id} is busy behind an active metadata mutation permit; automatic expiry is unsafe without metadata fencing; restart the owning daemon for guarded recovery, while a permanently removed node requires operator intervention after member revocation"
+            "placement reconciliation job {job_id} could not acquire its metadata mutation permit after {PLACEMENT_AUTHORITY_ACQUIRE_RETRIES} attempts against the current job and configuration"
         ),
     })
 }
@@ -5696,26 +5726,11 @@ where
             }
             let object = &prepared.object;
             processed_objects = processed_objects.saturating_add(1);
-            if job.state == DfsPlacementReconciliationState::Scanning {
-                job.scanned_object_count = job.scanned_object_count.saturating_add(1);
-            }
             let Some(plan) = prepared.plan else {
-                job.cursor = prepared.next_cursor;
+                checkpoint_placement_object(job, prepared.next_cursor, pass_pending_repairs);
                 continue;
             };
-            if job.state == DfsPlacementReconciliationState::Scanning {
-                job.matched_object_count = job.matched_object_count.saturating_add(1);
-            }
             processed_bytes = processed_bytes.saturating_add(plan.transfer_bytes);
-            job.processed_content_bytes = job
-                .processed_content_bytes
-                .saturating_add(plan.transfer_bytes);
-            if job.state == DfsPlacementReconciliationState::Scanning && plan.change_needed {
-                job.updated_object_count = job.updated_object_count.saturating_add(1);
-                job.scheduled_repair_count = job
-                    .scheduled_repair_count
-                    .saturating_add(plan.missing_before);
-            }
             let confirmed_noop = match &plan.noop_check {
                 PlacementNoopCheck::CertifiedLocal => {
                     // Preparation can precede another object's remote await.
@@ -5753,9 +5768,13 @@ where
                         .count(),
                 );
             }
-            // Exact backend cursor only after this object's actual completion.
-            // Errors/cancellation preserve the preceding object's durable cut.
-            job.cursor = prepared.next_cursor;
+            record_placement_match(
+                job,
+                plan.change_needed,
+                plan.missing_before,
+                plan.transfer_bytes,
+            );
+            checkpoint_placement_object(job, prepared.next_cursor, pass_pending_repairs);
         }
         finish_placement_reconciliation_page(job, pass_pending_repairs);
         let span = tracing::Span::current();

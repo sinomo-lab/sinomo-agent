@@ -1764,11 +1764,7 @@ fn recorded_content_holder_nodes<'a>(
     }
     holders
 }
-fn require_recorded_content_w(
-    tables: &DfsMetadataTables,
-    version: &DfsObjectVersionRecord,
-    source: Option<&crate::DfsCrossShardSourceFamily>,
-) -> Result<()> {
+fn recorded_content_plan(version: &DfsObjectVersionRecord) -> Result<&crate::DfsContentDurability> {
     let plan = version.content_durability.as_ref().ok_or_else(|| {
         MetadataBackendError::Serde(
             "carried content has no recorded data-generation binding".into(),
@@ -1781,6 +1777,15 @@ fn require_recorded_content_w(
             "carried content has no complete byte identity".into(),
         ));
     }
+    Ok(plan)
+}
+
+fn require_recorded_content_w(
+    tables: &DfsMetadataTables,
+    version: &DfsObjectVersionRecord,
+    source: Option<&crate::DfsCrossShardSourceFamily>,
+) -> Result<()> {
+    let plan = recorded_content_plan(version)?;
     let holders = recorded_content_holder_nodes(tables, version, plan, source);
     let acknowledged = holders
         .into_iter()
@@ -2278,6 +2283,22 @@ fn validate_content_object_binding(
         return Err(MetadataBackendError::Serde(
             "same-byte successor has a mismatched visible version".into(),
         ));
+    }
+    // A repair can restore the very receipt needed to reach W. Its exact
+    // location projection leaves the already-visible head and its bytes intact.
+    // Use the same held-row check as receipt publication. Slot generation and
+    // the head/path preconditions are still checked at prepare and commit.
+    if source.is_none()
+        && object.version == current.version
+        && crate::metadata_records::receipt_recorded_alone_refusal(
+            &record.payload,
+            Some(version),
+            Some(current),
+        )
+        .is_none()
+    {
+        recorded_content_plan(version)?;
+        return Ok(());
     }
     validate_carried_visible_version(tables, record, version, source, local_batch)?;
     Ok(())
@@ -3249,6 +3270,144 @@ mod relocated_content_tests {
                 .remove(&(version.object_id.clone(), version.version.clone(), node(moved)));
         }
         assert!(require_recorded_content_w(&tables, &version, None).is_err());
+    }
+
+    #[test]
+    fn receipt_restores_w_after_placement_owner_retirement() {
+        use crate::DfsPreparedMetadataEffect::{PutObject, PutReceipt};
+        let (relocated, version, retired) = relocated();
+        let mut current = retired.object_metadata.clone().unwrap();
+        current.current_locations = retired.desired_replica_node_ids.clone();
+        let key = (current.object_id.clone(), current.version.clone());
+        let mut tables = DfsMetadataTables::default();
+        tables.apply(DfsMetadataTableOp::PutObject {
+            object: current.clone(),
+        });
+        tables.apply(DfsMetadataTableOp::PutVersion {
+            version: version.clone(),
+        });
+        for receipt in relocated.receipts.into_values() {
+            tables.apply(DfsMetadataTableOp::PutReceipt { receipt });
+        }
+        tables.apply(DfsMetadataTableOp::PutIntent {
+            intent: retired.clone(),
+        });
+        let mut replacement = retired.clone();
+        replacement.intent_id = format!("placement:next:{}:{}", key.0, key.1);
+        replacement.object_metadata = Some(current.clone());
+        replacement.desired_replica_node_ids = version
+            .content_durability
+            .as_ref()
+            .unwrap()
+            .desired_replica_node_ids
+            .clone();
+        tables.apply(DfsMetadataTableOp::PutIntent {
+            intent: replacement,
+        });
+        tables.apply(DfsMetadataTableOp::PutIntentReceipt {
+            receipt: crate::DfsWriteIntentReceipt::from_intent(
+                &retired,
+                time::OffsetDateTime::UNIX_EPOCH,
+            )
+            .unwrap(),
+        });
+        assert!(require_recorded_content_w(&tables, &version, None).is_err());
+
+        let holder = node("written-a");
+        let withdrawal = crate::DfsReplicaReceiptWithdrawalRecord {
+            file_system_id: current.file_system_id.clone(),
+            object_id: current.object_id.clone(),
+            version: current.version.clone(),
+            replica_node_id: holder.clone(),
+            generation: 1,
+        };
+        tables
+            .apply_checked_with_rollback(
+                DfsMetadataTableOp::WithdrawReceipt { withdrawal },
+                &mut DfsMetadataTableRollback::default(),
+            )
+            .unwrap();
+        let mut located = current.clone();
+        located.current_locations.push(holder.clone());
+        let record = |object, receipt| {
+            let payload = DfsPreparedOperationPayload::for_metadata_effects(
+                crate::DfsPreparedOperationScope {
+                    file_system_id: current.file_system_id.clone(),
+                    shard_id: DfsMetadataShardId::new("root"),
+                    owner_epoch: 3,
+                    operation_id: "metadata:replacement-receipt".into(),
+                },
+                vec![crate::DfsNamespaceObjectVersionExpectation {
+                    object_id: current.object_id.clone(),
+                    expected_version: Some(current.version.clone()),
+                }],
+                vec![crate::DfsNamespacePathOccupantExpectation {
+                    path: current.path.clone(),
+                    expected_object_id: Some(current.object_id.clone()),
+                }],
+                vec![PutReceipt { receipt }, PutObject { object }],
+                time::OffsetDateTime::UNIX_EPOCH,
+            )
+            .unwrap();
+            DfsPreparedOperationRecord {
+                digest: DfsPreparedOperationDigest::at_sequence(&payload, 1).unwrap(),
+                payload: Arc::new(payload),
+                status: DfsPreparedOperationStatus::Prepared,
+                committed_entry: None,
+            }
+        };
+        let stale = receipt(&version, &holder);
+        assert!(matches!(
+            validate_metadata_effects(&tables, &record(located.clone(), stale.clone())),
+            Err(MetadataBackendError::ReceiptGenerationSuperseded { .. })
+        ));
+        let mut confirmed = stale;
+        confirmed.generation = 1;
+        let mut planned = confirmed.clone();
+        planned.receipt.event_id = crate::single_round::planned_receipt_event_id(
+            &current.object_id,
+            &current.version,
+            &holder,
+            planned.generation,
+        );
+        assert!(
+            validate_metadata_effect_content_bindings(
+                &tables,
+                &record(located.clone(), planned),
+                None,
+            )
+            .is_err()
+        );
+        let mut changed = located.clone();
+        changed.mode ^= 0o100;
+        assert!(
+            validate_metadata_effect_content_bindings(
+                &tables,
+                &record(changed, confirmed.clone()),
+                None,
+            )
+            .is_err()
+        );
+        let mut wrong_hash = confirmed.clone();
+        wrong_hash.content_hash = Some("blake3:different".into());
+        assert!(
+            validate_metadata_effect_content_bindings(
+                &tables,
+                &record(located.clone(), wrong_hash),
+                None,
+            )
+            .is_err()
+        );
+
+        let repair = record(located, confirmed);
+        validate_metadata_effect_content_bindings(&tables, &repair, None).unwrap();
+        validate_metadata_effects(&tables, &repair).unwrap();
+        let mut rollback = DfsMetadataTableRollback::default();
+        for effect in &repair.metadata_effects {
+            apply_metadata_effect_with_rollback(&mut tables, effect, &mut rollback).unwrap();
+        }
+        require_recorded_content_w(&tables, &version, None).unwrap();
+        assert_eq!(tables.versions[&key], version);
     }
 
     #[test]
