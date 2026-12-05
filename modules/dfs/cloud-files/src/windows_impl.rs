@@ -96,10 +96,12 @@ use crate::{
 
 #[path = "windows_adapter.rs"]
 mod windows_adapter;
+pub(super) use windows_adapter::physical_item_is_directory;
 
 const WINDOWS_TICKS_PER_SECOND: u64 = 10_000_000;
 const UNIX_EPOCH_AS_WINDOWS_FILETIME: u64 = 116_444_736 * WINDOWS_TICKS_PER_SECOND;
-const CLOUD_FILES_PROVIDER_ID: GUID = GUID::from_u128(0xa318f9ce_140b_41bc_9e44_d0f154459584);
+pub(super) const CLOUD_FILES_PROVIDER_ID: GUID =
+    GUID::from_u128(0xa318f9ce_140b_41bc_9e44_d0f154459584);
 const CLOUD_FILES_PROVIDER_ID_TEXT: &str = "a318f9ce140b41bc9e44d0f154459584";
 const CLOUD_FILES_REGISTRATION_RECEIPT_FILE: &str = "registration.sobj";
 const CLOUD_FILES_REGISTRATION_JOURNAL_FILE: &str = "registration-journal.sobj";
@@ -1698,6 +1700,10 @@ fn inspect_cursor_recovery_module_topology(
             CLOUD_FILES_REGISTRATION_LOCK_FILE => {
                 metadata.file_type().is_file() && metadata.len() == 0
             }
+            // Explorer's per-registration list contains only paths whose
+            // decorative properties may need clearing. It carries no DFS
+            // or cursor-recovery authority.
+            "explorer" if metadata.file_type().is_dir() => continue,
             "local-changes" | "namespace-reconciliation" => metadata.file_type().is_dir(),
             CLOUD_FILES_CURSOR_RECOVERY_MARKER_FILE if phase.is_some() => {
                 metadata.file_type().is_file()
@@ -3824,9 +3830,23 @@ fn mount_sifs_cloud_files_inner(
     if terminal_ready_handoff {
         activation.retain_terminal_completion_handoff()?;
     }
+    let mut shell_registration = Ok(());
+    let shell_cache = data_dir
+        .module_runtime_dir()
+        .join(SINOMO_DFS_CLOUD_FILES_MODULE_ID)
+        .join("explorer")
+        .join(format!("{}.sobj", activation.journal().registration_nonce));
     let opened_effects = activate_registration_before_writable_effects_with(
         &mut activation,
-        |activation| register_sync_root(&request, activation.journal(), existing_registration),
+        |activation| {
+            shell_registration = register_sync_root_with_shell(
+                &request,
+                activation.journal(),
+                existing_registration,
+                &data_dir.binary("sinomo-app"),
+            )?;
+            Ok(())
+        },
         |activation| activation.mark_registered(&request),
         |activation| {
             verify_fresh_state_owned_boundary_with(
@@ -4030,7 +4050,10 @@ fn mount_sifs_cloud_files_inner(
     };
     lifecycle.connected = true;
     lifecycle.emit_connected();
-    let emitter = windows_adapter::WorkerLifecycleEmitter::from_lifecycle(lifecycle);
+    let emitter = windows_adapter::WorkerLifecycleEmitter::from_lifecycle(
+        lifecycle,
+        Arc::clone(&explorer_status),
+    );
     let initial_worker_ready = writable_worker_ready(&lifecycle.local_change_sync);
     emitter.emit(
         lifecycle.local_change_sync.clone(),
@@ -4272,12 +4295,7 @@ fn mount_sifs_cloud_files_inner(
         generation
     };
     activation.disarm();
-    match crate::windows_shell::configure_sync_root_status_schema(&request.sync_root) {
-        Ok(()) => writable_worker.enable_explorer_status(),
-        Err(error) => host_log(&format!(
-            "Cloud Files Explorer custom status is unavailable: {error}"
-        )),
-    }
+    writable_worker.enable_explorer_status(shell_registration.map(|()| shell_cache));
     host_log(&format!(
         "Cloud Files registration became ready after worker progress generation {first_progress_generation}"
     ));
@@ -5470,6 +5488,7 @@ struct RegisteredSyncRootInfo {
     provider_version: String,
     sync_root_file_id: u64,
     root_identity: Vec<u8>,
+    native_policies_match: bool,
 }
 
 struct OwnedWin32Handle(HANDLE);
@@ -6243,6 +6262,13 @@ fn query_registered_sync_root_with(
         .position(|unit| *unit == 0)
         .unwrap_or(info.ProviderVersion.len());
     Ok(Some(RegisteredSyncRootInfo {
+        native_policies_match: info.HydrationPolicy.Primary == CF_HYDRATION_POLICY_PROGRESSIVE
+            && info.HydrationPolicy.Modifier
+                == CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED
+            && info.PopulationPolicy.Primary == CF_POPULATION_POLICY_PARTIAL
+            && info.PopulationPolicy.Modifier == CF_POPULATION_POLICY_MODIFIER_NONE
+            && info.InSyncPolicy == CF_INSYNC_POLICY_TRACK_ALL
+            && info.HardLinkPolicy == CF_HARDLINK_POLICY_NONE,
         provider_name: String::from_utf16_lossy(&info.ProviderName[..provider_name_len]),
         provider_version: String::from_utf16_lossy(&info.ProviderVersion[..provider_version_len]),
         sync_root_file_id: info.SyncRootFileId as u64,
@@ -6775,6 +6801,23 @@ fn prepare_registration_activation(
     Ok((journal, state_owned))
 }
 
+/// WinRT writes the underlying CFAPI registration as well as the Shell
+/// mapping. Keep the nonce-bound identity through both writes and restore the
+/// native Partial population policy before exposing callbacks.
+fn register_sync_root_with_shell(
+    request: &CloudFilesMountRequest,
+    journal: &RegistrationJournal,
+    existing: bool,
+    app: &Path,
+) -> Result<Result<(), String>, CloudFilesModuleError> {
+    register_sync_root(request, journal, existing)?;
+    let shell = crate::windows_shell::configure_sync_root_status_schema(journal, app);
+    if !matches!(shell, Ok(false)) {
+        register_sync_root(request, journal, true)?;
+    }
+    Ok(shell.map(|_| ()))
+}
+
 fn register_sync_root(
     request: &CloudFilesMountRequest,
     journal: &RegistrationJournal,
@@ -6796,6 +6839,15 @@ fn register_sync_root(
                 request.sync_root.display()
             ),
         });
+    }
+    if was_registered {
+        let observed = query_registered_sync_root(&journal.sync_root)?.ok_or_else(|| {
+            CloudFilesModuleError {
+                code: "registration-no-longer-present".into(),
+                detail: "owned native registration disappeared before update".into(),
+            }
+        })?;
+        verify_journal_registration_ownership(journal, &observed)?;
     }
     let sync_root_wide = wide_path(&request.sync_root);
     let provider_name = wide_str(&request.provider_name);
@@ -6853,6 +6905,15 @@ fn register_sync_root(
             ),
         })?;
     verify_journal_registration_ownership(journal, &observed)?;
+    if !observed.native_policies_match {
+        return Err(CloudFilesModuleError {
+            code: "registered-root-policy-mismatch".into(),
+            detail: format!(
+                "Windows did not retain the requested native Cloud Files policies for {}",
+                request.sync_root.display()
+            ),
+        });
+    }
     if observed.provider_version != request.provider_version {
         return Err(CloudFilesModuleError {
             code: "registered-provider-version-mismatch".to_string(),
@@ -6870,12 +6931,37 @@ fn register_sync_root(
 fn unregister_journal_owned_registration(
     journal: &RegistrationJournal,
 ) -> Result<bool, CloudFilesModuleError> {
-    let Some(observed) = query_registered_sync_root(&journal.sync_root)? else {
+    let observed = query_registered_sync_root(&journal.sync_root)?;
+    if let Some(observed) = &observed {
+        verify_journal_registration_ownership(journal, observed)?;
+    } else if !journal
+        .sync_root
+        .try_exists()
+        .map_err(error("inspect-explorer-root"))?
+    {
         return Ok(false);
-    };
-    verify_journal_registration_ownership(journal, &observed)?;
-    unregister_sync_root_after_verification(&journal.sync_root)?;
-    Ok(true)
+    } else {
+        validate_owned_sync_root_physical_identity_with(
+            &journal.sync_root,
+            journal.sync_root_file_id,
+            || ensure_owned_sync_root_is_plain_directory(&journal.sync_root),
+            || sync_root_file_index(&journal.sync_root),
+        )?;
+    }
+    if crate::windows_shell::unregister_owned_shell_root(journal).map_err(|detail| {
+        CloudFilesModuleError {
+            code: "unregister-explorer-root".into(),
+            detail,
+        }
+    })? {
+        verify_registration_absent(&journal.sync_root)?;
+        Ok(true)
+    } else if observed.is_some() {
+        unregister_sync_root_after_verification(&journal.sync_root)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 fn registration_ownership_disposition(
@@ -7329,6 +7415,196 @@ mod tests {
     use super::*;
     use sinomo_runtime::dfs::DfsMessageResponse;
     use sinomo_runtime::network::{ObjectRpcCall, ObjectRpcResponse, ObjectRpcResult};
+
+    #[test]
+    fn explorer_adopts_populated_native_root_and_recovers_custom_badges() {
+        use crate::windows_shell::{
+            CloudFilesExplorerStatusProjector, configure_sync_root_status_schema,
+        };
+        use crate::windows_sync::CloudFilesExplorerItemStatus;
+        let fixture = CursorRecoveryTestDir::new("explorer-adoption");
+        let root = fixture.path().join("sync-root");
+        fs::create_dir(&root).unwrap();
+        let hydrated = root.join("resident.txt");
+        fs::write(&hydrated, b"retained local bytes").unwrap();
+        let data = SinomoDataDir::new(fixture.path().join("data"));
+        let request = CloudFilesMountRequest::new(&root);
+        let (journal, _) =
+            prepare_registration_activation(&request, &data, RecoveredRegistration::Fresh, false)
+                .unwrap();
+        register_sync_root(&request, &journal, false).unwrap();
+        struct Cleanup(RegistrationJournal);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = unregister_journal_owned_registration(&self.0);
+            }
+        }
+        let cleanup = Cleanup(journal.clone());
+        let h = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&hydrated)
+            .unwrap();
+        let ident = CloudFilesPlaceholderIdentity::new(
+            root.to_string_lossy(),
+            "/",
+            "/resident.txt",
+            "object",
+            "version",
+            None,
+        );
+        let bytes = encode_placeholder_identity(&ident).unwrap();
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            windows::Win32::Storage::CloudFilters::CfConvertToPlaceholder(
+                HANDLE(h.as_raw_handle()),
+                Some(bytes.as_ptr().cast()),
+                bytes.len() as u32,
+                windows::Win32::Storage::CloudFilters::CF_CONVERT_FLAG_MARK_IN_SYNC,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        drop(h);
+        let marker = wide_str("online.txt");
+        let mut entry = CF_PLACEHOLDER_CREATE_INFO {
+            RelativeFileName: PCWSTR(marker.as_ptr()),
+            FileIdentity: bytes.as_ptr().cast(),
+            FileIdentityLength: bytes.len() as u32,
+            Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+            ..Default::default()
+        };
+        entry.FsMetadata.BasicInfo.FileAttributes = FILE_ATTRIBUTE_NORMAL.0;
+        entry.FsMetadata.FileSize = 4096;
+        let wide = wide_path(&root);
+        unsafe {
+            CfCreatePlaceholders(
+                PCWSTR(wide.as_ptr()),
+                std::slice::from_mut(&mut entry),
+                CF_CREATE_FLAG_NONE,
+                None,
+            )
+        }
+        .unwrap();
+        entry.Result.ok().unwrap();
+        let online = root.join("online.txt");
+        let before_online = windows_adapter::query_placeholder_state(&online).unwrap();
+        let before_id = sync_root_file_index(&root).unwrap();
+        let app = data.binary("sinomo-app");
+        register_sync_root_with_shell(&request, &journal, true, &app)
+            .unwrap()
+            .expect("adopt existing owned registration");
+        assert!(
+            !configure_sync_root_status_schema(&journal, &app).unwrap(),
+            "same registration needs no Shell rewrite"
+        );
+        assert_eq!(before_id, sync_root_file_index(&root).unwrap());
+        assert!(
+            query_registered_sync_root(&root)
+                .unwrap()
+                .unwrap()
+                .native_policies_match
+        );
+        let mut wrong_folder = journal.clone();
+        wrong_folder.sync_root = fixture.path().join("other-root");
+        fs::create_dir(&wrong_folder.sync_root).unwrap();
+        assert!(configure_sync_root_status_schema(&wrong_folder, &app).is_err());
+        assert!(crate::windows_shell::unregister_owned_shell_root(&wrong_folder).is_err());
+        let mut wrong = journal.clone();
+        wrong.root_identity.push(0);
+        assert!(configure_sync_root_status_schema(&wrong, &app).is_err());
+        assert!(crate::windows_shell::unregister_owned_shell_root(&wrong).is_err());
+        // The adopting process can still read the cached bytes and identities
+        // after a disconnect, before establishing its next callback connection.
+        assert_eq!(fs::read(&hydrated).unwrap(), b"retained local bytes");
+        assert_eq!(
+            windows_adapter::query_placeholder_state(&hydrated).unwrap(),
+            Some((true, Some(ident)))
+        );
+        assert_eq!(
+            before_online,
+            windows_adapter::query_placeholder_state(&online).unwrap()
+        );
+        unsafe extern "system" fn empty_directory(
+            info: *const CF_CALLBACK_INFO,
+            _: *const CF_CALLBACK_PARAMETERS,
+        ) {
+            let info = unsafe { &*info };
+            let count =
+                unsafe { &*(info.CallbackContext as *const std::sync::atomic::AtomicUsize) };
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            unsafe {
+                transfer_placeholders(
+                    info,
+                    Vec::new(),
+                    0,
+                    CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+                    STATUS_SUCCESS,
+                )
+            };
+        }
+        let counts = std::sync::atomic::AtomicUsize::new(0);
+        let callbacks = [
+            CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
+                Callback: Some(empty_directory),
+            },
+            CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_NONE,
+                Callback: None,
+            },
+        ];
+        let key = unsafe {
+            CfConnectSyncRoot(
+                PCWSTR(wide.as_ptr()),
+                callbacks.as_ptr(),
+                Some((&raw const counts).cast()),
+                CF_CONNECT_FLAG_NONE,
+            )
+        }
+        .unwrap();
+        let mut connection = CloudFilesConnection::new(key, root.clone());
+        let index = fixture.path().join("tags.sobj");
+        let mut badges = CloudFilesExplorerStatusProjector::new(root.clone(), "/".into());
+        badges.enable(Ok(index.clone()));
+        let before_badges = counts.load(std::sync::atomic::Ordering::Relaxed);
+        badges.set_desired(BTreeMap::from([
+            (
+                "/resident.txt".into(),
+                CloudFilesExplorerItemStatus::Retrying,
+            ),
+            ("/missing.txt".into(), CloudFilesExplorerItemStatus::Failed),
+        ]));
+        assert_eq!(
+            counts.load(std::sync::atomic::Ordering::Relaxed),
+            before_badges,
+            "a missing badge target must not trigger population"
+        );
+        assert!(badges.warning().is_some());
+        assert!(badges.next_retry_in().is_some());
+        assert!(
+            crate::windows_shell::tests::shell_contains_label(&hydrated, "Retrying"),
+            "a failed sibling must not block the valid badge"
+        );
+        drop(badges);
+        let mut restarted = CloudFilesExplorerStatusProjector::new(root.clone(), "/".into());
+        restarted.enable(Ok(index.clone()));
+        assert!(restarted.warning().is_none(), "{:?}", restarted.warning());
+        assert!(!index.exists());
+        assert!(
+            !crate::windows_shell::tests::shell_contains_label(&hydrated, "Retrying"),
+            "restart clears a previously set badge"
+        );
+        connection.disconnect().unwrap();
+        assert!(
+            !configure_sync_root_status_schema(&journal, &app).unwrap(),
+            "disconnect retains the Explorer registration"
+        );
+        assert!(unregister_journal_owned_registration(&cleanup.0).unwrap());
+        assert!(query_registered_sync_root(&root).unwrap().is_none());
+        assert_eq!(fs::read(&hydrated).unwrap(), b"retained local bytes");
+    }
 
     #[test]
     fn terminal_placeholder_page_completes_in_one_transfer() {

@@ -129,10 +129,13 @@ remote publication.
 ## File Explorer Status
 
 Windows remains the owner of Explorer-visible state. CFAPI supplies the normal
-availability, hydration, pinning, and in-sync badges. After the registration
-reaches its durable `Ready` boundary, the provider also registers a bounded
-custom-property vocabulary and pushes exceptional or transitional state with
-`StorageProviderItemProperties.SetAsync`:
+availability, hydration, pinning, and in-sync badges. The provider registers the
+owned folder with the Windows Shell for the signed-in user. Explorer shows the
+Sinomo name and icon and can display the provider's custom file states. Shell
+registration shares the native root's identity and ownership checks. The
+provider restores its sparse population policy before connecting callbacks.
+Once the mount reaches `Ready`, it publishes outstanding file states with
+`StorageProviderItemProperties.SetAsync`.
 
 | Durable provider state | Explorer status |
 |---|---|
@@ -150,11 +153,12 @@ several retained facts affect one path, the most severe state wins.
 This is a push-only projection over in-memory representations of already
 durable queue and reconciliation state. Explorer never loads a Sinomo COM
 server and cannot call DFS, networking, or the queue while rendering a folder.
-The projector compares the desired state with its last attempted state, so an
-unchanged worker pass makes no shell call and settled idle makes no status
-write. Shell-property registration or publication failure is non-authoritative:
-the mount continues with standard CFAPI badges and logs the ancillary failure
-without starting a retry loop.
+The projector records which paths may carry a custom badge before asking
+Windows to set it. At startup it uses the writeback queue and conflict records
+to restore current badges and clear obsolete ones. Successful publications are
+cached. Failed publications receive bounded retries, and Settings > Storage
+shows outstanding Explorer integration errors. Settled idle requires no shell
+calls or status writes.
 
 ## Remote Changes to NTFS
 

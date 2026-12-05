@@ -221,13 +221,13 @@ conflict, or failure state; a healthy completed file deliberately has no custom
 label. Add the **Status** column in Explorer when the current layout does not
 show it.
 
-If a pending operation is visible in `sinomo dfs mount --status --json` but no
-custom label appears, inspect the daemon log for `Cloud Files Explorer custom
-status` or `Cloud Files Explorer status update`. Custom-property registration
-is ancillary, so its failure does not stop hydration or writeback and Sinomo Agent
-does not poll or repeatedly write merely to recover decoration. Record the
-Windows version, exact build, mount path, affected item, and log message before
-remounting with a corrected build.
+In **Settings > Storage**, refresh **SIFS mount** and check its status detail.
+`Explorer status unavailable` identifies a Shell registration or badge
+publication error. The same detail is available in
+`sinomo dfs mount --status --json` along with the actual writeback state.
+Sinomo retries failed badge updates and reconciles its previously tagged
+paths when the provider starts. Preserve the exact error, affected item,
+mount path, and Windows version when reporting a persistent problem.
 
 ## A Rollout Is Stuck or Failed
 

@@ -572,13 +572,14 @@ subtree to project (for example `/`). Enable **Durable writable cloud sync**
 for a writable mount. The current supervisor supports one such mapping per
 node, and the read-only live mount status appears on the same page.
 
-File Explorer continues to show Windows' standard Cloud Files availability and
-in-sync badges. For writable mounts it also shows **Waiting to upload**,
+Open **Sinomo** in File Explorer's navigation pane, or open the configured
+sync root directly. In **Details** view, the **Status** column shows Windows'
+standard Cloud Files availability and in-sync badges. It also shows **Waiting to upload**,
 **Uploading**, **Retrying**, **Conflict**, or **Sync failed** while Sinomo Agent has
 matching durable work or attention evidence. A successfully completed item
-returns to the normal Windows in-sync status. These properties are pushed only
-when state changes; opening an Explorer folder does not query SIFS or start a
-background status scan.
+returns to the normal Windows in-sync status. Explorer reads these properties
+from Windows. Browsing a folder or reading online-only content can separately
+request directory entries or file bytes from SIFS.
 
 Disable the mount through `sinomo dfs mount --disable` rather than deleting the
 projected directory or unregistering it through Windows tools. The supervisor

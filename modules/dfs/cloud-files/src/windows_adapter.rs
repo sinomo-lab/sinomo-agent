@@ -3061,6 +3061,30 @@ fn first_physical_entry(
     Ok(Some((find, data)))
 }
 
+/// An Explorer decoration may only touch an entry already on disk. Walk from
+/// the known root so that a missing intermediate name cannot request population.
+pub(crate) fn physical_item_is_directory(root: &Path, path: &Path) -> Result<Option<bool>, String> {
+    let suffix = path
+        .strip_prefix(root)
+        .map_err(|_| format!("Explorer item {} escaped its root", path.display()))?;
+    let mut current = root.to_path_buf();
+    let mut directory = true;
+    for component in suffix.components() {
+        if !directory {
+            return Ok(None);
+        }
+        let Component::Normal(name) = component else {
+            return Err("invalid Explorer item component".into());
+        };
+        current.push(name);
+        let Some((_find, data)) = first_physical_entry(&current)? else {
+            return Ok(None);
+        };
+        directory = data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    }
+    Ok(Some(directory))
+}
+
 fn physical_directory_entries(path: &Path) -> Result<Vec<PhysicalDirectoryEntryName>, String> {
     let Some((find, mut data)) = first_physical_entry(&path.join("*"))? else {
         return Ok(Vec::new());
@@ -4163,7 +4187,7 @@ fn sifs_to_local(sync_root: &Path, root_path: &str, path: &str) -> Result<PathBu
     Ok(local)
 }
 
-fn query_placeholder_state(
+pub(super) fn query_placeholder_state(
     path: &Path,
 ) -> Result<Option<(bool, Option<CloudFilesPlaceholderIdentity>)>, String> {
     probe_placeholder_state(path).map_err(|error| match error {
@@ -5353,14 +5377,19 @@ pub(super) fn build_writable_worker<T: DfsMessageTransport>(
 
 #[derive(Clone)]
 pub(super) struct WorkerLifecycleEmitter {
+    explorer_status: SharedExplorerStatusProjector,
     sync_root: PathBuf,
     root_path: String,
     placeholders_created: u64,
 }
 
 impl WorkerLifecycleEmitter {
-    pub(super) fn from_lifecycle(lifecycle: &MountLifecycleState) -> Self {
+    pub(super) fn from_lifecycle(
+        lifecycle: &MountLifecycleState,
+        explorer_status: SharedExplorerStatusProjector,
+    ) -> Self {
         Self {
+            explorer_status,
             sync_root: lifecycle.sync_root.clone(),
             root_path: lifecycle.root_path.clone(),
             placeholders_created: lifecycle.placeholders_created,
@@ -5386,9 +5415,19 @@ impl WorkerLifecycleEmitter {
             event.detail.push_str("; background reconciliation: ");
             event.detail.push_str(phase);
         }
+        if let Some(warning) = self.explorer_warning() {
+            event.detail.push_str("; Explorer status unavailable: ");
+            event.detail.push_str(&warning);
+        }
         host_emit_event(&CloudFilesModuleEvent::MountLifecycle(event));
     }
 
+    fn explorer_warning(&self) -> Option<String> {
+        self.explorer_status
+            .lock()
+            .ok()
+            .and_then(|status| status.warning().map(str::to_owned))
+    }
     fn emit_failed(
         &self,
         status: CloudFilesLocalChangeSyncStatus,
@@ -5488,6 +5527,7 @@ impl WindowsWritableWorkerHandle {
                 let last_generation = AtomicU64::new(initial_generation);
                 let mut last_emitted_status = None;
                 let mut last_emitted_phase = None;
+                let mut last_explorer_warning = None;
                 let mut last_lifecycle_emit = None;
                 let mut cursor_recovery_terminal_emitted = false;
                 let run_result = catch_unwind(AssertUnwindSafe(|| {
@@ -5534,15 +5574,17 @@ impl WindowsWritableWorkerHandle {
                         last_generation.store(generation, Ordering::SeqCst);
                         let now = Instant::now();
                         let phase = worker.ordinary_reconciliation_phase();
+                        let warning = progress_emitter.explorer_warning();
                         if worker_lifecycle_emission_due(
                             last_emitted_status.as_ref(),
                             &status,
-                            phase != last_emitted_phase,
+                            phase != last_emitted_phase || warning != last_explorer_warning,
                             last_lifecycle_emit
                                 .map(|emitted: Instant| now.saturating_duration_since(emitted)),
                         ) {
                             last_emitted_status = Some(status.clone());
                             last_emitted_phase = phase;
+                            last_explorer_warning = warning;
                             last_lifecycle_emit = Some(now);
                             progress_emitter.emit(status, true, ready, generation, phase);
                         }
@@ -5559,8 +5601,16 @@ impl WindowsWritableWorkerHandle {
                                     .send(CursorRecoveryWorkerProgress::Advanced(generation));
                             }
                         }
-                        reasons =
-                            thread_wake.wait(&thread_cancelled, worker.next_scheduled_work_in());
+                        let shell_retry = thread_explorer_status
+                            .lock()
+                            .ok()
+                            .and_then(|status| status.next_retry_in());
+                        let deadline = worker
+                            .next_scheduled_work_in()
+                            .into_iter()
+                            .chain(shell_retry)
+                            .min();
+                        reasons = thread_wake.wait(&thread_cancelled, deadline);
                         if let Some(detail) = thread_wake.take_failure() {
                             return Err(crate::windows_sync::CloudFilesWindowsSyncError {
                                 code: "namespace-event-stream",
@@ -5622,8 +5672,9 @@ impl WindowsWritableWorkerHandle {
         })
     }
 
-    pub(super) fn enable_explorer_status(&self) {
-        enable_explorer_status(&self.explorer_status);
+    pub(super) fn enable_explorer_status(&self, cache_file: Result<PathBuf, String>) {
+        enable_explorer_status(&self.explorer_status, cache_file);
+        self.wake.signal_control();
     }
 
     pub(super) fn wait_for_stop_or_cancellation(
