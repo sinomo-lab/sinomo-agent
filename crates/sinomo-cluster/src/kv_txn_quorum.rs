@@ -39,8 +39,8 @@ use crate::raft_quorum::{
     commit_cluster_raft_command_compact_with_quorum_async_with_host,
     commit_cluster_raft_command_with_control_plane_driver,
     commit_cluster_raft_command_with_quorum_async_with_host,
-    read_cluster_raft_with_read_index_async_with_projection_policy,
     read_cluster_raft_with_read_index_attempt_async_with_host_and_admission,
+    read_cluster_raft_with_read_index_attempt_async_with_projection_policy,
     read_cluster_raft_with_read_index_attempt_async_with_projection_policy_and_admission,
     read_cluster_raft_with_read_index_attempt_with_transport, run_cluster_raft_supervised_blocking,
 };
@@ -1763,7 +1763,7 @@ where
                 deadline,
                 "authoritative KV refreshed post-miss ReadIndex",
             )?;
-            if let Some(read) = read_cluster_raft_with_read_index_async_with_projection_policy(
+            let attempt = read_cluster_raft_with_read_index_attempt_async_with_projection_policy(
                 runtime,
                 paths,
                 state,
@@ -1787,8 +1787,8 @@ where
                 },
                 host,
             )
-            .await?
-            {
+            .await?;
+            if let Some(read) = resend.read_or_retry(attempt)? {
                 return Ok(read);
             }
             fence = prepare_authoritative_barrier_fence(runtime, paths, state, deadline).await?;
@@ -1940,7 +1940,7 @@ where
                 deadline,
                 "authoritative KV post-barrier ReadIndex",
             )?;
-            if let Some(read) = read_cluster_raft_with_read_index_async_with_projection_policy(
+            let attempt = read_cluster_raft_with_read_index_attempt_async_with_projection_policy(
                 runtime,
                 paths,
                 state,
@@ -1964,8 +1964,8 @@ where
                 },
                 host,
             )
-            .await?
-            {
+            .await?;
+            if let Some(read) = resend.read_or_retry(attempt)? {
                 return Ok(read);
             }
             fence = prepare_authoritative_barrier_fence(runtime, paths, state, deadline).await?;
@@ -2142,29 +2142,6 @@ fn read_cluster_kv_authoritative_snapshot_with_read_index_attempt_sync(
     attempt
 }
 
-fn read_cluster_kv_authoritative_snapshot_with_read_index_sync(
-    paths: &ClusterPaths,
-    state: &mut ClusterBootstrapState,
-    options: ClusterKvTxnQuorumOptions,
-    deadline: Instant,
-    host: &mut impl ClusterKvTxnQuorumHost,
-) -> Result<Option<KvAuthoritativeRead<KvSnapshot>>, NetworkError> {
-    match read_cluster_kv_authoritative_snapshot_with_read_index_attempt_sync(
-        paths, state, options, deadline, host,
-    )? {
-        ClusterRaftReadIndexAttempt::Confirmed(read) => Ok(Some(read)),
-        ClusterRaftReadIndexAttempt::NeedsBarrier(_) => Ok(None),
-        ClusterRaftReadIndexAttempt::NotLeader => Err(NetworkError::ClusterReadOnly {
-            detail: "local node lost verified Raft leadership before ReadIndex preparation"
-                .to_string(),
-        }),
-        ClusterRaftReadIndexAttempt::ForwardOnly(reason) => Err(reason.into_error()),
-        ClusterRaftReadIndexAttempt::LocalAdmissionBusy => Err(NetworkError::ClusterReadOnly {
-            detail: "local Raft admission was busy before ReadIndex preparation".to_string(),
-        }),
-    }
-}
-
 fn commit_cluster_kv_authoritative_barrier_sync(
     paths: &ClusterPaths,
     state: &mut ClusterBootstrapState,
@@ -2195,9 +2172,10 @@ fn commit_cluster_kv_authoritative_barrier_sync_with_initial_fence(
     'refence: loop {
         *state = fence.projected_state.clone();
         if fence.read_state.has_current_term_commit {
-            if let Some(read) = read_cluster_kv_authoritative_snapshot_with_read_index_sync(
+            let attempt = read_cluster_kv_authoritative_snapshot_with_read_index_attempt_sync(
                 paths, state, options, deadline, host,
-            )? {
+            )?;
+            if let Some(read) = resend.read_or_retry(attempt)? {
                 return Ok(read);
             }
             fence = prepare_authoritative_barrier_fence_sync(paths, state, deadline)?;
@@ -2340,9 +2318,10 @@ fn commit_cluster_kv_authoritative_barrier_sync_with_initial_fence(
                 return authoritative_read_from_commit(result, state);
             }
             SyncBarrierReadRole::Waiter => {
-                if let Some(read) = read_cluster_kv_authoritative_snapshot_with_read_index_sync(
+                let attempt = read_cluster_kv_authoritative_snapshot_with_read_index_attempt_sync(
                     paths, state, options, deadline, host,
-                )? {
+                )?;
+                if let Some(read) = resend.read_or_retry(attempt)? {
                     return Ok(read);
                 }
                 fence = prepare_authoritative_barrier_fence_sync(paths, state, deadline)?;
@@ -10317,6 +10296,7 @@ mod tests {
         hold_resident_on_fanout: bool,
         probes: usize,
         probe_waves: Vec<Instant>,
+        first_wave: Option<tokio::sync::oneshot::Sender<()>>,
         accepted_appends: usize,
         holders: Vec<std::thread::JoinHandle<()>>,
         /// How long a forwarded point read waits on the peer, as a peer
@@ -10341,6 +10321,7 @@ mod tests {
                 hold_resident_on_fanout,
                 probes: 0,
                 probe_waves: Vec::new(),
+                first_wave: None,
                 accepted_appends: 0,
                 holders: Vec::new(),
                 forward_stall: Duration::from_secs(60),
@@ -10454,6 +10435,9 @@ mod tests {
                 .any(|(_, request, _)| request.read_index_probe)
             {
                 self.probe_waves.push(Instant::now());
+                if let Some(started) = self.first_wave.take() {
+                    let _ = started.send(());
+                }
             }
             let mut accepted = 0_usize;
             let mut outcomes = Vec::new();
@@ -10702,6 +10686,80 @@ mod tests {
                 host.wave_gaps()
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ordinary_append_wakes_a_declined_read_and_the_new_wave_proves_it() {
+        let fixture = cold_barrier_fixture("read-index-ordinary-append-wake");
+        commit_current_term_barrier(&fixture);
+        crate::hold_cluster_kv_read_index_resend_fallback_for_test(&fixture.paths, true);
+        let mut reader = UnconfirmedReadIndexHost::new(
+            &fixture.paths,
+            &fixture.local,
+            2,
+            UnconfirmedProbe::Rejected,
+            false,
+        );
+        let mut writer = UnconfirmedReadIndexHost::new(
+            &fixture.paths,
+            &fixture.local,
+            0,
+            UnconfirmedProbe::Rejected,
+            false,
+        );
+        let (started, first_wave) = tokio::sync::oneshot::channel();
+        reader.first_wave = Some(started);
+        let mut state = fixture.state.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let budget = Duration::from_secs(3);
+        let options = crate::ClusterControlPlaneTimeouts::default_daemon_transport()
+            .kv_txn_quorum_options(true);
+        let read = commit_cluster_kv_authoritative_barrier_then_read_with_initial_fence_and_projection_policy(
+            &runtime, &fixture.paths, &mut state, options, Instant::now() + budget, None,
+            ClusterRaftReadProjectionPolicy::DeadlineBounded,
+            |storage| storage.read_index_entry("/test/full-view"), &mut reader,
+        );
+        let write = async {
+            first_wave
+                .await
+                .expect("the read dispatched its first wave");
+            let mut caller = fixture.state.clone();
+            crate::raft_quorum::commit_cluster_raft_command_compact_with_quorum_async_with_host(
+                &runtime,
+                &fixture.paths,
+                &mut caller,
+                KvCommandRequest::generated(KvCommand::Op(KvOp::Put {
+                    key: "/test/full-view".to_string(),
+                    value: b"committed".to_vec(),
+                    lease_id: None,
+                })),
+                ClusterKvRaftQuorumCommitOptions { timeout: budget },
+                options.raft_append_replication_options,
+                &mut writer,
+            )
+            .await
+            .unwrap()
+        };
+        let (read, _commit) = tokio::join!(read, write);
+        let read = read.expect("ordinary voter progress wakes the read with its timer held");
+        assert!(matches!(
+            read.authority.basis,
+            sinomo_kv::KvAuthorityBasis::CurrentTermQuorum {
+                voter_acks: 2,
+                required_quorum: 2,
+            }
+        ));
+        assert_eq!(
+            reader.probe_waves.len(),
+            2,
+            "the read sent a fresh proof wave"
+        );
+        assert_eq!(read.value.unwrap().value, b"committed");
+        assert!(writer.accepted_appends > 0);
+        assert_eq!(
+            reader.accepted_appends, 0,
+            "the read did not append a barrier"
+        );
     }
 
     /// A leader whose term already holds a commit re-confirms an authoritative
