@@ -10,6 +10,9 @@ mod native_policy_tests;
 #[path = "placement/native_start_checkpoint_tests.rs"]
 mod native_start_checkpoint_tests;
 #[cfg(test)]
+#[path = "placement/receipt_cleanup_native_tests.rs"]
+mod receipt_cleanup_native_tests;
+#[cfg(test)]
 #[path = "placement/recorded_holder_native_tests.rs"]
 mod recorded_holder_native_tests;
 
@@ -172,8 +175,17 @@ pub(crate) struct PlacementPageAuthority {
 
 enum PlacementIntentAuthority {
     Ordinary,
-    Managed(DfsPlacementAuthorityPermit),
+    Managed {
+        permit: DfsPlacementAuthorityPermit,
+        cleanup: Option<PlacementCleanup>,
+    },
     Stale,
+}
+
+/// Scope of an active job whose permit the caller still holds after receipt publication.
+pub(crate) struct PlacementCleanup {
+    intent_id: String,
+    path: String,
 }
 
 struct PreparedPlacementObject {
@@ -2749,42 +2761,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .iter()
             .cloned()
             .collect::<BTreeSet<_>>();
-        let retained_nodes =
-            if self.retained_file_content_is_live(object_id, expected_version, &content_hash)? {
-                let backend = self
-                    .metadata_backend
-                    .as_ref()
-                    .expect("retained version has metadata");
-                let version = backend
-                    .get_version(object_id, expected_version)?
-                    .ok_or_else(|| DfsError::Metadata {
-                        message: "retained placement version disappeared".into(),
-                    })?;
-                let durability = version
-                    .content_durability
-                    .ok_or_else(|| DfsError::Metadata {
-                        message: "retained placement version has no durable repair plan".into(),
-                    })?;
-                durability
-                    .desired_replica_node_ids
-                    .into_iter()
-                    .collect::<BTreeSet<_>>()
-            } else {
-                BTreeSet::new()
-            };
-        let previous_placement_locations = current.difference(&desired).collect::<Vec<_>>();
-        let replaces_current_locations = !previous_placement_locations.is_empty();
-        let location_removals = previous_placement_locations
-            .into_iter()
-            .filter(|node_id| {
-                !retained_nodes.contains(*node_id)
-                    && !self
-                        .content_pin_node_ids
-                        .get(object_id)
-                        .is_some_and(|pinned| pinned.contains(*node_id))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let retained =
+            self.retained_file_content_is_live(object_id, expected_version, &content_hash)?;
+        let replaces_current_locations = current.iter().any(|node| !desired.contains(node));
         if desired.is_subset(&current)
             && !replaces_current_locations
             && !policy_changed
@@ -2893,27 +2872,173 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             self.coordinator
                 .record_durable_receipt(&intent_id, node_id)?;
         }
-        if !retained_nodes.is_empty() {
+        if retained {
             self.activate_file_history_repair_roots(BTreeSet::from([(
                 object_id.clone(),
                 expected_version.clone(),
             )]))?;
         }
         if desired.is_subset(&current) {
-            for node_id in location_removals {
-                self.mark_remote_read_location_missing(
-                    object_id,
-                    expected_version,
-                    &Some(content_hash.clone()),
-                    &node_id,
-                )?;
-            }
+            self.prune_confirmed_placement_locations(
+                object_id,
+                expected_version,
+                &object.content_hash,
+                &intent_id,
+                path,
+            )?;
             self.cleanup_committed_pending_write_if_repaired(&intent_id);
             return Ok(());
         }
         // The new placement intent's missing targets are needs in the shard's
         // repair index; the primary's executor schedules them.
         Ok(())
+    }
+
+    pub(crate) fn put_confirmed_repair_receipt(
+        &mut self,
+        cleanup: Option<&PlacementCleanup>,
+        file_system_id: &DfsFileSystemId,
+        object_id: &DfsObjectId,
+        version: &DfsVersion,
+        node: &NodeId,
+        hash: &str,
+        generation: u64,
+    ) -> Result<bool, DfsError> {
+        let inserted =
+            self.put_metadata_receipt(file_system_id, object_id, version, node, hash, generation)?;
+        if let Some(cleanup) = cleanup {
+            // The positive receipt has its own durable outcome. On cleanup
+            // failure the job's verification pass still owns the obsolete slots.
+            if let Err(error) = self.prune_confirmed_placement_locations(
+                object_id,
+                version,
+                &Some(hash.to_owned()),
+                &cleanup.intent_id,
+                &cleanup.path,
+            ) {
+                tracing::warn!(target: "sinomo.dfs.placement", %object_id, %version,
+                    intent_id = %cleanup.intent_id, %error, "placement cleanup deferred to job verification");
+            }
+        }
+        Ok(inserted)
+    }
+
+    /// Called under the job's mutation permit and a refreshed, journal-fenced
+    /// read scope. The exact full owner and every desired slot must still agree.
+    pub(crate) fn obsolete_confirmed_placement_locations(
+        &self,
+        backend: &dyn crate::DfsMetadataBackend,
+        shard: &crate::DfsMetadataShardId,
+        current: &DfsObjectMetadata,
+        intent_id: &str,
+    ) -> Result<Vec<NodeId>, DfsError> {
+        let Some(hash) = current.content_hash.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let Some(plan) =
+            crate::content_durability::current_placement_durability_for_intent_from_backend(
+                backend, current, intent_id,
+            )?
+        else {
+            return Ok(Vec::new());
+        };
+        let desired = &plan.desired_replica_node_ids;
+        let mut obsolete = current
+            .current_locations
+            .iter()
+            .filter(|node| !desired.contains(node))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if obsolete.is_empty()
+            || !desired
+                .iter()
+                .all(|node| current.current_locations.contains(node))
+        {
+            return Ok(Vec::new());
+        }
+        for node in desired {
+            let Some(holder) =
+                backend.get_receipt_on_shard(shard, &current.object_id, &current.version, node)?
+            else {
+                return Ok(Vec::new());
+            };
+            if holder.replica_node_id != *node
+                || holder.receipt.file_system_id != current.file_system_id
+                || holder.receipt.object_id != current.object_id
+                || holder.receipt.committed_version != current.version
+                || holder.content_hash.as_deref() != Some(hash)
+                || holder.generation
+                    != backend.receipt_slot_generation(
+                        &current.object_id,
+                        &current.version,
+                        node,
+                    )?
+            {
+                return Ok(Vec::new());
+            }
+        }
+        // An interrupted birth can leave its predecessor executable. Let the
+        // ordinary scan retire it before removing any of its holders.
+        let mut cursor = None;
+        loop {
+            let page = backend.intents_for_object_version_page(
+                &current.object_id,
+                &current.version,
+                cursor.as_ref(),
+                128,
+            )?;
+            for intent in &page.intents {
+                if intent.intent_id != intent_id
+                    && intent.publication.is_current()
+                    && intent.status == crate::DfsWriteIntentStatus::Committed
+                    && backend
+                        .get_intent_receipt(&current.object_id, &intent.intent_id)?
+                        .is_none()
+                {
+                    return Ok(Vec::new());
+                }
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+
+        if self.retained_file_content_is_live(&current.object_id, &current.version, hash)? {
+            let original = backend
+                .get_version(&current.object_id, &current.version)?
+                .and_then(|version| version.content_durability)
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "retained placement version has no durable repair plan".into(),
+                })?;
+            obsolete.retain(|node| !original.desired_replica_node_ids.contains(node));
+        }
+        for node in self.content_pin_nodes(&current.object_id) {
+            obsolete.remove(&node);
+        }
+        let data_dir = self
+            .publication_execution
+            .current()
+            .map(|owner| sinomo_core::local::SinomoDataDir::new(owner.data_root()))
+            .or_else(|| self.node_data_dir.clone());
+        if let Some(dir) = data_dir {
+            let pins = crate::list_local_dfs_pins(
+                crate::default_dfs_pin_root(&dir),
+                Some(&current.file_system_id),
+            )
+            .map_err(|error| DfsError::Metadata {
+                message: error.to_string(),
+            })?;
+            for pin in pins {
+                if pin.mode == crate::DfsPinMode::Content
+                    && (pin.object_id.as_ref() == Some(&current.object_id)
+                        || pin.path == current.path)
+                {
+                    obsolete.remove(&pin.pinned_by_node_id);
+                }
+            }
+        }
+        Ok(obsolete.into_iter().collect())
     }
 
     fn observe_adaptive_placement_and_enqueue(
@@ -4630,8 +4755,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
         };
         if authoritative {
-            let (_, _, permit) = authority.expect("authoritative placement has a permit");
-            return Ok(PlacementIntentAuthority::Managed(permit));
+            let (job, _, permit) = authority.expect("authoritative placement has a permit");
+            let cleanup = (!job.state.is_terminal()
+                && intent.state == DfsWriteIntentState::Committed
+                && object.version == intent.target_version)
+                .then(|| PlacementCleanup {
+                    intent_id: intent.intent_id,
+                    path,
+                });
+            return Ok(PlacementIntentAuthority::Managed { permit, cleanup });
         }
         let mut held_permit = authority.map(|(_, _, permit)| permit);
 
@@ -4751,7 +4883,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn with_placement_intent_authority<R>(
         &mut self,
         intent_id: &str,
-        action: impl FnOnce(&mut Self) -> Result<R, DfsError>,
+        action: impl FnOnce(&mut Self, Option<&PlacementCleanup>) -> Result<R, DfsError>,
     ) -> Result<Option<R>, DfsError> {
         let authority = self.placement_intent_authority(intent_id)?;
         self.run_with_placement_intent_authority(authority, action)
@@ -4768,7 +4900,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         version: &DfsVersion,
         target: &NodeId,
         content_hash: &str,
-        action: impl FnOnce(&mut Self) -> Result<R, DfsError>,
+        action: impl FnOnce(&mut Self, Option<&PlacementCleanup>) -> Result<R, DfsError>,
     ) -> Result<Option<R>, DfsError> {
         let record = match self.metadata_backend.as_ref() {
             Some(backend) => backend.get_intent(object_id, intent_id)?,
@@ -4805,13 +4937,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     fn run_with_placement_intent_authority<R>(
         &mut self,
         authority: PlacementIntentAuthority,
-        action: impl FnOnce(&mut Self) -> Result<R, DfsError>,
+        action: impl FnOnce(&mut Self, Option<&PlacementCleanup>) -> Result<R, DfsError>,
     ) -> Result<Option<R>, DfsError> {
         match authority {
-            PlacementIntentAuthority::Ordinary => action(self).map(Some),
+            PlacementIntentAuthority::Ordinary => action(self, None).map(Some),
             PlacementIntentAuthority::Stale => Ok(None),
-            PlacementIntentAuthority::Managed(mut permit) => {
-                let action_result = action(self);
+            PlacementIntentAuthority::Managed {
+                mut permit,
+                cleanup,
+            } => {
+                let action_result = action(self, cleanup.as_ref());
                 let release_result = self.release_placement_authority_permit(&mut permit);
                 match (action_result, release_result) {
                     (Ok(value), Ok(())) => Ok(Some(value)),

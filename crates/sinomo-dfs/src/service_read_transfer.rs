@@ -13,6 +13,12 @@ use crate::*;
 
 const DFS_MISSING_CONTENT_AUTHORITY_GUARD_RESELECT_LIMIT: usize = 4;
 
+#[derive(Clone, Copy)]
+enum LocationWithdrawal<'a> {
+    Missing(&'a NodeId),
+    Placement { intent_id: &'a str, path: &'a str },
+}
+
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn handle_networked_read_request(
         &mut self,
@@ -837,36 +843,64 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         content_hash: &Option<String>,
         source_node_id: &NodeId,
     ) -> Result<(), DfsError> {
-        self.publish_from_current_rows(|service| {
-            service.mark_remote_read_location_missing_once(
-                object_id,
-                version,
-                content_hash,
-                source_node_id,
-            )
-        })
+        self.withdraw_locations(
+            object_id,
+            version,
+            content_hash,
+            LocationWithdrawal::Missing(source_node_id),
+        )
     }
 
-    fn mark_remote_read_location_missing_once(
+    pub(crate) fn prune_confirmed_placement_locations(
         &mut self,
         object_id: &DfsObjectId,
         version: &DfsVersion,
         content_hash: &Option<String>,
-        source_node_id: &NodeId,
+        intent_id: &str,
+        path: &str,
     ) -> Result<(), DfsError> {
-        self.record_transient_remote_read_location_prune(
+        self.withdraw_locations(
             object_id,
             version,
             content_hash,
-            source_node_id,
-        );
-        if let Some(object) = self.metadata.objects.get_mut(object_id)
-            && object.version == *version
-            && object.content_hash == *content_hash
-        {
-            object
-                .current_locations
-                .retain(|node_id| node_id != source_node_id);
+            LocationWithdrawal::Placement { intent_id, path },
+        )
+    }
+
+    fn withdraw_locations(
+        &mut self,
+        object_id: &DfsObjectId,
+        version: &DfsVersion,
+        content_hash: &Option<String>,
+        withdrawal: LocationWithdrawal<'_>,
+    ) -> Result<(), DfsError> {
+        self.publish_from_current_rows(|service| {
+            service.withdraw_locations_once(object_id, version, content_hash, withdrawal)
+        })
+    }
+
+    fn withdraw_locations_once(
+        &mut self,
+        object_id: &DfsObjectId,
+        version: &DfsVersion,
+        content_hash: &Option<String>,
+        withdrawal: LocationWithdrawal<'_>,
+    ) -> Result<(), DfsError> {
+        if let LocationWithdrawal::Missing(source_node_id) = withdrawal {
+            self.record_transient_remote_read_location_prune(
+                object_id,
+                version,
+                content_hash,
+                source_node_id,
+            );
+            if let Some(object) = self.metadata.objects.get_mut(object_id)
+                && object.version == *version
+                && object.content_hash == *content_hash
+            {
+                object
+                    .current_locations
+                    .retain(|node| node != source_node_id);
+            }
         }
         let backend_object = if let Some(backend) = self.metadata_backend.as_ref()
             && let Some(object) = backend.get_object(object_id)?
@@ -904,41 +938,56 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 if current.version != *version || current.content_hash != *content_hash {
                     return Ok(None);
                 }
+                let removals = match withdrawal {
+                    LocationWithdrawal::Missing(node) => vec![node.clone()],
+                    LocationWithdrawal::Placement { intent_id, path } if current.path == path => {
+                        self.obsolete_confirmed_placement_locations(
+                            backend.as_ref(),
+                            &scope.shard_id,
+                            &current,
+                            intent_id,
+                        )?
+                    }
+                    LocationWithdrawal::Placement { .. } => return Ok(None),
+                };
+                if removals.is_empty() {
+                    return Ok(None);
+                }
                 let prefix = backend
                     .metadata_prefix_proof(&scope.shard_id)?
                     .ok_or_else(|| DfsError::Metadata {
                         message: "location withdrawal has no current shard cut".into(),
                     })?;
                 let mut effects = Vec::new();
-                if current.current_locations.contains(source_node_id) {
-                    current
-                        .current_locations
-                        .retain(|node| node != source_node_id);
+                let before = current.current_locations.len();
+                current
+                    .current_locations
+                    .retain(|node| !removals.contains(node));
+                if current.current_locations.len() != before {
                     effects.push(DfsPreparedMetadataEffect::PutObject {
                         object: current.clone(),
                     });
                 }
                 if let Some(mut record) = backend.get_version(object_id, version)?
                     && record.content_hash == *content_hash
-                    && record.locations.contains(source_node_id)
+                    && record.locations.iter().any(|node| removals.contains(node))
                 {
-                    record.locations.retain(|node| node != source_node_id);
+                    record.locations.retain(|node| !removals.contains(node));
                     effects.push(DfsPreparedMetadataEffect::PutVersion { version: record });
                 }
-                // Withdraw the slot whether or not a receipt is present: a
-                // positive reply planned before this failed read cannot be
-                // ordered against it, so the slot's generation advances.
-                let generation =
-                    backend.receipt_slot_generation(object_id, version, source_node_id)?;
-                effects.push(DfsPreparedMetadataEffect::WithdrawReceipt {
-                    withdrawal: crate::DfsReplicaReceiptWithdrawalRecord {
-                        file_system_id: current.file_system_id.clone(),
-                        object_id: object_id.clone(),
-                        version: version.clone(),
-                        replica_node_id: source_node_id.clone(),
-                        generation: generation.saturating_add(1),
-                    },
-                });
+                // Even an absent slot must advance to fence an older in-flight reply.
+                for node in &removals {
+                    let generation = backend.receipt_slot_generation(object_id, version, node)?;
+                    effects.push(DfsPreparedMetadataEffect::WithdrawReceipt {
+                        withdrawal: crate::DfsReplicaReceiptWithdrawalRecord {
+                            file_system_id: current.file_system_id.clone(),
+                            object_id: object_id.clone(),
+                            version: version.clone(),
+                            replica_node_id: node.clone(),
+                            generation: generation.saturating_add(1),
+                        },
+                    });
+                }
                 let mut payload = DfsPreparedOperationPayload::for_metadata_effects(
                     scope.clone(),
                     vec![DfsNamespaceObjectVersionExpectation {
@@ -953,14 +1002,24 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     time::OffsetDateTime::now_utc(),
                 )?;
                 payload.expected_journal_sequence = Some(prefix.journal_sequence);
-                Ok(Some((payload, current)))
+                Ok(Some((payload, current, removals)))
             })();
             self.metadata_backend
                 .as_mut()
                 .expect("location backend")
                 .end_consistent_read_snapshot_for_path(&object.file_system_id, &object.path);
-            if let Some((payload, current)) = plan? {
+            if let Some((payload, current, removals)) = plan? {
                 self.publish_metadata_effect_payload(payload)?;
+                if matches!(withdrawal, LocationWithdrawal::Placement { .. }) {
+                    for node in &removals {
+                        self.record_transient_remote_read_location_prune(
+                            object_id,
+                            version,
+                            content_hash,
+                            node,
+                        );
+                    }
+                }
                 self.apply_metadata_object_to_service_state(current)?;
                 self.record_message_committed_work(DfsMessageCommittedWork {
                     publish_metadata: true,

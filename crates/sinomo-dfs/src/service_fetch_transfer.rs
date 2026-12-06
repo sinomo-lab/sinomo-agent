@@ -733,7 +733,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let local_node_id = self.node_id.clone();
         let file_system_id = intent.file_system_id;
-        self.with_placement_intent_authority(intent_id, |service| {
+        self.with_placement_intent_authority(intent_id, |service, cleanup| {
             service.recover_write_publications_before_receipt(intent_id, content_hash)?;
             let receipt_recorded = service
                 .coordinator
@@ -748,7 +748,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 // own receipt plans against the slot's current generation.
                 let generation =
                     service.backend_receipt_slot_generation(object_id, version, &local_node_id)?;
-                service.put_metadata_receipt(
+                service.put_confirmed_repair_receipt(
+                    cleanup,
                     &file_system_id,
                     object_id,
                     version,

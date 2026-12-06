@@ -12,7 +12,7 @@ fn native_current_policy_fixture(
     native_current_policy_fixture_with_nodes(label, 3)
 }
 
-fn native_current_policy_fixture_with_nodes(
+pub(super) fn native_current_policy_fixture_with_nodes(
     label: &str,
     node_count: usize,
 ) -> (
@@ -1044,7 +1044,7 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
                 &object.version,
                 target,
                 object.content_hash.as_deref().unwrap(),
-                |_| Ok(()),
+                |_, _| Ok(()),
             )
             .unwrap()
             .is_none(),
@@ -1058,7 +1058,7 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
                 &object.version,
                 target,
                 "wrong hash",
-                |_| Ok(()),
+                |_, _| Ok(()),
             )
             .unwrap()
             .is_none()
@@ -1113,7 +1113,7 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
                 &object.version,
                 target,
                 object.content_hash.as_deref().unwrap(),
-                |_| Ok(true)
+                |_, _| Ok(true)
             )
             .unwrap(),
         None,

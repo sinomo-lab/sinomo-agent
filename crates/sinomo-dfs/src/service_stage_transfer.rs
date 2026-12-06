@@ -1025,7 +1025,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         .insert(response.replica_node_id.clone());
                 }
                 let event =
-                    self.with_placement_intent_authority(&response.intent_id, |service| {
+                    self.with_placement_intent_authority(&response.intent_id, |service, cleanup| {
                         service.recover_write_publications_before_receipt(
                             &response.intent_id,
                             content_hash,
@@ -1058,7 +1058,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                 .map(drop)
                         } else {
                             service
-                                .put_metadata_receipt(
+                                .put_confirmed_repair_receipt(
+                                    cleanup,
                                     &response.file_system_id,
                                     &response.object_id,
                                     &response.version,
@@ -1138,7 +1139,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                 // as durable evidence for the write's recovery,
                                 // exactly as a receipt short of W is kept. A
                                 // slot withdrawn meanwhile ends this attempt.
-                                match service.put_metadata_receipt(
+                                match service.put_confirmed_repair_receipt(
+                                    cleanup,
                                     &response.file_system_id,
                                     &response.object_id,
                                     &response.version,
