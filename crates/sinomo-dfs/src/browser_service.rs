@@ -308,6 +308,7 @@ pub struct DfsBrowserBackend {
     node_id: sinomo_core::node::NodeId,
     /// A waiter sleeps until the holder releases the service; nothing polls.
     service: crate::MountedSifsLock<crate::MountedSifsService>,
+    write_caller: Option<crate::node_transport::DfsBrowserWriteCaller>,
     replica_control_plane: Mutex<Option<Box<dyn crate::DfsControlPlaneKvClient>>>,
     peer_targets_refreshed_at: Mutex<Option<Instant>>,
     stat_cache: Mutex<HashMap<String, DfsBrowserCachedStat>>,
@@ -1038,6 +1039,7 @@ impl DfsBrowserBackend {
             data_dir,
             host,
             node_id,
+            write_caller: crate::node_transport::DfsBrowserWriteCaller::for_service(&mut service),
             service: crate::MountedSifsLock::new(service),
             replica_control_plane: Mutex::new(replica_control_plane),
             peer_targets_refreshed_at: Mutex::new(Some(Instant::now())),
@@ -1076,9 +1078,9 @@ impl DfsBrowserBackend {
     #[tracing::instrument(
         target = "sinomo.perf",
         level = "trace",
-        name = "dfs.browser.lock",
+        name = "dfs.browser.write_client",
         skip_all,
-        fields(stage = "dfs.browser.lock")
+        fields(stage = "dfs.browser.write_client")
     )]
     /// Hosted path writes dispatch even the local shard through Main. Only the
     /// owner mutates metadata. Give the caller its own response inbox so it can
@@ -1090,28 +1092,19 @@ impl DfsBrowserBackend {
         if self.host.data_plane_host().is_none() {
             return Ok(None);
         }
-        let service = self.lock_service()?;
-        if !service.transport.delegates_local_namespace_authority() {
+        let Some(source) = &self.write_caller else {
             return Ok(None);
-        }
-        let transport = service.transport.fork_browser_request();
-        let content = service.content.clone();
-        let cancellation = service.cancellation.clone();
-        let frame_ids = Arc::clone(&service.next_frame_id);
-        let message_ids = Arc::clone(&service.next_message_id);
-        drop(service);
+        };
+        self.service.check_poison().map_err(|source| {
+            ServiceError::Service(format!("DFS browser service lock failed: {source}"))
+        })?;
         let control = self
             .host
             .control_plane_client(&ClusterPaths::new(&self.data_dir), runtime)
             .ok_or_else(|| {
                 dfs_browser_service_error("hosted write lost its control-plane client")
             })?;
-        let mut caller =
-            crate::MountedSifsService::new(transport, content).with_boxed_control_plane(control);
-        caller.next_frame_id = frame_ids;
-        caller.next_message_id = message_ids;
-        caller.set_cancellation(cancellation);
-        Ok(Some(caller))
+        Ok(Some(source.fork(control)))
     }
 
     pub fn lock_service(
@@ -4667,6 +4660,7 @@ mod tests {
             data_dir,
             host: host.clone(),
             service: crate::MountedSifsLock::new(service),
+            write_caller: None,
             replica_control_plane: Mutex::new(None),
             peer_targets_refreshed_at: Mutex::new(None),
             stat_cache: Mutex::new(HashMap::new()),
@@ -4731,6 +4725,7 @@ mod tests {
             host: Arc::new(UnusedHost::default()),
             node_id: node_id.clone(),
             service: crate::MountedSifsLock::new(service),
+            write_caller: None,
             replica_control_plane: Mutex::new(None),
             peer_targets_refreshed_at: Mutex::new(None),
             stat_cache: Mutex::new(HashMap::new()),
@@ -4776,6 +4771,7 @@ mod tests {
             data_dir,
             host: Arc::new(UnusedHost::default()),
             service: crate::MountedSifsLock::new(service),
+            write_caller: None,
             replica_control_plane: Mutex::new(None),
             peer_targets_refreshed_at: Mutex::new(Some(Instant::now())),
             stat_cache: Mutex::new(HashMap::new()),
@@ -4876,6 +4872,7 @@ mod tests {
             data_dir,
             host: Arc::new(UnusedHost::default()),
             service: crate::MountedSifsLock::new(service),
+            write_caller: None,
             replica_control_plane: Mutex::new(None),
             peer_targets_refreshed_at: Mutex::new(Some(Instant::now())),
             stat_cache: Mutex::new(HashMap::new()),
@@ -4967,6 +4964,7 @@ mod tests {
             data_dir: (*data_dir).clone(),
             host: Arc::new(UnusedHost::default()),
             service: crate::MountedSifsLock::new(service),
+            write_caller: None,
             replica_control_plane: Mutex::new(None),
             peer_targets_refreshed_at: Mutex::new(None),
             stat_cache: Mutex::new(HashMap::new()),
@@ -5246,6 +5244,9 @@ mod tests {
             }),
         );
         let locks = std::thread::scope(|threads| {
+            // Another browser operation keeps the resident service throughout
+            // caller setup. The write must still reach the actual Main owner.
+            let resident = backend.service.lock().unwrap();
             let write = threads.spawn(|| {
                 runtime.block_on(async {
                     let browser = HostedDfsBrowserService::new(
@@ -5272,6 +5273,7 @@ mod tests {
                 })
             });
             let observed = waiting.recv_timeout(Duration::from_secs(15));
+            drop(resident);
             let locks = (
                 slot.execution.try_lock().is_ok(),
                 backend.service.try_lock().is_ok(),
@@ -5318,6 +5320,7 @@ mod tests {
             data_dir: (*data_dir).clone(),
             host: Arc::new(UnusedHost::default()),
             service: crate::MountedSifsLock::new(service),
+            write_caller: None,
             replica_control_plane: Mutex::new(None),
             peer_targets_refreshed_at: Mutex::new(None),
             stat_cache: Mutex::new(HashMap::new()),
@@ -5438,6 +5441,7 @@ mod tests {
             data_dir,
             host: Arc::new(UnusedHost::default()),
             service: crate::MountedSifsLock::new(service),
+            write_caller: None,
             replica_control_plane: Mutex::new(None),
             peer_targets_refreshed_at: Mutex::new(Some(Instant::now())),
             stat_cache: Mutex::new(HashMap::new()),

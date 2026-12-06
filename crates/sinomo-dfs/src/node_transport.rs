@@ -1433,7 +1433,9 @@ pub struct DfsNodeTransport {
     #[cfg(test)]
     test_metadata_authority_routed_sends: Option<Arc<std::sync::Mutex<Vec<(NodeId, usize)>>>>,
     local_node_id: NodeId,
-    known_remote_nodes: BTreeSet<NodeId>,
+    known_remote_nodes: Arc<BTreeSet<NodeId>>,
+    // Only the resident browser publishes its peer set to future request forks.
+    browser_request_peers: Option<tokio::sync::watch::Sender<Arc<BTreeSet<NodeId>>>>,
     incoming_messages: VecDeque<DfsRoutedMessage>,
     response_delivery: Option<Arc<crate::DfsRoutedResponseDelivery>>,
     response_inbox: Option<crate::response_delivery::DfsRoutedResponseInboxOwner>,
@@ -2060,7 +2062,8 @@ impl Clone for DfsNodeTransport {
             #[cfg(test)]
             test_metadata_authority_routed_sends: self.test_metadata_authority_routed_sends.clone(),
             local_node_id: self.local_node_id.clone(),
-            known_remote_nodes: self.known_remote_nodes.clone(),
+            known_remote_nodes: Arc::clone(&self.known_remote_nodes),
+            browser_request_peers: None,
             incoming_messages: if self.served_message.is_some() {
                 VecDeque::new()
             } else {
@@ -2513,7 +2516,8 @@ impl DfsNodeTransport {
             #[cfg(test)]
             test_metadata_authority_routed_sends: None,
             local_node_id,
-            known_remote_nodes,
+            known_remote_nodes: Arc::new(known_remote_nodes),
+            browser_request_peers: None,
             incoming_messages: VecDeque::new(),
             response_delivery,
             response_inbox,
@@ -2817,10 +2821,15 @@ impl DfsNodeTransport {
     }
 
     fn replace_peer_nodes(&mut self, peer_node_ids: impl IntoIterator<Item = NodeId>) {
-        self.known_remote_nodes = peer_node_ids
-            .into_iter()
-            .filter(|node_id| node_id != &self.local_node_id)
-            .collect();
+        self.known_remote_nodes = Arc::new(
+            peer_node_ids
+                .into_iter()
+                .filter(|node_id| node_id != &self.local_node_id)
+                .collect(),
+        );
+        if let Some(peers) = &self.browser_request_peers {
+            peers.send_replace(Arc::clone(&self.known_remote_nodes));
+        }
     }
 
     fn deliver_local_write_response(
@@ -6204,6 +6213,55 @@ impl DfsMessageTransport for DfsNodeTransport {
             .as_ref()
             .and_then(|state| state.return_node_id.as_ref())
             .is_some_and(|return_node_id| return_node_id != target_node_id)
+    }
+}
+
+/// Capabilities for constructing a private caller without checking out the
+/// resident browser. A request takes the same peer set the resident would fork
+/// at that moment. Its inbox, cancellation scope and deadline belong to it.
+pub(crate) struct DfsBrowserWriteCaller {
+    transport: DfsNodeTransport,
+    peers: tokio::sync::watch::Receiver<Arc<BTreeSet<NodeId>>>,
+    content: crate::LocalContentStore,
+    frame_ids: Arc<AtomicU64>,
+    message_ids: Arc<AtomicU64>,
+    cancellation: Option<crate::DfsCancellationFlag>,
+}
+
+impl DfsBrowserWriteCaller {
+    pub(crate) fn for_service(service: &mut crate::MountedSifsService) -> Option<Self> {
+        if !service.transport.delegates_local_namespace_authority() {
+            return None;
+        }
+        let peers = service
+            .transport
+            .browser_request_peers
+            .get_or_insert_with(|| {
+                tokio::sync::watch::Sender::new(Arc::clone(&service.transport.known_remote_nodes))
+            })
+            .subscribe();
+        Some(Self {
+            transport: service.transport.fork_browser_request(),
+            peers,
+            content: service.content.clone(),
+            frame_ids: Arc::clone(&service.next_frame_id),
+            message_ids: Arc::clone(&service.next_message_id),
+            cancellation: service.cancellation.clone(),
+        })
+    }
+
+    pub(crate) fn fork(
+        &self,
+        control_plane: Box<dyn crate::DfsControlPlaneKvClient>,
+    ) -> crate::MountedSifsService {
+        let mut transport = self.transport.fork_browser_request();
+        transport.known_remote_nodes = Arc::clone(&self.peers.borrow());
+        let mut caller = NetworkedDfsService::new(transport, self.content.clone())
+            .with_boxed_control_plane(control_plane);
+        caller.next_frame_id = Arc::clone(&self.frame_ids);
+        caller.next_message_id = Arc::clone(&self.message_ids);
+        caller.set_cancellation(self.cancellation.clone());
+        caller
     }
 }
 
