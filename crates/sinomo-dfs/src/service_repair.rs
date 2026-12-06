@@ -615,8 +615,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &response.version,
             &response.replica_node_id,
             content_hash,
-            |service| {
-            match service.put_metadata_receipt(
+            |service, cleanup| match service.put_confirmed_repair_receipt(
+                cleanup,
                 &response.file_system_id,
                 &response.object_id,
                 &response.version,
@@ -627,7 +627,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Ok(inserted) => Ok(Ok(inserted)),
                 Err(error @ DfsError::ReceiptGenerationSuperseded { .. }) => Ok(Err(error)),
                 Err(error) => Err(error),
-            }
             },
         )?;
         match published {

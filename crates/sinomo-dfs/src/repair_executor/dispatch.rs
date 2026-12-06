@@ -147,12 +147,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let (object_id, version, target) = &candidate.key;
         let content_hash = candidate.need.content_hash.clone();
         let file_system_id = candidate.need.file_system_id.clone();
-        let published =
-            self.with_table_intent_placement_authority(object_id, &intent.intent_id, version, target, &candidate.need.content_hash, |service| {
+        let published = self.with_table_intent_placement_authority(
+            object_id,
+            &intent.intent_id,
+            version,
+            target,
+            &candidate.need.content_hash,
+            |service, cleanup| {
                 if !service.ensure_local_repair_manifest(object_id, version, &content_hash)? {
                     return Ok(false);
                 }
-                match service.put_metadata_receipt(
+                match service.put_confirmed_repair_receipt(
+                    cleanup,
                     &file_system_id,
                     object_id,
                     version,
@@ -164,7 +170,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     Err(DfsError::ReceiptGenerationSuperseded { .. }) => Ok(false),
                     Err(error) => Err(error),
                 }
-            })?;
+            },
+        )?;
         Ok(match published {
             Some(true) => DfsRepairDispatchResult::Outcome(DfsRepairAttemptOutcome::Settled),
             Some(false) => DfsRepairDispatchResult::Outcome(DfsRepairAttemptOutcome::Superseded),
