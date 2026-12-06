@@ -425,14 +425,18 @@ fn committed_placement_policy_retains_resident_lanes_and_updates_configuration()
         .expect("actual current filesystem configuration");
     let shard = native.root_shard().unwrap();
     let lookup = |frame| {
-        handle_daemon_dfs_message_on_runtime(
+        // Use normal ingress so shard checkout and maintenance take scheduler
+        // admission before either borrows the resident service cache.
+        runtime.block_on(handle_daemon_dfs_message_async(
             &paths,
             test_dfs_message_command(
                 format!("policy-store-lookup-{frame}"),
                 test_dfs_lookup_routed_message(&remote, &local, frame, "/absent"),
             ),
+            None,
+            None,
             runtime.handle(),
-        )
+        ))
         .unwrap()
     };
     lookup(1);
