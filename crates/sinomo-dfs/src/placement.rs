@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 const PLACEMENT_IMPACT_PAGE_SIZE: usize = 256;
-const PLACEMENT_AUTHORITY_ACQUIRE_RETRIES: usize = 4;
+pub(crate) const PLACEMENT_AUTHORITY_ACQUIRE_RETRIES: usize = 4;
 const PLACEMENT_AUTHORITY_RELEASE_RETRIES: usize = 4;
 pub use sinomo_api::dfs::MAX_DFS_PLACEMENT_RECONCILIATION_ACTIVITY_PAGE_SIZE;
 pub use sinomo_api::dfs::placement::DEFAULT_DFS_PLACEMENT_RECONCILIATION_ACTIVITY_PAGE_SIZE;
@@ -4265,7 +4265,64 @@ fn authoritative_placement_reconciliation_for_path(
     Ok(Some((job, accepted_config, current_config)))
 }
 
-/// sinomo:kv-consistency: Order repair against Apply using the existing process-owned permit.
+pub(crate) type AuthorizedPlacement = (
+    DfsPlacementReconciliationJob,
+    DfsFileSystemConfig,
+    DfsPlacementAuthorityPermit,
+);
+
+pub(crate) enum PlacementPermitAttempt {
+    Finished(Option<AuthorizedPlacement>),
+    Retry { page_budget: Duration },
+}
+
+/// sinomo:kv-consistency: Order a placement effect against Apply using the current job, configuration and process-owned permit.
+pub(crate) fn try_placement_permit(
+    control: &mut dyn DfsControlPlaneKvClient,
+    local: &NodeId,
+    file_system_id: &DfsFileSystemId,
+    job_id: &str,
+    scope: PlacementPermitScope<'_>,
+) -> Result<PlacementPermitAttempt, DfsError> {
+    let Some((job, accepted_config, current_config)) =
+        authoritative_placement_reconciliation_for_path(control, file_system_id, job_id, scope)?
+    else {
+        return Ok(PlacementPermitAttempt::Finished(None));
+    };
+    let holder_process = control
+        .placement_authority_process_identity()
+        .ok_or_else(|| DfsError::Distributed {
+            message: format!(
+                "cannot acquire placement reconciliation job {job_id}: missing process session"
+            ),
+        })?;
+    let permit = DfsControlPlaneStore::new(control).try_acquire_placement_authority_permit(
+        &job,
+        &current_config,
+        local,
+        &holder_process,
+    )?;
+    if let Some(permit) = permit {
+        return Ok(PlacementPermitAttempt::Finished(Some((
+            job,
+            accepted_config,
+            permit,
+        ))));
+    }
+    Ok(PlacementPermitAttempt::Retry {
+        page_budget: Duration::from_millis(placement_page_budget(&job, 1).max_millis_per_tick),
+    })
+}
+
+pub(crate) fn placement_permit_unavailable(job_id: &str) -> DfsError {
+    DfsError::Distributed {
+        message: format!(
+            "placement reconciliation job {job_id} could not acquire its metadata mutation permit"
+        ),
+    }
+}
+
+/// sinomo:kv-consistency: Recheck the exact placement job, configuration and permit on a failed acquisition.
 pub(crate) fn acquire_placement_permit(
     control: &mut dyn DfsControlPlaneKvClient,
     local: &NodeId,
@@ -4273,54 +4330,23 @@ pub(crate) fn acquire_placement_permit(
     job_id: &str,
     scope: PlacementPermitScope<'_>,
     #[cfg(test)] mut observation: Option<crate::test_runtime::PlacementAuthorityCallObservation>,
-) -> Result<
-    Option<(
-        DfsPlacementReconciliationJob,
-        DfsFileSystemConfig,
-        DfsPlacementAuthorityPermit,
-    )>,
-    DfsError,
-> {
+) -> Result<Option<AuthorizedPlacement>, DfsError> {
     for attempt in 0..PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
-        let Some((job, accepted_config, current_config)) =
-            authoritative_placement_reconciliation_for_path(
-                control,
-                file_system_id,
-                job_id,
-                scope,
-            )?
-        else {
-            return Ok(None);
-        };
-        let holder_process = control
-            .placement_authority_process_identity()
-            .ok_or_else(|| DfsError::Distributed {
-                message: format!(
-                    "cannot acquire placement reconciliation job {job_id}: missing process session"
-                ),
-            })?;
-        let permit = {
-            DfsControlPlaneStore::new(control).try_acquire_placement_authority_permit(
-                &job,
-                &current_config,
-                local,
-                &holder_process,
-            )?
-        };
-        if let Some(permit) = permit {
+        if let PlacementPermitAttempt::Finished(result) =
+            try_placement_permit(control, local, file_system_id, job_id, scope)?
+        {
             #[cfg(test)]
-            let permit = permit.with_native_observation(observation.take(), job.state.clone());
-            return Ok(Some((job, accepted_config, permit)));
+            let result = result.map(|(job, config, permit)| {
+                let permit = permit.with_native_observation(observation.take(), job.state.clone());
+                (job, config, permit)
+            });
+            return Ok(result);
         }
         if attempt + 1 < PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
             control.refresh_latest()?;
         }
     }
-    Err(DfsError::Distributed {
-        message: format!(
-            "placement reconciliation job {job_id} could not acquire its metadata mutation permit after {PLACEMENT_AUTHORITY_ACQUIRE_RETRIES} attempts against the current job and configuration"
-        ),
-    })
+    Err(placement_permit_unavailable(job_id))
 }
 
 /// sinomo:kv-consistency: Release the exact held placement permit after the shard mutation has finished.

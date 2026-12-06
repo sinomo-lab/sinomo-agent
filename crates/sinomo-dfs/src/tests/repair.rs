@@ -6320,6 +6320,24 @@ fn fetch_receipt_completion_sends_untracked_routed_write_response() {
     drop(inspect);
     runtime.stop_node(&primary).unwrap();
     runtime.reopen_node(primary.clone()).unwrap();
+    {
+        let reopened = runtime.node_metadata(&primary).unwrap();
+        let root = reopened.write_intent_maintenance_page(None, 32).unwrap();
+        assert_eq!(root.scanned_shard_id, Some(DfsMetadataShardId::new("root")));
+        assert_eq!(
+            (root.visited_shard_count, root.visited_record_count),
+            (1, 0)
+        );
+        let cursor = root.next_cursor.expect("services follows the empty root");
+        let services = reopened
+            .write_intent_maintenance_page(Some(&cursor), 32)
+            .unwrap();
+        assert_eq!(
+            services.scanned_shard_id,
+            Some(DfsMetadataShardId::new("services"))
+        );
+        assert!(services.intents.contains(&native_intent));
+    }
     let mut restored = runtime.metadata_primary_service("/services").unwrap();
     assert_eq!(
         restored
