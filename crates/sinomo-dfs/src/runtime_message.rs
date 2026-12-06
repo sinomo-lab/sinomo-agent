@@ -1298,7 +1298,7 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
     publication_owners: Option<Arc<crate::publication_guard::DfsPublicationExecutionOwners>>,
     publication_provider: Option<Arc<crate::DfsPublicationExecutionProvider>>,
     completed_phase: Option<crate::source_adoption::CompletedRemoteNamespacePhase>,
-    placement: Option<crate::placement::AdmittedPlacement>,
+    placement: Option<crate::placement::PlacementAdmission>,
     stage_shard: Option<ResidentLocalMetadataShardHandle>,
     prepared: Option<crate::DfsPreparedOperationDigest>,
     retained_write_command: Option<&DfsMessageCommand>,

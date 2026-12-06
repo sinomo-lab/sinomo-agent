@@ -442,6 +442,9 @@ pub struct DfsRuntimeHost {
     pub object_rpc: Arc<dyn ComponentObjectRpcTransport>,
     pub activity: Option<Arc<dyn ComponentActivityObserver>>,
     pub(crate) response_delivery: Arc<crate::DfsRoutedResponseDelivery>,
+    /// Order local SIFS scan and receipt contenders before taking shard admission.
+    /// The KV permit still fences policy Apply and contenders on other members.
+    placement_turn: Arc<tokio::sync::Mutex<()>>,
     maintenance_notify: Arc<tokio::sync::Notify>,
     event_client: Option<ComponentEventClient>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -467,6 +470,7 @@ impl DfsRuntimeHost {
             maintenance_notify: Arc::new(tokio::sync::Notify::new()),
             event_client: None,
             tasks: Mutex::new(Vec::new()),
+            placement_turn: Default::default(),
             shutting_down: crate::DfsCancellationFlag::new(),
             shutdown_notify: tokio::sync::Notify::new(),
             #[cfg(test)]

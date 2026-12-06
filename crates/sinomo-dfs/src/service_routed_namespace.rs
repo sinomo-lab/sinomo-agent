@@ -2588,9 +2588,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             _ => None,
         };
-        let placement = self.namespace_execution.placement.take().filter(|cut| {
-            requester_node_id == command.requesting_node_id && cut.command == command
-        });
+        let placement = match self.namespace_execution.placement.take() {
+            Some(crate::placement::PlacementAdmission::Namespace(cut))
+                if requester_node_id == command.requesting_node_id && cut.command == command =>
+            {
+                Some(cut)
+            }
+            _ => None,
+        };
         let request_id = command.request_id.clone();
         let trace_started = Instant::now();
         let trace_operation = dfs_namespace_operation_trace_label(&command.operation);

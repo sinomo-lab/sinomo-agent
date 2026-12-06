@@ -376,17 +376,50 @@ fn native_placement_keeps_accepted_candidates_and_fences_later_policy() {
         candidates,
         "native-accepted-two-candidates".into(),
     );
-    // Submit each policy change between Main turns on the object's actual
-    // primary. Its autonomous reconciler may be finishing a placement effect
-    // under the filesystem permit when the test is ready to publish.
-    let apply = |expected, desired, job| {
-        let _admission = case.runtime.hold_main_mutation_admission(&case.primary).unwrap();
-        assert!(case.control.with_client(|kv| {
-            DfsControlPlaneStore::new(kv.as_mut())
-                .compare_and_put_placement_update(expected, desired, job)
-                .unwrap()
-                .is_some()
-        }));
+    // Apply is fenced by the filesystem permit. Leave the shard free for an
+    // admitted holder to finish and retry the same guarded update on release.
+    let paths = sinomo_core::network::ClusterPaths::new(case.runtime.data_dir(&case.primary));
+    let state = sinomo_core::cluster::read_cluster_state_without_kv(&paths).unwrap();
+    let runtime = case.runtime.runtime_handle();
+    let authority = crate::runtime_host::daemon_dfs_metadata_authority_generation_for_identity(
+        &paths,
+        &state.cluster_id,
+        &case.primary,
+        Some(&runtime),
+    )
+    .unwrap();
+    let apply = |expected, desired, job: &DfsPlacementReconciliationJob| {
+        let key = crate::placement_authority_permit_key(&job.file_system_id);
+        let mut publication = authority.subscribe_configuration_snapshot();
+        let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "placement Apply did not obtain its permit"
+            );
+            let before = publication.borrow_and_update().covering_revision(&key);
+            match case.control.with_client(|kv| {
+                DfsControlPlaneStore::new(kv.as_mut())
+                    .compare_and_put_placement_update(expected, desired, job)
+            }) {
+                Ok(Some(_)) => break,
+                Err(KvError::Busy { path }) if path.starts_with(&key) => {
+                    runtime.block_on(async {
+                        tokio::time::timeout_at(
+                            deadline.into(),
+                            publication.wait_for(|snapshot| {
+                                snapshot.covering_revision(&key) > before
+                                    && matches!(snapshot.entry(&key), Some(None))
+                            }),
+                        )
+                        .await
+                        .expect("live placement holder releases its permit")
+                        .unwrap();
+                    });
+                }
+                other => panic!("guarded placement Apply failed: {other:?}"),
+            }
+        }
     };
     apply(&original_config, &accepted, &job);
     case.service.refresh_control_plane_latest().unwrap();

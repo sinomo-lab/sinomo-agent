@@ -146,7 +146,7 @@ pub(crate) struct NamespaceDurability {
 
 #[derive(Debug, Default)]
 pub(crate) struct DfsNamespaceExecution {
-    pub(crate) placement: Option<crate::placement::AdmittedPlacement>,
+    pub(crate) placement: Option<crate::placement::PlacementAdmission>,
     context: Option<DfsNamespaceOperationContext>,
     request: Option<DfsNamespaceRequestRecord>,
     durability: NamespaceDurability,
