@@ -104,10 +104,10 @@ fn mobile_p2_untitled_history_has_searchable_time_and_agent_context() -> sui::Re
         sessions_scroll_rebuild(&shared, &reader, &ScrollState::new()),
         Size::new(320.0, 300.0),
     )?;
+    // A row is one line, so an untitled chat's line carries its agent and its exact time.
     for label in [
-        "New chat · coding-agent",
-        "2023-11-14 22:13:20 UTC",
-        "2023-11-14 22:13:30 UTC",
+        "New chat · coding-agent · 2023-11-14 22:13:20 UTC",
+        "New chat · main-agent · 2023-11-14 22:13:30 UTC",
     ] {
         window
             .get_by_role(SemanticsRole::Text)
@@ -119,13 +119,13 @@ fn mobile_p2_untitled_history_has_searchable_time_and_agent_context() -> sui::Re
     window.run_until_idle()?;
     window
         .get_by_role(SemanticsRole::Text)
-        .with_name("New chat · coding-agent")
+        .with_name("New chat · coding-agent · 2023-11-14 22:13:20 UTC")
         .expect()
         .to_be_visible()?;
     assert_eq!(
         window
             .get_by_role(SemanticsRole::Text)
-            .with_name("New chat · main-agent")
+            .with_name("New chat · main-agent · 2023-11-14 22:13:30 UTC")
             .count()?,
         0
     );

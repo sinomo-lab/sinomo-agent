@@ -224,6 +224,8 @@ const MESSAGE_COPIED_SECONDS: f64 = 1.6;
 // Agent and conversation rows carry two short lines, so they sit one step above a one-line Small
 // data row while remaining denser than a standard content row.
 const SIDEBAR_ROW_H: f32 = 36.0;
+/// Height of an agent or conversation row, which shows its title on one line.
+const SIDEBAR_TITLE_ROW_H: f32 = 30.0;
 const RECOVERY_CARD_PAD_X: f32 = 18.0;
 const RECOVERY_CARD_PAD_TOP: f32 = 18.0;
 const RECOVERY_CARD_PAD_BOTTOM: f32 = 16.0;
@@ -12086,8 +12088,10 @@ fn session_edit_details(
         .theme_when(clone_reader(reader))
 }
 
-fn session_meta_label(session: &SessionRef) -> String {
-    let updated = if is_untitled_chat(session) {
+/// When a conversation was last used. An untitled chat gives the exact time, which is what
+/// tells it from the other untitled chats.
+fn session_updated_text(session: &SessionRef) -> String {
+    if is_untitled_chat(session) {
         time::OffsetDateTime::from_unix_timestamp(session.updated_unix)
             .ok()
             .filter(|_| session.updated_unix > 0)
@@ -12105,7 +12109,13 @@ fn session_meta_label(session: &SessionRef) -> String {
             .unwrap_or_else(|| session_updated_label(session.updated_unix))
     } else {
         session_updated_label(session.updated_unix)
-    };
+    }
+}
+
+/// What a conversation's title leaves out: how many agents a channel has and when it was last
+/// used. Rows no longer show it, but the conversation search still matches it.
+fn session_meta_label(session: &SessionRef) -> String {
+    let updated = session_updated_text(session);
     match session.kind {
         ConversationKind::Chat => updated,
         ConversationKind::Channel => {
@@ -12125,16 +12135,18 @@ fn is_untitled_chat(session: &SessionRef) -> bool {
     session.kind == ConversationKind::Chat && session.title.trim().eq_ignore_ascii_case("new chat")
 }
 
+/// The one line a conversation row shows. Untitled chats share a title, so theirs also says
+/// who is in the chat and exactly when it was last used.
 fn session_row_title(session: &SessionRef) -> String {
-    if is_untitled_chat(session) && !session.participant_names.is_empty() {
-        format!(
-            "{} · {}",
-            session.title,
-            session.participant_names.join(", ")
-        )
-    } else {
-        session.title.clone()
+    if !is_untitled_chat(session) {
+        return session.title.clone();
     }
+    let mut parts = vec![session.title.clone()];
+    if !session.participant_names.is_empty() {
+        parts.push(session.participant_names.join(", "));
+    }
+    parts.push(session_updated_text(session));
+    parts.join(" · ")
 }
 
 fn is_untitled_channel(session: &SessionRef) -> bool {
@@ -12340,11 +12352,13 @@ fn agents_list(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
         chat.agents
             .iter()
             .map(|agent| {
-                let item = ListItem::new(agent.name.clone()).detail(agent_list_detail(agent));
+                // A row is the agent's name. What the agent is for stays in its description.
+                let detail = agent_list_detail(agent);
+                let item = ListItem::new(agent.name.clone());
                 if chat.info.agent == agent.key {
                     // The chat's agent carries a status dot on its glyph.
                     let reader = Rc::clone(reader);
-                    item.description("Active agent")
+                    item.description(format!("Active agent · {detail}"))
                         .leading_painter(move |ctx, rect, color| {
                             draw_glyph(ctx, IconGlyph::Sparkles, rect, color);
                             let dot = Rect::new(
@@ -12361,7 +12375,7 @@ fn agents_list(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
                             );
                         })
                 } else {
-                    item.leading_icon(IconGlyph::Sparkles)
+                    item.description(detail).leading_icon(IconGlyph::Sparkles)
                 }
             })
             .collect()
@@ -12369,7 +12383,7 @@ fn agents_list(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
     let s = shared.clone();
     ListView::new("chat-agents")
         .items(items)
-        .row_height(SIDEBAR_ROW_H)
+        .row_height(SIDEBAR_TITLE_ROW_H)
         .theme_when(small_control_reader(reader))
         .selected_when({
             let s = s.clone();
@@ -12851,9 +12865,12 @@ impl Widget for KeyedSessionRows {
             }
         } else {
             for (_, _, child) in self.children.iter_mut() {
-                child.measure(ctx, Constraints::tight(Size::new(width, SIDEBAR_ROW_H)));
+                child.measure(
+                    ctx,
+                    Constraints::tight(Size::new(width, SIDEBAR_TITLE_ROW_H)),
+                );
             }
-            self.children.len() as f32 * SIDEBAR_ROW_H
+            self.children.len() as f32 * SIDEBAR_TITLE_ROW_H
         };
         constraints.clamp(Size::new(width, height))
     }
@@ -12877,8 +12894,11 @@ impl Widget for KeyedSessionRows {
         }
         let mut y = bounds.y();
         for (_, _, child) in self.children.iter_mut() {
-            child.arrange(ctx, Rect::new(bounds.x(), y, bounds.width(), SIDEBAR_ROW_H));
-            y += SIDEBAR_ROW_H;
+            child.arrange(
+                ctx,
+                Rect::new(bounds.x(), y, bounds.width(), SIDEBAR_TITLE_ROW_H),
+            );
+            y += SIDEBAR_TITLE_ROW_H;
         }
     }
 
@@ -13083,20 +13103,6 @@ fn session_row_content(
                 crate::theme::token_text_style(&theme, theme.text.sm, FontWeight::MEDIUM, color)
             })
     };
-    let meta = {
-        let r = Rc::clone(reader);
-        Label::new(session_meta_label(&session))
-            .single_line(true)
-            .text_style_when(move || {
-                let theme = r();
-                crate::theme::token_text_style(
-                    &theme,
-                    theme.text.xs,
-                    FontWeight::NORMAL,
-                    theme.surfaces.text_faint,
-                )
-            })
-    };
     let icon = {
         let r = Rc::clone(reader);
         let kind = session.kind;
@@ -13111,15 +13117,16 @@ fn session_row_content(
         })
     };
 
-    let labels = Flex::vertical()
-        .align_items(Alignment::Start)
-        .with_child(title)
-        .with_child(meta);
-    let body = Flex::horizontal()
+    let line = Flex::horizontal()
         .main_gap(7.0)
         .align_items(Alignment::Center)
         .with_child(SizedBox::new().width(20.0).height(20.0).child(icon))
-        .with_item(labels, FlexItem::flex(1.0).min_width(0.0));
+        .with_item(title, FlexItem::flex(1.0).min_width(0.0));
+    // The line is shorter than its row, and sits on the row's middle.
+    let body = Flex::vertical()
+        .justify(sui::FlexJustify::Center)
+        .align_items(Alignment::Stretch)
+        .with_child(line);
 
     let s = shared.clone();
     let session_id = session.id.clone();
@@ -26714,6 +26721,18 @@ mod tests {
                 .count()?,
             1
         );
+        // A row is one line: the conversation's title, without a line of details under it.
+        for title in ["Current chat", "Release triage"] {
+            let row = named_node_bounds(&snapshot, SemanticsRole::ListItem, title);
+            assert_eq!(row.height(), SIDEBAR_TITLE_ROW_H, "row of {title}");
+        }
+        assert!(
+            !snapshot.accessibility.nodes.iter().any(|node| node
+                .name
+                .as_deref()
+                .is_some_and(|name| name.ends_with(" ago") || name.contains("agents ·"))),
+            "no row shows when it was used or how many agents it has"
+        );
         // Every row's edit button stays reachable, whether or not its row shows it.
         for title in ["Current chat", "Release triage"] {
             assert_eq!(
@@ -26731,7 +26750,7 @@ mod tests {
         let snapshot = agents.snapshot()?;
         let list = named_node_bounds(&snapshot, SemanticsRole::List, "chat-agents");
         assert!(
-            list.height() <= SIDEBAR_ROW_H * 2.0 + 24.0,
+            list.height() <= SIDEBAR_TITLE_ROW_H * 2.0 + 24.0,
             "two agents take two rows, not the panel: {list:?}"
         );
         let active = snapshot
@@ -26742,7 +26761,21 @@ mod tests {
                 node.role == SemanticsRole::ListItem && node.name.as_deref() == Some("main-agent")
             })
             .expect("the chat's agent row");
-        assert_eq!(active.description.as_deref(), Some("Active agent"));
+        assert_eq!(
+            active.description.as_deref(),
+            Some("Active agent · Interactive assistant"),
+            "what the row no longer spells out stays in its description"
+        );
+        for detail in ["Interactive assistant", "Code and verification"] {
+            assert!(
+                !snapshot
+                    .accessibility
+                    .nodes
+                    .iter()
+                    .any(|node| node.name.as_deref() == Some(detail)),
+                "an agent row is its name alone, without {detail:?} under it"
+            );
+        }
         assert!(
             !snapshot
                 .accessibility
