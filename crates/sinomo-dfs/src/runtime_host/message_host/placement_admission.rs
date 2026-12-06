@@ -5,13 +5,14 @@ use super::*;
 pub(crate) struct PlacementDispatch {
     #[cfg(test)]
     hook: Option<(Arc<DaemonDfsPreDispatchTestHook>, DfsMessageCommand)>,
-    cut: Option<crate::placement::AdmittedPlacement>,
+    cut: Option<crate::placement::PlacementAdmission>,
     control: DaemonDfsControlPlaneKvClient,
     permit: Option<crate::control_plane::DfsPlacementAuthorityPermit>,
+    _local_turn: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl PlacementDispatch {
-    pub(super) fn take_cut(&mut self) -> Option<crate::placement::AdmittedPlacement> {
+    pub(super) fn take_cut(&mut self) -> Option<crate::placement::PlacementAdmission> {
         self.cut.take()
     }
 
@@ -75,22 +76,115 @@ pub(super) async fn acquire(
         // Normal receiver validation retains the typed redirect/rejection.
         return Ok(None);
     }
+    acquire_for(
+        data,
+        paths,
+        peer,
+        message,
+        preflight,
+        owner,
+        runtime,
+        served,
+        job_id,
+        &command.file_system_id,
+        Some(path),
+    )
+    .await
+    .map(Some)
+}
+
+/// Called only after the detached return was bound to its authenticated original
+/// request and routed to this primary. Current table ownership is checked in the lane.
+pub(super) async fn acquire_for_receipt(
+    data: &SinomoDataDir,
+    paths: &ClusterPaths,
+    peer: &DaemonDfsMessagePeerSnapshot,
+    message: &DfsMessageCommand,
+    preflight: &DaemonDfsMetadataAuthorityPreflight,
+    owner: &Arc<DaemonDataOwnerLock>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<Option<PlacementDispatch>, DaemonError> {
+    let crate::DfsNetworkMessage::RepairReplicaResponse(response) = &message.routed_message.message
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        response.result,
+        crate::DfsBlobTransferResult::Committed { .. }
+            | crate::DfsBlobTransferResult::Durable { .. }
+    ) {
+        return Ok(None);
+    }
+    let Some(job_id) =
+        crate::placement::placement_reconciliation_job_id_from_intent_id(&response.intent_id)
+    else {
+        return Ok(None);
+    };
+    let served = crate::DfsServedRequestScope::default();
+    acquire_for(
+        data,
+        paths,
+        peer,
+        message,
+        preflight,
+        owner,
+        runtime,
+        &served,
+        job_id,
+        &response.file_system_id,
+        None,
+    )
+    .await
+    .map(Some)
+}
+
+async fn acquire_for(
+    data: &SinomoDataDir,
+    paths: &ClusterPaths,
+    peer: &DaemonDfsMessagePeerSnapshot,
+    message: &DfsMessageCommand,
+    preflight: &DaemonDfsMetadataAuthorityPreflight,
+    owner: &Arc<DaemonDataOwnerLock>,
+    runtime: &tokio::runtime::Handle,
+    served: &crate::DfsServedRequestScope,
+    job_id: &str,
+    file_system_id: &crate::DfsFileSystemId,
+    path: Option<&str>,
+) -> Result<PlacementDispatch, DaemonError> {
     #[cfg(test)]
     let hook = daemon_dfs_pre_dispatch_test_hook(data).map(|hook| (hook, message.clone()));
     let host = registered_dfs_runtime_host(data)?.ok_or_else(|| DaemonError::Parse {
         detail: "placement admission requires a registered DFS runtime".into(),
     })?;
-    let permit_key = crate::placement_authority_permit_key(&command.file_system_id);
+    let started = std::time::Instant::now();
+    // Only the local SIFS holder can release this queue. Competing scanner and
+    // receipt workers otherwise repeatedly win each other's release notification
+    // and a refused scan drops into the routine maintenance backoff.
+    let local_turn = if file_system_id == &crate::sifs_file_system_id() {
+        let until = served
+            .deadline_within(
+                std::time::Instant::now()
+                    .checked_add(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT),
+            )
+            .expect("bounded placement queue wait");
+        let turn = tokio::select! {
+            biased;
+            _ = served.cancellation().cancelled() => None,
+            _ = host.shutting_down.cancelled() => None,
+            _ = tokio::time::sleep_until(until.into()) => None,
+            turn = Arc::clone(&host.placement_turn).lock_owned() => Some(turn),
+        }
+        .ok_or_else(|| crate::placement::placement_permit_unavailable(job_id))?;
+        Some(turn)
+    } else {
+        None
+    };
+    let permit_key = crate::placement_authority_permit_key(file_system_id);
     let mut publication = preflight.authority.subscribe_configuration_snapshot();
     let mut control = DaemonDfsControlPlaneKvClient::new_daemon_client_on_runtime(paths, runtime);
-    let started = std::time::Instant::now();
     #[cfg(test)]
-    let mut observation = crate::test_runtime::observe_placement_authority_call(
-        &data.root(),
-        owner,
-        job_id,
-        Some(path),
-    );
+    let mut observation =
+        crate::test_runtime::observe_placement_authority_call(&data.root(), owner, job_id, path);
     let mut outcome = None;
     for attempt in 0..crate::placement::PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
         // Subscribe before the CAS so a release concurrent with its refusal is visible.
@@ -98,9 +192,9 @@ pub(super) async fn acquire(
             .borrow_and_update()
             .covering_revision(&permit_key);
         let local = peer.local_node_id.clone();
-        let file_system_id = command.file_system_id.clone();
-        let job_id = job_id.clone();
-        let path = path.clone();
+        let file_system_id = file_system_id.clone();
+        let job_id = job_id.to_owned();
+        let path = path.map(str::to_owned);
         let data_owner = Arc::clone(owner);
         #[cfg(test)]
         let attempt_hook = hook.clone();
@@ -130,7 +224,10 @@ pub(super) async fn acquire(
                         &local,
                         &file_system_id,
                         &job_id,
-                        crate::placement::PlacementPermitScope::Job(Some(&path)),
+                        match path.as_deref() {
+                            Some(path) => crate::placement::PlacementPermitScope::Job(Some(path)),
+                            None => crate::placement::PlacementPermitScope::RepairReply,
+                        },
                     )
                 })();
                 (control, run)
@@ -202,14 +299,32 @@ pub(super) async fn acquire(
         Ok(None) => (Ok(None), None),
         Err(error) => (Err(error), None),
     };
-    Ok(Some(PlacementDispatch {
+    let cut = match &message.routed_message.message {
+        crate::DfsNetworkMessage::NamespaceRequest(command) => {
+            crate::placement::PlacementAdmission::Namespace(crate::placement::AdmittedPlacement {
+                command: command.clone(),
+                job: job.map(|cut| {
+                    cut.map(|(job, _)| {
+                        let config = job.accepted_config.clone();
+                        (job, config)
+                    })
+                }),
+            })
+        }
+        crate::DfsNetworkMessage::RepairReplicaResponse(response) => {
+            crate::placement::PlacementAdmission::RepairReceipt {
+                intent_id: response.intent_id.clone(),
+                job: job?,
+            }
+        }
+        _ => unreachable!("validated placement ingress"),
+    };
+    Ok(PlacementDispatch {
         #[cfg(test)]
         hook,
-        cut: Some(crate::placement::AdmittedPlacement {
-            command: command.clone(),
-            job,
-        }),
+        _local_turn: local_turn,
+        cut: Some(cut),
         control,
         permit,
-    }))
+    })
 }

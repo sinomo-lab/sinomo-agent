@@ -4191,7 +4191,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     completed_phase: Option<crate::source_adoption::CompletedRemoteNamespacePhase>,
     stage_shard: Option<ResidentLocalMetadataShardHandle>,
     prepared_write: Option<crate::DfsPreparedOperationDigest>,
-    placement: Option<crate::placement::AdmittedPlacement>,
+    placement: Option<crate::placement::PlacementAdmission>,
     retain_write: bool,
     readmit_owned_replies: bool,
     served: Option<&sinomo_dfs::DfsServedRequestScope>,
@@ -6696,6 +6696,7 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
             metadata_authority_preflight.as_ref(), runtime, &ingress_owner,
         )).map_err(DaemonDfsAuthorityPreExecutionError::into_dfs_error)?;
     }
+    let mut placement = None;
     if let Some(original) = original_repair {
         let preflight = metadata_authority_preflight.as_ref().ok_or_else(|| {
             sinomo_dfs::DfsError::Metadata {
@@ -6759,6 +6760,16 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
         execution_scope = scope;
         daemon_dfs_require_retained_authority(&preflight.authority, preflight.generation)
             .map_err(DaemonDfsAuthorityPreExecutionError::into_dfs_error)?;
+        let owner = require_daemon_dfs_data_owner_lock(paths)?;
+        placement = runtime.block_on(placement_admission::acquire_for_receipt(
+            &data_dir,
+            &cluster_paths,
+            &peer_snapshot,
+            &command,
+            preflight,
+            &owner,
+            runtime,
+        ))?;
     }
     let mut mutation_admission = if background_response {
         let scheduler = daemon_dfs_mutation_scheduler(&data_dir)?;
@@ -6788,11 +6799,19 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
         None,
         None,
         None,
-        None,
+        placement
+            .as_mut()
+            .and_then(placement_admission::PlacementDispatch::take_cut),
         false,
         background_response,
         None,
-    )?;
+    );
+    if let Some(placement) = placement {
+        drop(mutation_admission.take());
+        let release = placement.release();
+        attempt = attempt.and_then(|result| release.map(|()| result));
+    }
+    let mut attempt = attempt?;
     if let DaemonDfsMessageDispatchAttempt::ReadmitOnWriteLane(reply) = attempt {
         // Run the reply under its owner's shard lane instead of the global
         // writer, as ordinary ingress does.

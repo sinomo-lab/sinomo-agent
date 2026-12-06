@@ -1815,6 +1815,9 @@ impl DfsNodeDetachedSendWorker {
                 Vec::new()
             }
         };
+        // The returned frames now belong to this drain. A local completion
+        // can wait for placement authority while another drain serves new work.
+        drop(_drain);
         for message in returned {
             let original = expected
                 .iter()
@@ -3343,6 +3346,46 @@ impl DfsNodeTransport {
                 Err(std::sync::TryLockError::Poisoned(_)) => return Err(drain_lock_error()),
             }
         };
+        let mut retained_repairs = Vec::new();
+        let mut result = self.flush_remote_sends_under_drain_gate(
+            now,
+            deferred_target_node_ids,
+            &mut retained_repairs,
+            response_handler,
+        );
+        drop(_drain_guard);
+        if let Some(handler) = response_handler {
+            let mut retries = VecDeque::new();
+            for mut send in retained_repairs {
+                if let Err(error) = self.deliver_detached_local_responses(&mut send, None, handler)
+                {
+                    retries.push_back(send);
+                    result = result.and(Err(error));
+                }
+            }
+            if !retries.is_empty() {
+                self.restore_detached_peer_send_work(VecDeque::new(), retries, now())?;
+            }
+        }
+        result
+    }
+
+    fn flush_remote_sends_under_drain_gate<F>(
+        &mut self,
+        now: &F,
+        deferred_target_node_ids: &BTreeSet<NodeId>,
+        retained_repairs: &mut Vec<DeferredDfsPeerSend>,
+        response_handler: Option<
+            &(
+                 dyn Fn(DfsRoutedMessage, Option<&DfsRoutedMessage>) -> Result<(), DfsError>
+                     + Send
+                     + Sync
+             ),
+        >,
+    ) -> Result<(), NetworkError>
+    where
+        F: Fn() -> Instant + ?Sized,
+    {
         let mut first_replay_error = None;
         loop {
             let mut sends =
@@ -3466,6 +3509,18 @@ impl DfsNodeTransport {
                 }
 
                 let mut send = sends.pop_front().expect("detached send front");
+                if response_handler.is_some()
+                    && send.sender.is_none()
+                    && !send.pending_local_responses.is_empty()
+                    && matches!(
+                        send.routed_message.message,
+                        DfsNetworkMessage::RepairReplica(_)
+                            | DfsNetworkMessage::RepairRetainedBlob(_)
+                    )
+                {
+                    retained_repairs.push(send);
+                    continue;
+                }
                 let attempted_replay = send
                     .is_replay_safe_completed_write_response()
                     .then(|| send.clone());

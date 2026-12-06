@@ -110,9 +110,65 @@ fn native_last_receipt_cleanup(interrupt: bool) {
     let first_visit = AtomicBool::new(true);
     let test_id = intent_id.clone();
     let test_object = object.object_id.clone();
+    // Force a real remote permit holder to overlap a returned repair. While the
+    // reply is parked, a second client must still be able to read this shard.
+    let (arm, start_holder) = std::sync::mpsc::sync_channel(1);
+    let (armed, holder_ready) = std::sync::mpsc::sync_channel(1);
+    let holder_ready = Mutex::new(holder_ready);
+    let (notify, waiting) = std::sync::mpsc::sync_channel(1);
+    let first_reply = AtomicBool::new(true);
+    let contender = (!interrupt).then(|| {
+        let remote = obsolete.first().unwrap();
+        let mut holder = runtime.client(remote).unwrap();
+        let mut reader = runtime.client(remote).unwrap();
+        let file_system = job.file_system_id.clone();
+        let job_id = job.job_id.clone();
+        let path = object.path.clone();
+        let id = object.object_id.clone();
+        std::thread::spawn(move || {
+            let timeout = sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+            start_holder
+                .recv_timeout(timeout)
+                .expect("first managed repair reply");
+            let deadline = Instant::now() + timeout;
+            holder.set_transport_operation_deadline(Some(deadline));
+            let (_, _, mut permit) = holder
+                .acquire_authoritative_placement_reconciliation_for_path(
+                    &file_system,
+                    &job_id,
+                    &path,
+                )
+                .unwrap()
+                .expect("active placement permit");
+            armed.send(()).unwrap();
+            waiting
+                .recv_timeout(timeout)
+                .expect("repair reply encountered held permit");
+            reader.set_transport_operation_deadline(Some(deadline));
+            let lookup = reader.posix_stat_distributed(&path);
+            holder
+                .release_placement_authority_permit(&mut permit)
+                .unwrap();
+            assert_eq!(lookup.unwrap().object_id, id);
+        })
+    });
     let hook = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
         runtime.data_dir(&primary),
-        Arc::new(move |point, _, _| {
+        Arc::new(move |point, command, _| {
+            if !interrupt && command.is_some_and(|command| matches!(
+                &command.routed_message.message, crate::DfsNetworkMessage::RepairReplicaResponse(reply)
+                if reply.intent_id == test_id
+            )) {
+                match point {
+                    DaemonDfsPreDispatchTestPoint::PlacementPermitQuorum { releasing: false }
+                        if first_reply.swap(false, Ordering::SeqCst) => {
+                            arm.send(()).unwrap();
+                            holder_ready.lock().unwrap().recv_timeout(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT).unwrap();
+                        }
+                    DaemonDfsPreDispatchTestPoint::PlacementPermitRetry => { let _ = notify.try_send(()); }
+                    _ => {}
+                }
+            }
             match point {
                 DaemonDfsPreDispatchTestPoint::BeforeLocalPlacementIntentPublication { intent_id, .. }
                     if intent_id == test_id && !first_visit.swap(false, Ordering::SeqCst) => {
@@ -254,6 +310,9 @@ fn native_last_receipt_cleanup(interrupt: bool) {
         runtime.stop_node(&primary).unwrap();
     }
     drop(hook);
+    if let Some(contender) = contender {
+        contender.join().unwrap();
+    }
     drop(captured.lock().unwrap().take());
     if interrupt {
         runtime.reopen_node(primary.clone()).unwrap();

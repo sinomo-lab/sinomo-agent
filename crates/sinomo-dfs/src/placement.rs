@@ -176,7 +176,7 @@ pub(crate) struct PlacementPageAuthority {
 enum PlacementIntentAuthority {
     Ordinary,
     Managed {
-        permit: DfsPlacementAuthorityPermit,
+        permit: Option<DfsPlacementAuthorityPermit>,
         cleanup: Option<PlacementCleanup>,
     },
     Stale,
@@ -4298,6 +4298,17 @@ pub(crate) struct AdmittedPlacement {
     pub(crate) job: Result<Option<(DfsPlacementReconciliationJob, DfsFileSystemConfig)>, DfsError>,
 }
 
+/// A receiver-owned cut for one admitted message. The dispatch retains its permit
+/// until execution and shard admission have both ended.
+#[derive(Debug)]
+pub(crate) enum PlacementAdmission {
+    Namespace(AdmittedPlacement),
+    RepairReceipt {
+        intent_id: String,
+        job: Option<(DfsPlacementReconciliationJob, DfsFileSystemConfig)>,
+    },
+}
+
 fn missing_placement_control() -> DfsError {
     DfsError::Distributed {
         message: "placement reconciliation control plane unavailable".into(),
@@ -4308,12 +4319,15 @@ fn missing_placement_control() -> DfsError {
 pub(crate) enum PlacementPermitScope<'a> {
     Job(Option<&'a str>),
     CommittedReceipt(&'a str),
+    /// The actual object path and full owner are checked on the shard after admission.
+    RepairReply,
 }
 
 impl<'a> PlacementPermitScope<'a> {
     fn path(self) -> Option<&'a str> {
         match self {
             Self::Job(path) => path,
+            Self::RepairReply => None,
             Self::CommittedReceipt(path) => Some(path),
         }
     }
@@ -4325,11 +4339,7 @@ fn authoritative_placement_reconciliation_for_path(
     job_id: &str,
     scope: PlacementPermitScope<'_>,
 ) -> Result<
-    Option<(
-        DfsPlacementReconciliationJob,
-        DfsFileSystemConfig,
-        DfsFileSystemConfig,
-    )>,
+    Option<(DfsPlacementReconciliationJob, DfsFileSystemConfig)>,
     DfsError,
 > {
     let store = DfsControlPlaneStore::new(control);
@@ -4353,7 +4363,6 @@ fn authoritative_placement_reconciliation_for_path(
     {
         return Ok(None);
     }
-    let accepted_config = job.accepted_config.clone();
     if job.candidate_snapshot.is_empty() {
         return Err(DfsError::Distributed {
             message: format!(
@@ -4369,25 +4378,39 @@ fn authoritative_placement_reconciliation_for_path(
     // A completed job has no pages left to apply. A receipt for a previously
     // committed object still needs the exact job, current-config CAS and
     // holder plan, but sibling rules cannot change this object's policy.
-    let valid = match scope {
-        PlacementPermitScope::CommittedReceipt(path)
-            if job.state == DfsPlacementReconciliationState::Completed =>
-        {
-            placement_config_matches_scope(
-                &accepted_config,
-                &current_config,
-                path,
-                DfsPlacementScope::SelfOnly,
-            )
-        }
-        _ => {
-            placement_config_remains_authoritative_for_job(&accepted_config, &current_config, &job)
-        }
-    };
-    if !valid {
+    if !scope.config_matches(&job, &current_config) {
         return Ok(None);
     }
-    Ok(Some((job, accepted_config, current_config)))
+    Ok(Some((job, current_config)))
+}
+
+impl PlacementPermitScope<'_> {
+    fn config_matches(
+        self,
+        job: &DfsPlacementReconciliationJob,
+        current_config: &DfsFileSystemConfig,
+    ) -> bool {
+        match self {
+            // Admission captures the current config. The receipt owner selects
+            // the actual path and scope from the shard under this permit.
+            Self::RepairReply => true,
+            Self::CommittedReceipt(path)
+                if job.state == DfsPlacementReconciliationState::Completed =>
+            {
+                placement_config_matches_scope(
+                    &job.accepted_config,
+                    current_config,
+                    path,
+                    DfsPlacementScope::SelfOnly,
+                )
+            }
+            _ => placement_config_remains_authoritative_for_job(
+                &job.accepted_config,
+                current_config,
+                job,
+            ),
+        }
+    }
 }
 
 pub(crate) type AuthorizedPlacement = (
@@ -4409,7 +4432,7 @@ pub(crate) fn try_placement_permit(
     job_id: &str,
     scope: PlacementPermitScope<'_>,
 ) -> Result<PlacementPermitAttempt, DfsError> {
-    let Some((job, accepted_config, current_config)) =
+    let Some((job, current_config)) =
         authoritative_placement_reconciliation_for_path(control, file_system_id, job_id, scope)?
     else {
         return Ok(PlacementPermitAttempt::Finished(None));
@@ -4430,7 +4453,7 @@ pub(crate) fn try_placement_permit(
     if let Some(permit) = permit {
         return Ok(PlacementPermitAttempt::Finished(Some((
             job,
-            accepted_config,
+            current_config,
             permit,
         ))));
     }
@@ -4460,6 +4483,10 @@ pub(crate) fn acquire_placement_permit(
         if let PlacementPermitAttempt::Finished(result) =
             try_placement_permit(control, local, file_system_id, job_id, scope)?
         {
+            let result = result.map(|(job, _, permit)| {
+                let config = job.accepted_config.clone();
+                (job, config, permit)
+            });
             #[cfg(test)]
             let result = result.map(|(job, config, permit)| {
                 let permit = permit.with_native_observation(observation.take(), job.state.clone());
@@ -4718,9 +4745,29 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // The routed shard names the coordinator of a plan this job has not
         // committed for the object's version. Resolve it before the permit.
         let object_shard = self.select_metadata_shard_for_object(&object)?;
-        let mut authority = self.acquire_placement_permit_for_scope(
-            &intent.file_system_id, job_id, scope,
-        )?;
+        let mut authority = match self.namespace_execution.placement.as_ref() {
+            Some(PlacementAdmission::RepairReceipt {
+                intent_id: admitted_id,
+                job,
+            }) => {
+                if admitted_id != intent_id {
+                    return Err(DfsError::Metadata {
+                        message: "repair completion admission changed intent".into(),
+                    });
+                }
+                job.as_ref()
+                    .filter(|(job, config)| {
+                        job.job_id == job_id
+                            && job.file_system_id == intent.file_system_id
+                            && placement_job_matches(job, &path)
+                            && scope.config_matches(job, config)
+                    })
+                    .map(|(job, _)| (job.clone(), job.accepted_config.clone(), None))
+            }
+            _ => self
+                .acquire_placement_permit_for_scope(&intent.file_system_id, job_id, scope)?
+                .map(|(job, config, permit)| (job, config, Some(permit))),
+        };
         let authoritative_result = authority
             .as_ref()
             .map(|(job, config, _)| {
@@ -4748,7 +4795,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let authoritative = match authoritative_result {
             Ok(authoritative) => authoritative.unwrap_or(false),
             Err(error) => {
-                if let Some((_, _, permit)) = authority.as_mut() {
+                if let Some((_, _, Some(permit))) = authority.as_mut() {
                     let _ = self.release_placement_authority_permit(permit);
                 }
                 return Err(error);
@@ -4765,7 +4812,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 });
             return Ok(PlacementIntentAuthority::Managed { permit, cleanup });
         }
-        let mut held_permit = authority.map(|(_, _, permit)| permit);
+        let mut held_permit = authority.and_then(|(_, _, permit)| permit);
 
         let abort_result = self.retire_stale_placement_intents(std::slice::from_ref(&intent));
         let release_result = held_permit
@@ -4947,9 +4994,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 cleanup,
             } => {
                 let action_result = action(self, cleanup.as_ref());
-                let release_result = self.release_placement_authority_permit(&mut permit);
+                let release_result = permit
+                    .as_mut()
+                    .map(|permit| self.release_placement_authority_permit(permit))
+                    .transpose();
                 match (action_result, release_result) {
-                    (Ok(value), Ok(())) => Ok(Some(value)),
+                    (Ok(value), Ok(_)) => Ok(Some(value)),
                     (Err(error), _) => Err(error),
                     (Ok(_), Err(error)) => Err(error),
                 }
