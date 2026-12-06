@@ -183,9 +183,49 @@ const CHAT_MEDIA_DEVICE_OPEN_TIMEOUT: Duration = Duration::from_secs(65);
 #[cfg(not(test))]
 static CHAT_MEDIA_CAMERA_OPEN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 const PAD: f32 = crate::ui::kit::space::LG;
+/// Width the transcript keeps clear along its right edge for the conversation minimap.
+const TRANSCRIPT_MINIMAP_RAIL_W: f32 = 36.0;
+/// The widest line of reply text, and the width of a tool row.
+const TRANSCRIPT_BODY_MAX_W: f32 = 760.0;
+/// Between the rows of one turn: the question, a reply's header, its tool rows and its text.
+const TRANSCRIPT_ROW_GAP: f32 = crate::ui::kit::space::SM;
+/// Above a reply header that follows another speaker's reply in the same turn.
+const TRANSCRIPT_SPEAKER_GAP: f32 = crate::ui::kit::space::LG;
+/// Above each question after the first, so a turn reads as one group.
+const TRANSCRIPT_TURN_GAP: f32 = crate::ui::kit::space::SM * 3.0;
+/// The speaker avatar in a reply header, and the gap to the text that hangs beside it.
+const REPLY_AVATAR: f32 = 24.0;
+const REPLY_AVATAR_GAP: f32 = 10.0;
+/// Below a reply header. The name sits closer to its reply than rows sit to each other.
+const REPLY_HEADER_GAP: f32 = crate::ui::kit::space::SM * 0.5;
+/// Share of the reading column a question bubble may fill before its text wraps.
+const USER_BUBBLE_MAX_SHARE: f32 = 0.75;
+/// The one-line row that summarizes a turn's work trace: its height, side padding, the status
+/// glyph and chevron it carries, and the gap between its parts.
+const TOOL_CHAIN_ROW_H: f32 = 28.0;
+const TOOL_CHAIN_ROW_PAD: f32 = crate::ui::kit::space::SM;
+const TOOL_CHAIN_ROW_GLYPH: f32 = 16.0;
+const TOOL_CHAIN_ROW_CHEVRON: f32 = 14.0;
+const TOOL_CHAIN_ROW_GAP: f32 = crate::ui::kit::space::SM;
+/// The activity row at the tail of a reply while its turn runs, and the seconds between the
+/// steps of its dots.
+const TURN_PROGRESS_ROW_H: f32 = 20.0;
+const TURN_PROGRESS_STEP_SECONDS: f64 = 0.4;
+/// The banner pinned above the composer while the running turn reports a problem.
+const TURN_PROBLEM_BANNER_H: f32 = 32.0;
+/// The icon buttons a transcript row offers under a reply or beside a question.
+const MESSAGE_ACTION_SIZE: f32 = 26.0;
+const MESSAGE_ACTION_ICON: f32 = 14.0;
+const MESSAGE_ACTION_GAP: f32 = 2.0;
+/// Height a reply's action row takes below its text, with the space above the buttons.
+const MESSAGE_ACTIONS_ROW_H: f32 = MESSAGE_ACTION_SIZE + 2.0;
+/// How long Copy shows that it copied.
+const MESSAGE_COPIED_SECONDS: f64 = 1.6;
 // Agent and conversation rows carry two short lines, so they sit one step above a one-line Small
 // data row while remaining denser than a standard content row.
 const SIDEBAR_ROW_H: f32 = 36.0;
+/// Height of an agent or conversation row, which shows its title on one line.
+const SIDEBAR_TITLE_ROW_H: f32 = 30.0;
 const RECOVERY_CARD_PAD_X: f32 = 18.0;
 const RECOVERY_CARD_PAD_TOP: f32 = 18.0;
 const RECOVERY_CARD_PAD_BOTTOM: f32 = 16.0;
@@ -194,8 +234,12 @@ const RECOVERY_CARD_ACTION_ROW_H: f32 = 32.0;
 const SIDEBAR_ROW_EDIT_W: f32 = 26.0;
 const SIDEBAR_ROW_EDIT_H: f32 = 24.0;
 const SIDEBAR_ROW_EDIT_GAP: f32 = 8.0;
+/// The dot that marks the chat's agent in the agents list.
+const AGENT_ACTIVE_DOT: f32 = 6.0;
 const SELECTOR_H: f32 = 30.0;
 const COMPOSER_POPUP_H: f32 = 132.0;
+/// Padding above and below a popup's content, inside its card.
+const COMPOSER_POPUP_PAD_Y: f32 = crate::ui::kit::space::SM;
 const ATTACHMENT_ENTRY_H: f32 = 30.0;
 const ATTACHMENT_CHIPS_H: f32 = 22.0;
 const COMPOSER_PAD_Y: f32 = 12.0;
@@ -255,6 +299,13 @@ pub struct ChatMessage {
     /// The agent operation that produced this message, for durable messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub produced_by: Option<ChatActivityRef>,
+    /// The agent that wrote a channel reply. A channel reply's text also leads with this name
+    /// (`"name: "`); the transcript drops that prefix wherever it shows the name on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    /// When the channel store recorded this message, for durable messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_unix: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -282,6 +333,8 @@ impl ChatMessage {
             sequence: None,
             work_trace: None,
             produced_by: None,
+            speaker: None,
+            created_unix: None,
         }
     }
 
@@ -295,6 +348,8 @@ impl ChatMessage {
             sequence: None,
             work_trace: None,
             produced_by: None,
+            speaker: None,
+            created_unix: None,
         }
     }
 
@@ -308,6 +363,8 @@ impl ChatMessage {
             sequence: None,
             work_trace: None,
             produced_by: None,
+            speaker: None,
+            created_unix: None,
         }
     }
 
@@ -321,6 +378,8 @@ impl ChatMessage {
             sequence: None,
             work_trace: None,
             produced_by: None,
+            speaker: None,
+            created_unix: None,
         }
     }
 
@@ -337,6 +396,16 @@ impl ChatMessage {
     fn with_durable_identity(mut self, message_id: impl Into<String>, sequence: u64) -> Self {
         self.message_id = Some(message_id.into());
         self.sequence = Some(sequence);
+        self
+    }
+
+    pub fn with_speaker(mut self, speaker: impl Into<String>) -> Self {
+        self.speaker = Some(speaker.into());
+        self
+    }
+
+    pub fn with_created_unix(mut self, created_unix: i64) -> Self {
+        self.created_unix = Some(created_unix);
         self
     }
 
@@ -515,15 +584,12 @@ fn transcript_recovery_action_button(
         .icon(action.icon())
         .min_width(TranscriptView::recovery_card_action_width(action))
         .theme_when(small_control_reader(&shared_reader(shared)))
-        .appearance(if primary {
-            sui::ButtonAppearance::Filled
+        // One accented action, and the rest alike beside it.
+        .appearance(sui::ButtonAppearance::Tonal)
+        .tone(if primary {
+            SemanticTone::Accent
         } else {
-            sui::ButtonAppearance::Tonal
-        })
-        .tone(match action {
-            RecoveryCardAction::OpenConnectionSettings if !primary => SemanticTone::Warning,
-            _ if primary => SemanticTone::Accent,
-            _ => SemanticTone::Neutral,
+            SemanticTone::Neutral
         })
         .on_press_with_ctx(move |ctx| {
             activate_transcript_recovery_action(&activation_shared, action);
@@ -1956,7 +2022,6 @@ struct ChatStructureSnapshot {
     media_access: MediaSetupAccessSignature,
     speaker_test: MediaSpeakerTestSignature,
     voice_link_hint: Option<String>,
-    can_reuse_latest_answer: bool,
     composer_bar: ComposerBarStructure,
 }
 
@@ -2221,9 +2286,9 @@ struct ComposerBarStructure {
     context_label: String,
     activity_label: String,
     activity_description: String,
-    usage_label: String,
+    /// Tokens the turn has used, once the runtime has reported any.
+    usage_label: Option<String>,
     voice_link_hint: Option<String>,
-    can_reuse_latest_answer: bool,
 }
 
 impl ChatStructureKey {
@@ -2384,7 +2449,6 @@ impl ChatStructureKey {
                 state: chat.media_setup.speaker_test.clone(),
             },
             voice_link_hint: voice_link_hint(chat),
-            can_reuse_latest_answer: chat.can_reuse_latest_answer(),
             composer_bar: ComposerBarStructure {
                 streaming: chat.streaming,
                 media_active: chat.media_call.active,
@@ -2397,9 +2461,8 @@ impl ChatStructureKey {
                 context_label: context_overview_summary(chat),
                 activity_label: activity_button_label(chat).to_string(),
                 activity_description: activity_button_description(chat),
-                usage_label: usage_summary(chat).unwrap_or_else(|| "Usage".into()),
+                usage_label: usage_summary(chat),
                 voice_link_hint: voice_link_hint(chat),
-                can_reuse_latest_answer: chat.can_reuse_latest_answer(),
             },
         })))
     }
@@ -3535,6 +3598,25 @@ impl ChatState {
         }
     }
 
+    /// The running turn's status notice, when there is one to show.
+    fn turn_notice(&self) -> Option<&str> {
+        self.notice
+            .as_deref()
+            .filter(|notice| self.streaming && !notice.trim().is_empty())
+    }
+
+    /// What the running turn is doing, shown beside the activity dots at the tail of its reply.
+    fn turn_progress_label(&self) -> Option<&str> {
+        self.turn_notice()
+            .filter(|notice| !text_mentions_runtime_problem(notice))
+    }
+
+    /// A problem the running turn reported, shown as a banner instead of as progress.
+    fn turn_problem_notice(&self) -> Option<&str> {
+        self.turn_notice()
+            .filter(|notice| text_mentions_runtime_problem(notice))
+    }
+
     fn trace_expanded(&self, key: &str, trace: &ChatWorkTrace) -> bool {
         !trace_collapsible(trace)
             || (self.expanded_traces.contains(key)
@@ -4051,10 +4133,13 @@ impl ChatState {
             if last.text.is_empty() {
                 last.text.push_str(&prefix);
             }
+            if last.speaker.is_none() {
+                last.speaker = Some(speaker.to_string());
+            }
             last.text.push_str(token);
             return;
         }
-        messages.push(ChatMessage::model(format!("{prefix}{token}")));
+        messages.push(ChatMessage::model(format!("{prefix}{token}")).with_speaker(speaker));
     }
 
     fn finish_turn_messages(messages: &mut [ChatMessage]) -> bool {
@@ -6694,38 +6779,115 @@ impl ChatState {
             && self.pending_workspace_update.is_none()
     }
 
-    fn latest_reusable_answer(&self) -> Option<&str> {
-        self.messages.iter().rev().find_map(|message| {
-            (message.source == ChatMessageSource::Model
-                && message.kind == ChatMessageKind::Message
-                && !message.text.trim().is_empty())
-            .then_some(message.text.as_str())
-        })
+    /// The actions the transcript offers on the message at `index`. A reply still being
+    /// written has none, and Retry belongs to the transcript's last row.
+    fn message_actions(&self, index: usize) -> MessageActions {
+        let Some(message) = self.messages.get(index) else {
+            return MessageActions::default();
+        };
+        let last = index + 1 == self.messages.len();
+        if (self.streaming && last) || transcript_message_action_text(message).is_none() {
+            return MessageActions::default();
+        }
+        let retry = last && self.retry_prompt().is_some();
+        match (message.source, message.kind) {
+            (ChatMessageSource::Model, ChatMessageKind::Message) => MessageActions {
+                copy: true,
+                draft: true,
+                retry,
+            },
+            (ChatMessageSource::User, ChatMessageKind::Message) => MessageActions {
+                copy: true,
+                draft: true,
+                retry: false,
+            },
+            // A failure that ends the transcript, unless its card already offers the way out.
+            (ChatMessageSource::System, ChatMessageKind::Error)
+                if last && transcript_message_recovery_action(message).is_none() =>
+            {
+                MessageActions {
+                    copy: true,
+                    draft: false,
+                    retry,
+                }
+            }
+            _ => MessageActions::default(),
+        }
     }
 
-    fn can_reuse_latest_answer(&self) -> bool {
-        !self.streaming
+    /// The text Copy and Use as draft take from the transcript row with selection key `key`.
+    fn message_action_text(&self, key: u64) -> Option<String> {
+        self.messages
+            .iter()
+            .enumerate()
+            .find(|(index, message)| transcript_message_selection_key(*index, message) == key)
+            .and_then(|(_, message)| transcript_message_action_text(message))
+    }
+
+    /// Put a message's text in the composer to edit and send. A draft already there is kept,
+    /// and the text goes below it.
+    fn use_text_as_draft(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if self.input.trim().is_empty() {
+            self.input = text.to_string();
+        } else {
+            self.input.truncate(self.input.trim_end().len());
+            self.input.push_str("\n\n");
+            self.input.push_str(text);
+        }
+        self.cursor = self.input.len();
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+    }
+
+    /// The question Retry asks again: the last one sent in a direct chat, while no turn runs.
+    /// A question sent with files is left out, because the files are not kept to send again.
+    fn retry_prompt(&self) -> Option<&str> {
+        if self.streaming || self.current_is_channel() {
+            return None;
+        }
+        self.messages
+            .iter()
+            .rev()
+            .find(|message| {
+                message.source == ChatMessageSource::User
+                    && message.kind == ChatMessageKind::Message
+            })
+            .map(|message| message.text.as_str())
+            .filter(|text| !text.trim().is_empty() && !text_has_attachment_summary(text))
+    }
+
+    /// Whether Retry can send now. It sends through the composer, so it waits while the
+    /// composer holds a draft or files.
+    fn can_retry(&self) -> bool {
+        self.retry_prompt().is_some()
             && !self.providers.is_empty()
             && !self.initial_transcript_load_pending()
             && self.input.trim().is_empty()
             && self.attachments.is_empty()
             && self.attachment_path_input.trim().is_empty()
             && !self.attachment_operation_pending()
-            && self.latest_reusable_answer().is_some()
+            && !self.workspace_picker_lane_pending()
+            && self.pending_workspace_update.is_none()
     }
 
-    fn use_latest_answer_as_draft(&mut self) {
-        let Some(answer) = self.latest_reusable_answer().map(str::to_string) else {
+    /// Ask the last question again as a new turn.
+    fn retry_last_prompt(&mut self) {
+        if !self.can_retry() {
+            return;
+        }
+        let Some(prompt) = self.retry_prompt().map(str::to_string) else {
             return;
         };
-        self.input = answer;
+        self.input = prompt;
         self.cursor = self.input.len();
-        self.advance_attachment_draft_generation();
-        self.clear_attachment_path_input();
-        self.attachment_manual_path_open = false;
-        self.attachment_controls_open = false;
-        self.attachments.clear();
-        self.draft_revision = self.draft_revision.wrapping_add(1);
+        self.submit();
+        if !self.input.is_empty() {
+            // Not sent: the question stays in the composer, and the notice says why.
+            self.draft_revision = self.draft_revision.wrapping_add(1);
+        }
     }
 
     pub(super) fn update_provider_default(&mut self, provider: &str, account: &str, model: &str) {
@@ -8517,7 +8679,7 @@ fn channel_messages_from_agent(
                     } else {
                         agent_name
                     };
-                    ChatMessage::model(format!("{label}: {content}"))
+                    ChatMessage::model(format!("{label}: {content}")).with_speaker(label)
                 }
                 AgentChannelAuthor::System => {
                     if message.message_kind == AgentChannelMessageKind::Error {
@@ -8538,7 +8700,8 @@ fn channel_messages_from_agent(
             Some(
                 chat_message
                     .with_produced_by(produced_by)
-                    .with_durable_identity(message.message_id.to_string(), message.sequence),
+                    .with_durable_identity(message.message_id.to_string(), message.sequence)
+                    .with_created_unix(message.created_at.unix_timestamp()),
             )
         })
         .collect()
@@ -8750,14 +8913,14 @@ fn channel_messages_from_wire(
                 {
                     ChatMessage::model(content)
                 }
-                ChatHistoryAuthor::Agent { agent_name } => ChatMessage::model(format!(
-                    "{}: {content}",
-                    if agent_name.trim().is_empty() {
+                ChatHistoryAuthor::Agent { agent_name } => {
+                    let label = if agent_name.trim().is_empty() {
                         "Agent"
                     } else {
                         agent_name
-                    }
-                )),
+                    };
+                    ChatMessage::model(format!("{label}: {content}")).with_speaker(label)
+                }
                 ChatHistoryAuthor::System => {
                     if message.message_kind == ChatHistoryMessageKind::Error {
                         ChatMessage::system_error(content)
@@ -8769,7 +8932,8 @@ fn channel_messages_from_wire(
             Some(
                 chat_message
                     .with_produced_by(message.produced_by.clone())
-                    .with_durable_identity(message.message_id.clone(), message.sequence),
+                    .with_durable_identity(message.message_id.clone(), message.sequence)
+                    .with_created_unix(message.created_at_unix),
             )
         })
         .collect()
@@ -11151,6 +11315,129 @@ fn tool_display_name(tool: &str) -> String {
     tool.rsplit('.').next().unwrap_or(tool).replace('_', " ")
 }
 
+/// What a tool call did, in a few plain words: the tool and the file or command it acted on.
+fn tool_call_headline(call: &ChatToolActivity) -> String {
+    if let Some(request) = &call.credential_request {
+        return format!("Private approval requested · {}", request.scope.destination);
+    }
+    let name = tool_display_name(&call.tool);
+    let mut chars = name.chars();
+    let name = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+        None => "Tool".to_string(),
+    };
+    match tool_call_subject(call) {
+        Some(subject) => format!("{name} {subject}"),
+        None => name,
+    }
+}
+
+/// The file or command a tool call names, when its input makes one plain.
+fn tool_call_subject(call: &ChatToolActivity) -> Option<String> {
+    let file_name = |path: &str| {
+        path.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| compact_line(name, 48))
+    };
+    if let Some(command) = call
+        .process_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+    {
+        return Some(compact_line(command, 48));
+    }
+    if let Ok(serde_json::Value::Object(input)) = serde_json::from_str(&call.input) {
+        let text = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| input.get(*key).and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        return text(&["path", "file", "file_path", "target"])
+            .and_then(file_name)
+            .or_else(|| {
+                text(&["command", "cmd", "query", "url", "pattern"])
+                    .map(|value| compact_line(value, 48))
+            });
+    }
+    let preview = call.input_preview.trim();
+    if preview.is_empty() || preview.starts_with(['{', '[']) {
+        None
+    } else if preview.contains(['/', '\\']) && !preview.contains(char::is_whitespace) {
+        file_name(preview)
+    } else {
+        Some(compact_line(preview, 48))
+    }
+}
+
+/// One line for a whole trace: its latest tool call and how many others ran, or the latest
+/// reasoning when the turn called no tools.
+fn tool_chain_summary(trace: &ChatWorkTrace) -> String {
+    let Some(latest) = trace.tool_calls().next_back() else {
+        return trace
+            .entries
+            .last()
+            .map(|entry| match entry {
+                ChatWorkTraceEntry::Reasoning { text, .. }
+                | ChatWorkTraceEntry::Intermediate { text, .. } => compact_line(text, 72),
+                ChatWorkTraceEntry::Tool(call) => tool_call_headline(call),
+            })
+            .unwrap_or_default();
+    };
+    let headline = compact_line(&tool_call_headline(latest), 64);
+    match trace.tool_call_count() - 1 {
+        0 => headline,
+        more => format!("{headline} and {more} more"),
+    }
+}
+
+/// The state a trace's summary row reports. `live` is whether its turn is still running, when
+/// a call that has not reported an outcome is still in flight.
+fn tool_chain_tone(trace: &ChatWorkTrace, live: bool) -> ActivityTone {
+    let mut calls = 0usize;
+    let mut completed = 0usize;
+    let mut running = false;
+    for call in trace.tool_calls() {
+        calls += 1;
+        match tool_status_tone(&call.status) {
+            ActivityTone::Bad => return ActivityTone::Bad,
+            ActivityTone::Running => running = true,
+            ActivityTone::Good => completed += 1,
+            ActivityTone::Neutral | ActivityTone::Warn => {}
+        }
+    }
+    if running || (live && completed < calls.max(1)) {
+        ActivityTone::Running
+    } else if calls > 0 && completed == calls {
+        ActivityTone::Good
+    } else {
+        ActivityTone::Neutral
+    }
+}
+
+/// Time the trace's processes ran, when any of its calls reported one.
+fn tool_chain_duration(trace: &ChatWorkTrace) -> Option<String> {
+    let mut elapsed = trace
+        .tool_calls()
+        .filter_map(|call| call.elapsed_ms)
+        .peekable();
+    elapsed.peek()?;
+    Some(format_elapsed_ms(elapsed.sum()))
+}
+
+fn format_elapsed_ms(elapsed_ms: u64) -> String {
+    match elapsed_ms {
+        0..1_000 => format!("{elapsed_ms}ms"),
+        1_000..10_000 => format!("{:.1}s", elapsed_ms as f64 / 1_000.0),
+        10_000..60_000 => format!("{}s", elapsed_ms / 1_000),
+        _ => format!("{}m {}s", elapsed_ms / 60_000, elapsed_ms % 60_000 / 1_000),
+    }
+}
+
 fn color_from_rgb(rgb: [u8; 3]) -> Color {
     Color::rgba(
         rgb[0] as f32 / 255.0,
@@ -11583,6 +11870,73 @@ fn transcript_message_display_text(message: &ChatMessage) -> String {
     }
 }
 
+/// A message's display text without the `"name: "` a channel reply leads with.
+fn transcript_message_body_text(message: &ChatMessage) -> String {
+    let text = transcript_message_display_text(message);
+    let body = message
+        .speaker
+        .as_deref()
+        .and_then(|speaker| text.strip_prefix(speaker))
+        .and_then(|rest| rest.strip_prefix(": "));
+    match body {
+        Some(body) if body.trim().is_empty() => "…".to_string(),
+        Some(body) => body.to_string(),
+        None => text,
+    }
+}
+
+/// The text a row's Copy and Use as draft act on: what the row shows, without the speaker a
+/// channel reply leads with. `None` while the row has no text of its own.
+fn transcript_message_action_text(message: &ChatMessage) -> Option<String> {
+    let text = transcript_message_body_text(message);
+    let shown = text.trim();
+    (!shown.is_empty() && shown != "…").then_some(text)
+}
+
+/// Whether a question's text carries the summary of the files sent with it.
+fn text_has_attachment_summary(text: &str) -> bool {
+    text.starts_with("Attachments:\n") || text.contains("\n\nAttachments:\n")
+}
+
+/// The theme a message's Markdown is set in. Headings inside a message step down the type
+/// ramp, so a reply's title stays close to the size of the text it heads.
+fn transcript_document_theme(mut theme: DefaultTheme) -> DefaultTheme {
+    let (title, section, body) = (theme.text.xl, theme.text.lg, theme.text.base);
+    theme.text._3xl = title;
+    theme.text._2xl = section;
+    theme.text.xl = body;
+    theme.text.lg = body;
+    theme
+}
+
+/// Who a transcript row is attributed to, in its header and in its accessibility name.
+fn transcript_speaker(chat: &ChatState, message: &ChatMessage) -> String {
+    match message.source {
+        ChatMessageSource::User => "You".to_string(),
+        ChatMessageSource::System => "System".to_string(),
+        ChatMessageSource::Model => message
+            .speaker
+            .as_deref()
+            .map(str::trim)
+            .filter(|speaker| !speaker.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                chat.agents
+                    .iter()
+                    .find(|agent| agent.key == chat.info.agent || agent.name == chat.info.agent)
+                    .map(|agent| agent.name.clone())
+                    .filter(|name| !name.trim().is_empty())
+            })
+            .unwrap_or_else(|| {
+                if chat.info.agent.trim().is_empty() {
+                    "Sinomo".to_string()
+                } else {
+                    chat.info.agent.clone()
+                }
+            }),
+    }
+}
+
 fn transcript_message_recovery_action(message: &ChatMessage) -> Option<RecoveryCardAction> {
     if message.kind != ChatMessageKind::Error || !text_mentions_connection_problem(&message.text) {
         return None;
@@ -11734,8 +12088,10 @@ fn session_edit_details(
         .theme_when(clone_reader(reader))
 }
 
-fn session_meta_label(session: &SessionRef) -> String {
-    let updated = if is_untitled_chat(session) {
+/// When a conversation was last used. An untitled chat gives the exact time, which is what
+/// tells it from the other untitled chats.
+fn session_updated_text(session: &SessionRef) -> String {
+    if is_untitled_chat(session) {
         time::OffsetDateTime::from_unix_timestamp(session.updated_unix)
             .ok()
             .filter(|_| session.updated_unix > 0)
@@ -11753,7 +12109,13 @@ fn session_meta_label(session: &SessionRef) -> String {
             .unwrap_or_else(|| session_updated_label(session.updated_unix))
     } else {
         session_updated_label(session.updated_unix)
-    };
+    }
+}
+
+/// What a conversation's title leaves out: how many agents a channel has and when it was last
+/// used. Rows no longer show it, but the conversation search still matches it.
+fn session_meta_label(session: &SessionRef) -> String {
+    let updated = session_updated_text(session);
     match session.kind {
         ConversationKind::Chat => updated,
         ConversationKind::Channel => {
@@ -11773,16 +12135,18 @@ fn is_untitled_chat(session: &SessionRef) -> bool {
     session.kind == ConversationKind::Chat && session.title.trim().eq_ignore_ascii_case("new chat")
 }
 
+/// The one line a conversation row shows. Untitled chats share a title, so theirs also says
+/// who is in the chat and exactly when it was last used.
 fn session_row_title(session: &SessionRef) -> String {
-    if is_untitled_chat(session) && !session.participant_names.is_empty() {
-        format!(
-            "{} · {}",
-            session.title,
-            session.participant_names.join(", ")
-        )
-    } else {
-        session.title.clone()
+    if !is_untitled_chat(session) {
+        return session.title.clone();
     }
+    let mut parts = vec![session.title.clone()];
+    if !session.participant_names.is_empty() {
+        parts.push(session.participant_names.join(", "));
+    }
+    parts.push(session_updated_text(session));
+    parts.join(" · ")
 }
 
 fn is_untitled_channel(session: &SessionRef) -> bool {
@@ -11988,20 +12352,38 @@ fn agents_list(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
         chat.agents
             .iter()
             .map(|agent| {
-                let mut item = ListItem::new(agent.name.clone())
-                    .detail(agent_list_detail(agent))
-                    .leading_icon(IconGlyph::Sparkles);
+                // A row is the agent's name. What the agent is for stays in its description.
+                let detail = agent_list_detail(agent);
+                let item = ListItem::new(agent.name.clone());
                 if chat.info.agent == agent.key {
-                    item = item.trailing("Active");
+                    // The chat's agent carries a status dot on its glyph.
+                    let reader = Rc::clone(reader);
+                    item.description(format!("Active agent · {detail}"))
+                        .leading_painter(move |ctx, rect, color| {
+                            draw_glyph(ctx, IconGlyph::Sparkles, rect, color);
+                            let dot = Rect::new(
+                                rect.max_x() - AGENT_ACTIVE_DOT * 0.5,
+                                rect.max_y() - AGENT_ACTIVE_DOT,
+                                AGENT_ACTIVE_DOT,
+                                AGENT_ACTIVE_DOT,
+                            );
+                            paint_rounded_rect(
+                                ctx,
+                                dot,
+                                reader().palette.success,
+                                AGENT_ACTIVE_DOT * 0.5,
+                            );
+                        })
+                } else {
+                    item.description(detail).leading_icon(IconGlyph::Sparkles)
                 }
-                item
             })
             .collect()
     };
     let s = shared.clone();
     ListView::new("chat-agents")
         .items(items)
-        .row_height(SIDEBAR_ROW_H)
+        .row_height(SIDEBAR_TITLE_ROW_H)
         .theme_when(small_control_reader(reader))
         .selected_when({
             let s = s.clone();
@@ -12015,6 +12397,46 @@ fn agents_list(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
         })
 }
 
+/// Draws its child only while `shown` holds. The child keeps its place in the layout and
+/// stays reachable by keyboard and assistive technology, which bring it into view with focus.
+struct PaintedWhen {
+    shown: Box<dyn Fn() -> bool>,
+    child: WidgetPod,
+}
+
+impl Widget for PaintedWhen {
+    fn supports_output_reuse(&self) -> bool {
+        // `shown` reads state that changes without invalidating this widget.
+        false
+    }
+
+    fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
+        self.child.measure(ctx, constraints)
+    }
+
+    fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
+        self.child.arrange(ctx, bounds);
+    }
+
+    fn paint(&self, ctx: &mut PaintCtx) {
+        if (self.shown)() {
+            self.child.paint(ctx);
+        }
+    }
+
+    fn semantics(&self, ctx: &mut SemanticsCtx) {
+        self.child.semantics(ctx);
+    }
+
+    fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
+        visitor.visit(&self.child);
+    }
+
+    fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
+        visitor.visit(&mut self.child);
+    }
+}
+
 struct RetainedSessionRow {
     shared: Shared,
     session_id: String,
@@ -12023,18 +12445,32 @@ struct RetainedSessionRow {
     child: WidgetPod,
     hovered: bool,
     pressed: bool,
+    focused: bool,
+    focus_within: bool,
+    /// Whether the row's own controls show: it is the open conversation, under the pointer,
+    /// or holds keyboard focus. Set as the row paints, for the controls it paints.
+    controls_revealed: Rc<Cell<bool>>,
 }
 
 impl RetainedSessionRow {
     fn new(shared: Shared, reader: &ThemeReader, session: SessionRef) -> Self {
+        let controls_revealed = Rc::new(Cell::new(false));
         Self {
             session_id: session.id.clone(),
             name: session.title.clone(),
             description: session_row_description(&session),
-            child: WidgetPod::new(session_row_content(&shared, reader, session)),
+            child: WidgetPod::new(session_row_content(
+                &shared,
+                reader,
+                session,
+                Rc::clone(&controls_revealed),
+            )),
             shared,
             hovered: false,
             pressed: false,
+            focused: false,
+            focus_within: false,
+            controls_revealed,
         }
     }
 
@@ -12165,6 +12601,8 @@ impl Widget for RetainedSessionRow {
 
     fn paint(&self, ctx: &mut PaintCtx) {
         let active = self.shared.chat().session_id == self.session_id;
+        self.controls_revealed
+            .set(active || self.hovered || self.pressed || self.focused || self.focus_within);
         if active || self.hovered || self.pressed {
             let theme = self.shared.theme();
             let color = if active {
@@ -12193,9 +12631,15 @@ impl Widget for RetainedSessionRow {
         true
     }
 
-    fn focus_changed(&mut self, ctx: &mut EventCtx, _focused: bool) {
+    fn focus_changed(&mut self, ctx: &mut EventCtx, focused: bool) {
+        self.focused = focused;
         ctx.request_paint();
         ctx.request_semantics();
+    }
+
+    fn focus_within_changed(&mut self, ctx: &mut EventCtx, within: bool) {
+        self.focus_within = within;
+        ctx.request_paint();
     }
 
     fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
@@ -12421,9 +12865,12 @@ impl Widget for KeyedSessionRows {
             }
         } else {
             for (_, _, child) in self.children.iter_mut() {
-                child.measure(ctx, Constraints::tight(Size::new(width, SIDEBAR_ROW_H)));
+                child.measure(
+                    ctx,
+                    Constraints::tight(Size::new(width, SIDEBAR_TITLE_ROW_H)),
+                );
             }
-            self.children.len() as f32 * SIDEBAR_ROW_H
+            self.children.len() as f32 * SIDEBAR_TITLE_ROW_H
         };
         constraints.clamp(Size::new(width, height))
     }
@@ -12447,8 +12894,11 @@ impl Widget for KeyedSessionRows {
         }
         let mut y = bounds.y();
         for (_, _, child) in self.children.iter_mut() {
-            child.arrange(ctx, Rect::new(bounds.x(), y, bounds.width(), SIDEBAR_ROW_H));
-            y += SIDEBAR_ROW_H;
+            child.arrange(
+                ctx,
+                Rect::new(bounds.x(), y, bounds.width(), SIDEBAR_TITLE_ROW_H),
+            );
+            y += SIDEBAR_TITLE_ROW_H;
         }
     }
 
@@ -12601,7 +13051,7 @@ fn session_kind_filter_control(shared: &Shared, reader: &ThemeReader) -> impl Wi
                     .unwrap_or(0),
             )
         })
-        .theme_when(clone_reader(reader))
+        .theme_when(small_control_reader(reader))
         .on_change_with_ctx(move |ctx, index, _label| {
             if let Some(filter) = SessionKindFilter::ALL.get(index).copied() {
                 s.chat_mut().set_session_kind_filter(filter);
@@ -12625,11 +13075,13 @@ fn session_row_description(session: &SessionRef) -> String {
 }
 
 /// One conversation row. Colors follow the live theme and the active conversation, so neither a
-/// theme change nor switching conversations replaces the row.
+/// theme change nor switching conversations replaces the row. `controls_revealed` is the
+/// row's word on whether its edit button shows.
 fn session_row_content(
     shared: &Shared,
     reader: &ThemeReader,
     session: SessionRef,
+    controls_revealed: Rc<Cell<bool>>,
 ) -> impl Widget + use<> {
     let is_active = {
         let shared = shared.clone();
@@ -12648,21 +13100,7 @@ fn session_row_content(
                 } else {
                     theme.surfaces.text_muted
                 };
-                crate::theme::token_text_style(&theme, theme.text.xs, FontWeight::MEDIUM, color)
-            })
-    };
-    let meta = {
-        let r = Rc::clone(reader);
-        Label::new(session_meta_label(&session))
-            .single_line(true)
-            .text_style_when(move || {
-                let theme = r();
-                crate::theme::token_text_style(
-                    &theme,
-                    theme.text.xs,
-                    FontWeight::NORMAL,
-                    theme.surfaces.text_faint,
-                )
+                crate::theme::token_text_style(&theme, theme.text.sm, FontWeight::MEDIUM, color)
             })
     };
     let icon = {
@@ -12679,15 +13117,16 @@ fn session_row_content(
         })
     };
 
-    let labels = Flex::vertical()
-        .align_items(Alignment::Start)
-        .with_child(title)
-        .with_child(meta);
-    let body = Flex::horizontal()
+    let line = Flex::horizontal()
         .main_gap(7.0)
         .align_items(Alignment::Center)
         .with_child(SizedBox::new().width(20.0).height(20.0).child(icon))
-        .with_item(labels, FlexItem::flex(1.0).min_width(0.0));
+        .with_item(title, FlexItem::flex(1.0).min_width(0.0));
+    // The line is shorter than its row, and sits on the row's middle.
+    let body = Flex::vertical()
+        .justify(sui::FlexJustify::Center)
+        .align_items(Alignment::Stretch)
+        .with_child(line);
 
     let s = shared.clone();
     let session_id = session.id.clone();
@@ -12699,7 +13138,7 @@ fn session_row_content(
             selected_shared.chat().session_edit_id.as_deref() == Some(selected_id.as_str())
         })
         .theme_when(small_control_reader(reader))
-        .appearance(sui::ButtonAppearance::Tonal)
+        .appearance(sui::ButtonAppearance::Ghost)
         .tone(SemanticTone::Neutral)
         .on_press_with_ctx(move |ctx| {
             s.chat_mut().begin_edit_session(&session_id);
@@ -12708,6 +13147,20 @@ fn session_row_content(
             ctx.request_paint();
             ctx.request_semantics();
         });
+    // A touch never hovers, so there the button stays in view on every row.
+    let edit_shown = {
+        let shared = shared.clone();
+        let session_id = session.id.clone();
+        move || {
+            cfg!(any(target_os = "android", target_os = "ios"))
+                || controls_revealed.get()
+                || shared.chat().session_edit_id.as_deref() == Some(session_id.as_str())
+        }
+    };
+    let edit = PaintedWhen {
+        shown: Box::new(edit_shown),
+        child: WidgetPod::new(edit),
+    };
 
     TrailingSlotRow::new(body, edit)
         .trailing_width(SIDEBAR_ROW_EDIT_W.max(SIDEBAR_ROW_EDIT_H))
@@ -12753,10 +13206,11 @@ fn sidebar_part(
         .main_gap(4.0)
         .align_items(Alignment::Stretch);
     if part == SidebarPart::Agents {
-        // The panel's tab names the list, and the list takes the panel.
+        // The panel's tab names the list. The list is as tall as its rows, and scrolls once
+        // the panel is shorter than that.
         let column = column.with_child(SizedBox::new().height(8.0)).with_item(
             WidgetPadding::horizontal(8.0, agents).fill_child_height(true),
-            FlexItem::flex(1.0).min_height(0.0),
+            FlexItem::new().shrink(1.0).min_height(0.0),
         );
         return Surface::sidebar(column)
             .fill()
@@ -12775,14 +13229,16 @@ fn sidebar_part(
             .with_child(SizedBox::new().height(2.0))
             .with_child(WidgetPadding::horizontal(8.0, agents).fill_child_height(true))
             .with_child(SizedBox::new().height(16.0))
+            .with_child(
+                WidgetPadding::horizontal(18.0, chats_heading(shared, reader))
+                    .fill_child_height(true),
+            )
+            .with_child(SizedBox::new().height(6.0))
     } else {
-        column.with_child(SizedBox::new().height(18.0))
+        // The panel's tab names the list, so it opens on the filter.
+        column.with_child(SizedBox::new().height(8.0))
     };
     let column = column
-        .with_child(
-            WidgetPadding::horizontal(18.0, chats_heading(shared, reader)).fill_child_height(true),
-        )
-        .with_child(SizedBox::new().height(6.0))
         .with_child(
             WidgetPadding::horizontal(
                 8.0,
@@ -14735,10 +15191,28 @@ fn activity_popup_header(shared: &Shared, reader: &ThemeReader) -> impl Widget +
                 },
             );
         });
+    // The composer's status chip stands for context as well as activity, so the context
+    // details open from here.
+    let context = shared.clone();
+    let context_button = IconButton::new(IconGlyph::History, "Context details")
+        .description("Sources and sizes of the context this response used")
+        .size(26.0)
+        .icon_size(13.0)
+        .theme_when(clone_reader(reader))
+        .appearance(sui::ButtonAppearance::Ghost)
+        .tone(SemanticTone::Neutral)
+        .on_press_with_ctx(move |ctx| {
+            context
+                .chat_mut()
+                .set_composer_popup(Some(ComposerPopup::Context));
+            request_chat_window_relayout(ctx);
+        });
     Flex::horizontal()
+        .main_gap(crate::ui::kit::space::SM * 0.5)
         .align_items(Alignment::Center)
         .with_child(dialog_section_label(shared, "Activity"))
         .with_child(usage_button)
+        .with_child(context_button)
         .spacer()
         .with_child(activity_close_button(shared, reader))
 }
@@ -15063,26 +15537,107 @@ impl TranscriptLayoutMode {
         }
     }
 
-    fn message_gap(self) -> f32 {
-        match self {
-            Self::Row => 6.0,
-            Self::Bubble => 12.0,
+    /// Whether a message reads as plain text under a speaker header instead of a bubble.
+    fn unboxed_reply(self, is_user: bool, kind: ChatMessageKind) -> bool {
+        self == Self::Row && !is_user && kind == ChatMessageKind::Message
+    }
+}
+
+/// The horizontal geometry every transcript row shares at one viewport width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TranscriptColumn {
+    mode: TranscriptLayoutMode,
+    /// The reading column: questions end at its right edge, reply headers start at its left.
+    x: f32,
+    width: f32,
+    /// Where replies, tool rows and notices sit. In row mode they hang beside the speaker
+    /// avatar and reach the column's right edge.
+    body_x: f32,
+    body_width: f32,
+    /// The widest a question bubble grows before its text wraps.
+    user_max: f32,
+}
+
+impl TranscriptColumn {
+    /// Left edge of a trace's summary row. The row is set out by its own padding so that its
+    /// status glyph lines up with the reply text below it.
+    fn chain_row_x(&self) -> f32 {
+        self.body_x - TOOL_CHAIN_ROW_PAD
+    }
+
+    /// `area` is the transcript viewport without the minimap rail.
+    fn for_area(area: Rect) -> Self {
+        let mode = TranscriptLayoutMode::for_width(area.width());
+        match mode {
+            TranscriptLayoutMode::Row => {
+                let hang = REPLY_AVATAR + REPLY_AVATAR_GAP;
+                let body_width =
+                    (area.width() - PAD * 2.0 - hang).clamp(260.0, TRANSCRIPT_BODY_MAX_W);
+                let width = body_width + hang;
+                // Center the column in the pane, which extends one minimap rail past `area`.
+                let slack = (area.width() - PAD * 2.0 - width).max(0.0);
+                let x = area.x() + PAD + slack.min((slack + TRANSCRIPT_MINIMAP_RAIL_W) * 0.5);
+                Self {
+                    mode,
+                    x,
+                    width,
+                    body_x: x + hang,
+                    body_width,
+                    user_max: width * USER_BUBBLE_MAX_SHARE,
+                }
+            }
+            TranscriptLayoutMode::Bubble => {
+                let body_width = (area.width() * 0.85).clamp(200.0, 620.0);
+                Self {
+                    mode,
+                    x: area.x() + PAD,
+                    width: (area.width() - PAD * 2.0).max(0.0),
+                    body_x: area.x() + PAD,
+                    body_width,
+                    user_max: body_width,
+                }
+            }
         }
+    }
+}
+
+/// Space above a transcript row. `previous_is_user` is `None` for the first row, and
+/// `after_action_row` tells whether the row above ends in its row of actions.
+fn transcript_gap_before(
+    previous_is_user: Option<bool>,
+    after_action_row: bool,
+    is_user: bool,
+    has_header: bool,
+) -> f32 {
+    match previous_is_user {
+        None => 0.0,
+        // The action row is the space between two rows of a turn; a question keeps a gap more.
+        Some(_) if after_action_row => {
+            if is_user {
+                TRANSCRIPT_ROW_GAP
+            } else {
+                0.0
+            }
+        }
+        Some(_) if is_user => TRANSCRIPT_TURN_GAP,
+        Some(false) if has_header => TRANSCRIPT_SPEAKER_GAP,
+        Some(_) => TRANSCRIPT_ROW_GAP,
     }
 }
 
 #[derive(Clone, Debug)]
 enum TranscriptLaidTool {
-    ChainCollapsed {
+    /// The one-line summary of a trace. Pressing it folds or unfolds the rows below it.
+    Chain {
+        expanded: bool,
         call_count: usize,
+        tool_count: usize,
         includes_reasoning: bool,
-        latest: String,
-        bubble_w: f32,
-        bubble_h: f32,
-    },
-    ChainHeader {
-        call_count: usize,
-        includes_reasoning: bool,
+        tone: ActivityTone,
+        summary: String,
+        duration: Option<String>,
+        /// Width the duration takes in the row, with the gap before it.
+        duration_w: f32,
         bubble_w: f32,
         bubble_h: f32,
     },
@@ -15131,6 +15686,8 @@ const CHAT_COPY_MESSAGE: sui::CommandKey<()> = sui::CommandKey::new("sinomo.chat
 struct TranscriptMessageSemantic {
     message_key: u64,
     bounds: Rect,
+    /// The row with its action bar: where the pointer counts as over the message.
+    hover_bounds: Rect,
     speaker: String,
     text: String,
     position: usize,
@@ -15146,15 +15703,94 @@ struct TranscriptTraceSemantic {
     value: Option<String>,
 }
 
+/// The actions a transcript row offers on its message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MessageActions {
+    copy: bool,
+    draft: bool,
+    retry: bool,
+}
+
+impl MessageActions {
+    fn any(self) -> bool {
+        self.copy || self.draft || self.retry
+    }
+
+    /// Size of the bar holding one icon button per action.
+    fn bar_size(self) -> Size {
+        let count = [self.copy, self.draft, self.retry]
+            .into_iter()
+            .filter(|offered| *offered)
+            .count() as f32;
+        Size::new(
+            count * MESSAGE_ACTION_SIZE + (count - 1.0).max(0.0) * MESSAGE_ACTION_GAP,
+            MESSAGE_ACTION_SIZE,
+        )
+    }
+}
+
+/// What the transcript and the action bars laid over it agree on: the row under the pointer,
+/// the row whose bar stays in view, and the row whose text was just copied. Each holds a
+/// message selection key.
+#[derive(Clone)]
+struct TranscriptRowSignals {
+    hovered: Signal<Option<u64>>,
+    pinned: Signal<Option<u64>>,
+    copied: Signal<Option<u64>>,
+}
+
+impl TranscriptRowSignals {
+    fn new() -> Self {
+        Self {
+            hovered: Signal::named("chat transcript hovered row", None),
+            pinned: Signal::named("chat transcript pinned row", None),
+            copied: Signal::named("chat transcript copied row", None),
+        }
+    }
+}
+
+/// The speaker line above a reply in row mode.
+#[derive(Clone, Debug, PartialEq)]
+struct TranscriptReplyHeader {
+    speaker: Rc<str>,
+    created_unix: Option<i64>,
+}
+
 #[derive(Clone, Debug)]
 struct TranscriptRichMessageLayout {
     message_key: u64,
     is_user: bool,
     kind: ChatMessageKind,
+    /// Space above this message's rows, separating it from the message before.
+    gap_before: f32,
+    /// Drawn above the message's tool rows when it opens a run of one speaker's replies.
+    header: Option<TranscriptReplyHeader>,
     bubble_w: f32,
     bubble_h: f32,
     document_h: f32,
+    /// The actions the row offers. A question's bar sits beside its bubble; any other row's
+    /// takes `actions_h` below it.
+    actions: MessageActions,
+    actions_h: f32,
+    /// Height of the activity row below the message while its turn runs, with the gap above it.
+    tail_h: f32,
     composed_card: bool,
+}
+
+impl TranscriptRichMessageLayout {
+    /// Height the message takes below its header and tool rows.
+    fn flow_height(&self) -> f32 {
+        self.bubble_h + self.actions_h + self.tail_h
+    }
+
+    /// Height of the header row and the gap below it.
+    fn header_height(&self) -> f32 {
+        if self.header.is_some() {
+            REPLY_AVATAR + REPLY_HEADER_GAP
+        } else {
+            0.0
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15162,6 +15798,13 @@ struct TranscriptMessagePresentation {
     is_user: bool,
     kind: ChatMessageKind,
     action: Option<RecoveryCardAction>,
+}
+
+impl TranscriptMessagePresentation {
+    /// Whether the message's bubble is sized to its text instead of filling its column.
+    fn hugs_text(self) -> bool {
+        self.action.is_none() && (self.is_user || self.kind != ChatMessageKind::Message)
+    }
 }
 
 struct RetainedTranscriptDocument {
@@ -15174,6 +15817,9 @@ struct RetainedTranscriptDocument {
     attachments: Vec<super::markdown_attachments::MarkdownAttachment>,
     workspaces: Vec<String>,
     pod: WidgetPod,
+    /// Width of the document laid out without wrapping, with the body text style it was
+    /// measured in. A bubble that hugs its text is sized from it.
+    natural_width: Option<(TextStyle, f32)>,
     command_target: sui::WidgetId,
     selection_owner: Rc<Cell<Option<sui::WidgetId>>>,
     bounds: Rect,
@@ -15428,26 +16074,37 @@ struct TranscriptView {
     controls: WidgetPod,
     message_documents: HashMap<u64, RetainedTranscriptDocument>,
     message_order: Vec<u64>,
+    /// The mode of the last measure, which decides whether replies render their speaker prefix.
+    layout_mode: TranscriptLayoutMode,
     rich_message_layouts: Rc<RefCell<Vec<TranscriptRichMessageLayout>>>,
     /// Height of the trace rows above each message, from the last measure.
     trace_heights: RefCell<Vec<f32>>,
-    tool_chain_trailing_width: Rc<Cell<f32>>,
     content_height: Cell<f32>,
     viewport_height: Cell<f32>,
     bounds: Cell<Rect>,
     transcript_message_semantics: RefCell<Vec<TranscriptMessageSemantic>>,
     transcript_trace_semantics: RefCell<Vec<TranscriptTraceSemantic>>,
     menu_target_key: Cell<Option<u64>>,
+    /// Step of the activity pulse a running turn shows, advanced by `pulse_timer`.
+    pulse: Cell<u8>,
+    pulse_timer: Cell<Option<sui::TimerToken>>,
+    /// Whether a frame was requested to start `pulse_timer` on.
+    pulse_arming: Cell<bool>,
+    /// Where the running turn's activity row was last painted.
+    progress_bounds: Cell<Option<Rect>>,
+    row_signals: TranscriptRowSignals,
+    /// Ends the confirmation a row's Copy shows.
+    copied_timer: Cell<Option<sui::TimerToken>>,
 }
 
 impl TranscriptView {
     fn new(shared: Shared, selection_scope: SelectionScope) -> Self {
-        let tool_chain_trailing_width = Rc::new(Cell::new(0.0));
         let rich_message_layouts = Rc::new(RefCell::new(Vec::new()));
+        let row_signals = TranscriptRowSignals::new();
         let controls = WidgetPod::new(TranscriptControls::new(
             shared.clone(),
-            Rc::clone(&tool_chain_trailing_width),
             Rc::clone(&rich_message_layouts),
+            row_signals.clone(),
         ));
         Self {
             minimap: WidgetPod::new(SizedBox::new()),
@@ -15460,15 +16117,64 @@ impl TranscriptView {
             controls,
             message_documents: HashMap::new(),
             message_order: Vec::new(),
+            layout_mode: TranscriptLayoutMode::Row,
             rich_message_layouts,
             trace_heights: RefCell::new(Vec::new()),
-            tool_chain_trailing_width,
             content_height: Cell::new(0.0),
             viewport_height: Cell::new(0.0),
             bounds: Cell::new(Rect::ZERO),
             transcript_message_semantics: RefCell::new(Vec::new()),
             transcript_trace_semantics: RefCell::new(Vec::new()),
             menu_target_key: Cell::new(None),
+            pulse: Cell::new(0),
+            pulse_timer: Cell::new(None),
+            pulse_arming: Cell::new(false),
+            progress_bounds: Cell::new(None),
+            row_signals,
+            copied_timer: Cell::new(None),
+        }
+    }
+
+    /// The row the pointer is over, counting the row's action bar.
+    fn hover_key_at(&self, position: Point) -> Option<u64> {
+        self.transcript_message_semantics
+            .borrow()
+            .iter()
+            .find(|message| message.hover_bounds.contains(position))
+            .map(|message| message.message_key)
+    }
+
+    /// Follow the pointer to the row it is over, whose action bar shows meanwhile. A touch
+    /// never hovers, so a press on a row counts as well.
+    fn track_hover(&self, ctx: &mut EventCtx, pointer: &sui::PointerEvent) {
+        let hovered = match pointer.kind {
+            PointerEventKind::Move | PointerEventKind::Enter | PointerEventKind::Down => {
+                self.hover_key_at(pointer.position)
+            }
+            PointerEventKind::Leave | PointerEventKind::Cancel => None,
+            PointerEventKind::Up | PointerEventKind::Scroll => return,
+        };
+        if self.row_signals.hovered.get() != hovered {
+            self.row_signals.hovered.set(hovered);
+            Self::request_action_bar_refresh(ctx);
+        }
+    }
+
+    /// A bar that shows or hides joins or leaves what can be pressed, focused and read out.
+    fn request_action_bar_refresh(ctx: &mut EventCtx) {
+        ctx.request_hit_test();
+        ctx.request_paint();
+        ctx.request_semantics();
+    }
+
+    /// Schedule the next step of the activity pulse while a turn runs and someone can see it.
+    fn schedule_pulse(&self, ctx: &mut EventCtx) {
+        if self.pulse_timer.get().is_none()
+            && self.shared.chat().streaming
+            && crate::mobile_runtime::interactive()
+        {
+            self.pulse_timer
+                .set(Some(ctx.schedule_timer_after(TURN_PROGRESS_STEP_SECONDS)));
         }
     }
 
@@ -15479,12 +16185,14 @@ impl TranscriptView {
             conversation_marker_indices(layouts.len(), capacity.min(48))
         } else { Vec::new() };
         let mut offset = PAD + Self::timeline_header_height(&self.shared.chat());
-        let gap = TranscriptLayoutMode::for_width(size.width).message_gap();
         let traces = self.trace_heights.borrow();
         let mut offsets = Vec::new();
         for (index, layout) in layouts.iter().enumerate() {
+            offset += layout.gap_before;
             offsets.push(offset);
-            offset += traces.get(index).copied().unwrap_or(0.0) + layout.bubble_h + gap;
+            offset += layout.header_height()
+                + traces.get(index).copied().unwrap_or(0.0)
+                + layout.flow_height();
         }
         let markers: Vec<_> = indices.iter().enumerate().map(|(slot, &index)| {
             ConversationMarker {
@@ -15570,8 +16278,13 @@ impl TranscriptView {
         self.minimap_preview.measure(ctx, Constraints::tight(Size::ZERO));
     }
 
-    fn rich_message_source(message: &ChatMessage) -> String {
-        transcript_message_display_text(message)
+    /// The Markdown a message renders. Row mode names a reply's speaker in the header above
+    /// it, so the text there omits the speaker prefix.
+    fn rich_message_source(message: &ChatMessage, mode: TranscriptLayoutMode) -> String {
+        match mode {
+            TranscriptLayoutMode::Row => transcript_message_body_text(message),
+            TranscriptLayoutMode::Bubble => transcript_message_display_text(message),
+        }
     }
 
     fn rich_document_pod(
@@ -15584,9 +16297,10 @@ impl TranscriptView {
         html_report: bool,
         producer: Option<&ChatActivityRef>,
     ) -> (WidgetPod, sui::WidgetId, Rc<Cell<Option<sui::WidgetId>>>) {
+        let theme = shared_reader(shared);
         let view = RichDocumentView::new(model.clone())
             .state(state.clone())
-            .theme_when(clone_reader(&shared_reader(shared)));
+            .theme_when(move || transcript_document_theme(theme()));
         let document = WidgetPod::new(view);
         let command_target = document.id();
         let selection_owner = Rc::new(Cell::new(None));
@@ -15670,7 +16384,7 @@ impl TranscriptView {
 
         for (index, message) in messages.iter().enumerate() {
             let key = transcript_message_selection_key(index, message);
-            let source = Self::rich_message_source(message);
+            let source = Self::rich_message_source(message, self.layout_mode);
             let presentation = TranscriptMessagePresentation {
                 is_user: message.role == ChatRole::User,
                 kind: message.kind,
@@ -15711,6 +16425,7 @@ impl TranscriptView {
                         retained.model.set_markdown(source.clone());
                     }
                     retained.source = source;
+                    retained.natural_width = None;
                 }
                 if retained.presentation != presentation || attachments_changed || report_changed {
                     if let Some(owner) = retained.selection_owner.get() {
@@ -15728,6 +16443,7 @@ impl TranscriptView {
                         retained.producer.as_ref(),
                     );
                     retained.pod = pod;
+                    retained.natural_width = None;
                     retained.command_target = command_target;
                     retained.selection_owner = selection_owner;
                 }
@@ -15764,6 +16480,7 @@ impl TranscriptView {
                     attachments,
                     workspaces: workspaces.clone(),
                     pod,
+                    natural_width: None,
                     command_target,
                     selection_owner,
                     bounds: Rect::ZERO,
@@ -15792,50 +16509,170 @@ impl TranscriptView {
         &mut self,
         ctx: &mut MeasureCtx,
         messages: &[ChatMessage],
-        area: Size,
+        column: TranscriptColumn,
     ) -> Vec<TranscriptRichMessageLayout> {
-        let layout_mode = TranscriptLayoutMode::for_width(area.width);
-        let max_bubble = match layout_mode {
-            TranscriptLayoutMode::Row => (area.width - PAD * 2.0 - 34.0).clamp(260.0, 760.0),
-            TranscriptLayoutMode::Bubble => (area.width * 0.85).clamp(200.0, 620.0),
-        };
-        let document_width = (max_bubble - 24.0).max(1.0);
         let theme = self.shared.theme();
-        let mut layouts = Vec::with_capacity(messages.len());
+        let body_style = theme.body_text_style();
+        // Resolve reply speakers first: documents may read chat state while they measure.
+        let (reply_speakers, row_actions, streaming) = {
+            let chat = self.shared.chat();
+            let speakers = messages
+                .iter()
+                .map(|message| {
+                    column
+                        .mode
+                        .unboxed_reply(message.role == ChatRole::User, message.kind)
+                        .then(|| Rc::<str>::from(transcript_speaker(&chat, message)))
+                })
+                .collect::<Vec<_>>();
+            let actions = (0..messages.len())
+                .map(|index| chat.message_actions(index))
+                .collect::<Vec<_>>();
+            (speakers, actions, chat.streaming)
+        };
+        let mut layouts: Vec<TranscriptRichMessageLayout> = Vec::with_capacity(messages.len());
+        // Whether the row above was a question, and the speaker of the reply it was otherwise.
+        let mut previous: Option<(bool, Option<Rc<str>>)> = None;
         for (index, message) in messages.iter().enumerate() {
             let message_key = transcript_message_selection_key(index, message);
             let Some(retained) = self.message_documents.get_mut(&message_key) else {
                 continue;
             };
+            let is_user = message.role == ChatRole::User;
             let composed_card = retained.presentation.action.is_some();
-            let measured_width = if composed_card {
-                max_bubble
+            let reply_speaker = reply_speakers[index].clone();
+            let unboxed = reply_speaker.is_some();
+            // A question's bar sits beside its bubble, which a narrow pane leaves no room for.
+            let actions = if is_user && column.mode == TranscriptLayoutMode::Bubble {
+                MessageActions::default()
             } else {
-                document_width
+                row_actions[index]
             };
-            let measured = retained.pod.measure(
-                ctx,
-                Constraints::new(
-                    Size::new(measured_width, 0.0),
-                    Size::new(measured_width, f32::INFINITY),
-                ),
+            let (bubble_w, measured) = if retained.presentation.hugs_text() {
+                let max_bubble = if is_user {
+                    column.user_max
+                } else {
+                    column.body_width
+                };
+                // A document fills any finite width it is offered, so its natural width comes
+                // from one unbounded pass, kept until its text or the typography changes.
+                let natural_width = match &retained.natural_width {
+                    Some((style, width)) if *style == body_style => *width,
+                    _ => {
+                        let width = retained
+                            .pod
+                            .measure(
+                                ctx,
+                                Constraints::new(
+                                    Size::ZERO,
+                                    Size::new(f32::INFINITY, f32::INFINITY),
+                                ),
+                            )
+                            .width;
+                        retained.natural_width = Some((body_style.clone(), width));
+                        width
+                    }
+                };
+                // One spare pixel keeps the last word from wrapping at the fitted width.
+                let text_w = (natural_width.ceil() + 1.0).clamp(1.0, (max_bubble - 24.0).max(1.0));
+                let measured = retained.pod.measure(
+                    ctx,
+                    Constraints::new(Size::new(text_w, 0.0), Size::new(text_w, f32::INFINITY)),
+                );
+                (text_w + 24.0, measured)
+            } else {
+                let measured_width = if composed_card || unboxed {
+                    column.body_width
+                } else {
+                    (column.body_width - 24.0).max(1.0)
+                };
+                let measured = retained.pod.measure(
+                    ctx,
+                    Constraints::new(
+                        Size::new(measured_width, 0.0),
+                        Size::new(measured_width, f32::INFINITY),
+                    ),
+                );
+                (column.body_width, measured)
+            };
+            // A reply with no text yet shows only the activity row of its running turn.
+            let document_h = if streaming && message.is_model_placeholder() {
+                0.0
+            } else {
+                measured.height.max(theme.text.base.line_height + 4.0)
+            };
+            let header = reply_speaker
+                .as_ref()
+                .filter(
+                    |speaker| !matches!(&previous, Some((false, Some(last))) if last == *speaker),
+                )
+                .map(|speaker| TranscriptReplyHeader {
+                    speaker: Rc::clone(speaker),
+                    created_unix: message.created_unix.filter(|created| *created > 0),
+                });
+            let gap_before = transcript_gap_before(
+                previous.as_ref().map(|(was_user, _)| *was_user),
+                layouts.last().is_some_and(|above| above.actions_h > 0.0),
+                is_user,
+                header.is_some(),
             );
-            let document_h = measured.height.max(theme.text.base.line_height + 4.0);
+            previous = Some((is_user, reply_speaker));
             layouts.push(TranscriptRichMessageLayout {
                 message_key,
-                is_user: message.role == ChatRole::User,
+                is_user,
                 kind: message.kind,
-                bubble_w: max_bubble,
-                bubble_h: if composed_card {
+                gap_before,
+                header,
+                bubble_w,
+                bubble_h: if composed_card || unboxed || document_h == 0.0 {
                     document_h
                 } else {
                     document_h + 20.0
                 },
                 document_h,
+                actions,
+                actions_h: if actions.any() && !is_user {
+                    MESSAGE_ACTIONS_ROW_H
+                } else {
+                    0.0
+                },
+                tail_h: 0.0,
                 composed_card,
             });
         }
+        if streaming && let Some(last) = layouts.last_mut() {
+            last.tail_h = TURN_PROGRESS_ROW_H
+                + if last.bubble_h > 0.0 {
+                    TRANSCRIPT_ROW_GAP
+                } else {
+                    0.0
+                };
+        }
         layouts
+    }
+
+    /// Height of everything the transcript scrolls. `trace_heights` holds each message's tool
+    /// rows with their trailing gaps. While `problem_banner` is pinned to the bottom of the
+    /// viewport, the last row keeps clear of it.
+    fn content_height(
+        timeline_header_h: f32,
+        layouts: &[TranscriptRichMessageLayout],
+        trace_heights: impl Iterator<Item = f32>,
+        problem_banner: bool,
+    ) -> f32 {
+        PAD + timeline_header_h
+            + layouts
+                .iter()
+                .map(|item| item.gap_before + item.header_height() + item.flow_height())
+                .sum::<f32>()
+            + trace_heights.sum::<f32>()
+            + if problem_banner {
+                TURN_PROBLEM_BANNER_H + TRANSCRIPT_ROW_GAP
+            } else {
+                0.0
+            }
+            + TRANSCRIPT_ROW_GAP
+            + PAD
     }
 
     /// Message selection key for the bubble line band under the pointer.
@@ -16022,11 +16859,11 @@ impl TranscriptView {
         ctx: &mut PaintCtx,
         theme: &sui::DefaultTheme,
         pal: &SurfacePalette,
-        area: Rect,
+        column: &TranscriptColumn,
         y: f32,
         summary: &str,
     ) {
-        let rect = Rect::new(area.x() + PAD, y, area.width() - PAD * 2.0, 26.0);
+        let rect = Rect::new(column.x, y, column.width, 26.0);
         paint_callout(
             ctx,
             theme,
@@ -16232,6 +17069,10 @@ impl TranscriptView {
         sui::WidgetId::new(parent.get().wrapping_mul(61).wrapping_add(11_401))
     }
 
+    fn problem_widget_id(parent: sui::WidgetId) -> sui::WidgetId {
+        sui::WidgetId::new(parent.get().wrapping_mul(67).wrapping_add(11_503))
+    }
+
     fn trace_widget_id(parent: sui::WidgetId, slot: usize) -> sui::WidgetId {
         sui::WidgetId::new(
             parent
@@ -16292,8 +17133,7 @@ impl TranscriptView {
 
     fn laid_tool_height(item: &TranscriptLaidTool) -> f32 {
         match item {
-            TranscriptLaidTool::ChainCollapsed { bubble_h, .. }
-            | TranscriptLaidTool::ChainHeader { bubble_h, .. }
+            TranscriptLaidTool::Chain { bubble_h, .. }
             | TranscriptLaidTool::Narrative { bubble_h, .. }
             | TranscriptLaidTool::Call { bubble_h, .. } => *bubble_h,
         }
@@ -16311,33 +17151,49 @@ impl TranscriptView {
         max_bubble: f32,
     ) -> Vec<TranscriptLaidTool> {
         let bubble_w = max_bubble.max(260.0);
-        let includes_reasoning = trace.has_narrative();
-        let event_count = trace.entries.len();
-        if !chat.trace_expanded(trace_key, trace) {
-            let latest = trace
-                .entries
-                .last()
-                .map(|entry| match entry {
-                    ChatWorkTraceEntry::Reasoning { text, .. }
-                    | ChatWorkTraceEntry::Intermediate { text, .. } => compact_line(text, 90),
-                    ChatWorkTraceEntry::Tool(call) => tool_call_summary(call),
-                })
-                .unwrap_or_default();
-            return vec![TranscriptLaidTool::ChainCollapsed {
-                call_count: event_count,
-                includes_reasoning,
-                latest,
-                bubble_w,
-                bubble_h: Self::tool_header_height(theme, true).max(64.0),
-            }];
-        }
-
-        let mut items = vec![TranscriptLaidTool::ChainHeader {
-            call_count: event_count,
-            includes_reasoning,
-            bubble_w,
-            bubble_h: Self::tool_header_height(theme, false),
+        let expanded = chat.trace_expanded(trace_key, trace);
+        let live = chat.streaming
+            && chat
+                .current_turn_trace()
+                .is_some_and(|current| std::ptr::eq(current, trace));
+        let summary = tool_chain_summary(trace);
+        let duration = tool_chain_duration(trace);
+        let text_width = |text: &str, token: sui::ThemeTextToken| {
+            let style = crate::theme::token_text_style(theme, token, FontWeight::NORMAL, pal.text);
+            let measured = ctx.transcript_measure_text_width(text, style);
+            if measured > 0.0 {
+                measured.ceil()
+            } else {
+                // The text system could not measure it; keep the row wide enough to read.
+                text.chars().count() as f32 * token.size * 0.55
+            }
+        };
+        let duration_w = duration.as_deref().map_or(0.0, |duration| {
+            text_width(duration, theme.text.xs) + TOOL_CHAIN_ROW_GAP
+        });
+        // The row hugs its content: status glyph, summary, duration and chevron.
+        let row_w = TOOL_CHAIN_ROW_PAD * 2.0
+            + TOOL_CHAIN_ROW_GLYPH
+            + TOOL_CHAIN_ROW_GAP
+            + text_width(&summary, theme.text.sm)
+            + duration_w
+            + TOOL_CHAIN_ROW_GAP
+            + TOOL_CHAIN_ROW_CHEVRON;
+        let mut items = vec![TranscriptLaidTool::Chain {
+            expanded,
+            call_count: trace.entries.len(),
+            tool_count: trace.tool_call_count(),
+            includes_reasoning: trace.has_narrative(),
+            tone: tool_chain_tone(trace, live),
+            summary,
+            duration,
+            duration_w,
+            bubble_w: row_w.min(bubble_w),
+            bubble_h: TOOL_CHAIN_ROW_H,
         }];
+        if !expanded {
+            return items;
+        }
         for entry in &trace.entries {
             items.push(match entry {
                 ChatWorkTraceEntry::Reasoning { text, .. } => Self::layout_trace_narrative(
@@ -16577,59 +17433,87 @@ impl TranscriptView {
     }
 
     /// Pure layout for one laid message: `(container, content_x, content_w,
-    /// row_mode)`. Shared between painting and selection line recording so
+    /// unboxed)`. Shared between painting and selection line recording so
     /// hit-test rects can never drift from the painted text.
     fn rich_message_content_geometry(
-        area: Rect,
+        column: &TranscriptColumn,
         item: &TranscriptRichMessageLayout,
         y: f32,
-        mode: TranscriptLayoutMode,
     ) -> (Rect, f32, f32, bool) {
         Self::message_geometry(
-            area,
+            column,
             item.is_user,
             item.kind,
             item.bubble_w,
             item.bubble_h,
             y,
-            mode,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn message_geometry(
-        area: Rect,
+        column: &TranscriptColumn,
         is_user: bool,
         kind: ChatMessageKind,
         bubble_w: f32,
         bubble_h: f32,
         y: f32,
-        mode: TranscriptLayoutMode,
     ) -> (Rect, f32, f32, bool) {
-        let is_error = kind == ChatMessageKind::Error;
-        let row_mode = mode == TranscriptLayoutMode::Row && !is_user && !is_error;
-        if row_mode {
-            let rail_w = 24.0;
-            let rail_gap = 10.0;
-            let row_w = (bubble_w + rail_w + rail_gap).min((area.width() - PAD * 2.0).max(0.0));
-            let row = Rect::new(area.x() + PAD, y, row_w, bubble_h);
-            (
-                row,
-                row.x() + rail_w + rail_gap,
-                (row.width() - rail_w - rail_gap - 10.0).max(0.0),
-                true,
-            )
+        if column.mode.unboxed_reply(is_user, kind) {
+            let text = Rect::new(column.body_x, y, column.body_width, bubble_h);
+            (text, text.x(), text.width(), true)
         } else {
             let bx = if is_user {
-                area.x() + area.width() - PAD - bubble_w
+                column.x + column.width - bubble_w
             } else {
-                area.x() + PAD
+                column.body_x
             };
             let bubble = Rect::new(bx, y, bubble_w, bubble_h);
             (bubble, bubble.x() + 12.0, bubble.width() - 24.0, false)
         }
     }
 
+    /// Where a row's action bar sits when the row's bubble or text starts at `y`: beside a
+    /// question's bubble, or in the space kept under any other row.
+    fn message_action_rect(
+        column: &TranscriptColumn,
+        item: &TranscriptRichMessageLayout,
+        y: f32,
+    ) -> Option<Rect> {
+        if !item.actions.any() {
+            return None;
+        }
+        let size = item.actions.bar_size();
+        let (container, _, _, unboxed) = Self::rich_message_content_geometry(column, item, y);
+        Some(if item.is_user {
+            // Level with a short bubble, or with the last line of a tall one.
+            let top = if container.height() <= size.height * 2.0 {
+                container.y() + (container.height() - size.height) * 0.5
+            } else {
+                container.max_y() - 10.0 - size.height
+            };
+            Rect::new(
+                container.x() - TRANSCRIPT_ROW_GAP - size.width,
+                top,
+                size.width,
+                size.height,
+            )
+        } else {
+            // Under plain text the first glyph, not the button around it, meets the text edge.
+            let inset = if unboxed {
+                (MESSAGE_ACTION_SIZE - MESSAGE_ACTION_ICON) * 0.5
+            } else {
+                0.0
+            };
+            Rect::new(
+                container.x() - inset,
+                container.max_y() + item.actions_h - size.height,
+                size.width,
+                size.height,
+            )
+        })
+    }
+
+    /// The bubble behind a question, a notice, or a reply in bubble mode.
     fn paint_message_surface(
         ctx: &mut PaintCtx,
         pal: &SurfacePalette,
@@ -16637,35 +17521,68 @@ impl TranscriptView {
         container: Rect,
         is_user: bool,
         kind: ChatMessageKind,
-        row_mode: bool,
-    ) -> Color {
-        if row_mode {
-            let radius = theme.radius.md;
-            paint_rounded_panel(ctx, container, pal.panel, pal.border_subtle, radius);
-            draw_glyph(
-                ctx,
-                IconGlyph::Sparkles,
-                Rect::new(
-                    container.x() + 5.0,
-                    container.y() + (container.height() - 14.0) * 0.5,
-                    14.0,
-                    14.0,
-                ),
-                theme.decorative.get(sui::DecorativeHue::Cyan).solid,
-            );
-            pal.panel
+    ) {
+        let radius = theme.radius._2xl;
+        if is_user {
+            paint_rounded_rect(ctx, container, pal.accent_soft, radius);
+        } else if kind == ChatMessageKind::Error {
+            paint_rounded_panel(ctx, container, pal.bad_soft, pal.bad, radius);
         } else {
-            let bubble_radius = theme.radius._2xl;
-            let is_error = kind == ChatMessageKind::Error;
-            let (bubble_color, border) = if is_user {
-                (pal.accent_soft, pal.accent_border)
-            } else if is_error {
-                (pal.bad_soft, pal.bad)
-            } else {
-                (pal.surface_2, pal.border_subtle)
-            };
-            paint_rounded_panel(ctx, container, bubble_color, border, bubble_radius);
-            bubble_color
+            paint_rounded_panel(ctx, container, pal.surface_2, pal.border_subtle, radius);
+        }
+    }
+
+    /// The speaker line that opens a run of replies: avatar, name, and when the reply was
+    /// recorded if the store has told us.
+    fn paint_reply_header(
+        ctx: &mut PaintCtx,
+        pal: &SurfacePalette,
+        theme: &DefaultTheme,
+        column: &TranscriptColumn,
+        y: f32,
+        header: &TranscriptReplyHeader,
+    ) {
+        let hue = theme.decorative.get(sui::DecorativeHue::Cyan);
+        let avatar = Rect::new(column.x, y, REPLY_AVATAR, REPLY_AVATAR);
+        paint_rounded_rect(ctx, avatar, hue.soft, REPLY_AVATAR * 0.5);
+        draw_glyph(
+            ctx,
+            IconGlyph::Sparkles,
+            avatar.inflate(-5.0, -5.0),
+            hue.text,
+        );
+
+        let name_style =
+            crate::theme::token_text_style(theme, theme.text.sm, FontWeight::SEMIBOLD, pal.text);
+        let measured = ctx.transcript_measure_text_width(&header.speaker, name_style);
+        let name_w = if measured > 0.0 {
+            measured.ceil().min(column.body_width)
+        } else {
+            column.body_width
+        };
+        paint_text_cell(
+            ctx,
+            theme,
+            Rect::new(column.body_x, y, name_w, REPLY_AVATAR),
+            &header.speaker,
+            TextCellPaint::new()
+                .text_token(theme.text.sm)
+                .weight(FontWeight::SEMIBOLD)
+                .color(pal.text)
+                .padding(0.0, 0.0),
+        );
+        if let Some(created_unix) = header.created_unix {
+            let x = column.body_x + name_w + TRANSCRIPT_ROW_GAP;
+            paint_text_cell(
+                ctx,
+                theme,
+                Rect::new(x, y, (column.x + column.width - x).max(0.0), REPLY_AVATAR),
+                &session_updated_label(created_unix),
+                TextCellPaint::new()
+                    .text_token(theme.text.xs)
+                    .color(pal.text_faint)
+                    .padding(0.0, 0.0),
+            );
         }
     }
 
@@ -16758,73 +17675,19 @@ impl TranscriptView {
         ctx: &mut PaintCtx,
         pal: &SurfacePalette,
         theme: &sui::DefaultTheme,
-        area: Rect,
+        bx: f32,
         item: &TranscriptLaidTool,
         y: f32,
     ) {
-        let chain_trailing_width = self.tool_chain_trailing_width.get();
         match item {
-            TranscriptLaidTool::ChainCollapsed {
-                call_count,
-                includes_reasoning,
-                latest,
-                bubble_w,
-                bubble_h,
-            } => {
-                let bx = area.x() + PAD;
-                let bubble = Rect::new(bx, y, *bubble_w, *bubble_h);
-                let title = if *includes_reasoning {
-                    format!("Activity · {call_count}")
-                } else {
-                    format!("Tools · {call_count}")
-                };
-                let subtitle = compact_line(latest, 72);
-                paint_action_tile(
-                    ctx,
-                    theme,
-                    bubble,
-                    &title,
-                    Some(&subtitle),
-                    Some(if *includes_reasoning {
-                        IconGlyph::Sparkles
-                    } else {
-                        IconGlyph::File
-                    }),
-                    Self::tool_card_paint(pal, theme)
-                        .icon_color(pal.accent)
-                        .trailing_width(chain_trailing_width),
-                );
-            }
-            TranscriptLaidTool::ChainHeader {
-                call_count,
-                includes_reasoning,
-                bubble_w,
-                bubble_h,
-            } => {
-                let bx = area.x() + PAD;
-                let bubble = Rect::new(bx, y, *bubble_w, *bubble_h);
-                let title = if *includes_reasoning {
-                    format!("Activity · {call_count}")
-                } else {
-                    format!("Tools · {call_count}")
-                };
-                paint_action_tile(
-                    ctx,
-                    theme,
-                    bubble,
-                    &title,
-                    None,
-                    None,
-                    Self::tool_card_paint(pal, theme).trailing_width(chain_trailing_width),
-                );
-            }
+            // Painted by `paint_chain_row`, above the control that takes the row's presses.
+            TranscriptLaidTool::Chain { .. } => {}
             TranscriptLaidTool::Narrative {
                 label,
                 text,
                 bubble_w,
                 bubble_h,
             } => {
-                let bx = area.x() + PAD;
                 let bubble = Rect::new(bx, y, *bubble_w, *bubble_h);
                 paint_rounded_panel(ctx, bubble, pal.panel, pal.border_subtle, 6.0);
                 paint_section_label_detail(
@@ -16863,7 +17726,6 @@ impl TranscriptView {
                 bubble_h,
                 ..
             } => {
-                let bx = area.x() + PAD;
                 let bubble = Rect::new(bx, y, *bubble_w, *bubble_h);
                 let title = compact_line(&tool_display_name(&call.tool), 64);
                 let subtitle = compact_line(&tool_call_summary(call), 90);
@@ -16903,6 +17765,161 @@ impl TranscriptView {
                 }
             }
         }
+    }
+
+    fn problem_banner_rect(area: Rect, column: &TranscriptColumn) -> Rect {
+        Rect::new(
+            column.x,
+            area.max_y() - TRANSCRIPT_ROW_GAP - TURN_PROBLEM_BANNER_H,
+            column.width,
+            TURN_PROBLEM_BANNER_H,
+        )
+    }
+
+    /// One step of the activity pulse as an opacity: full on the step's own turn, then fading.
+    fn pulse_alpha(&self, offset: u8) -> f32 {
+        match (self.pulse.get() + 3 - offset % 3) % 3 {
+            0 => 1.0,
+            1 => 0.6,
+            _ => 0.3,
+        }
+    }
+
+    /// The activity dots at the tail of a running turn, with what the turn is doing when the
+    /// backend has said.
+    fn paint_turn_progress(
+        &self,
+        ctx: &mut PaintCtx,
+        pal: &SurfacePalette,
+        theme: &DefaultTheme,
+        row: Rect,
+        label: Option<&str>,
+    ) {
+        const DOT: f32 = 5.0;
+        const DOT_GAP: f32 = 4.0;
+        for index in 0..3u8 {
+            let color = Color::rgba(
+                pal.text_muted.red,
+                pal.text_muted.green,
+                pal.text_muted.blue,
+                self.pulse_alpha(index),
+            );
+            let dot = Rect::new(
+                row.x() + f32::from(index) * (DOT + DOT_GAP),
+                row.y() + (row.height() - DOT) * 0.5,
+                DOT,
+                DOT,
+            );
+            paint_rounded_rect(ctx, dot, color, DOT * 0.5);
+        }
+        if let Some(label) = label {
+            let x = row.x() + DOT * 3.0 + DOT_GAP * 2.0 + TRANSCRIPT_ROW_GAP;
+            paint_text_cell(
+                ctx,
+                theme,
+                Rect::new(x, row.y(), (row.max_x() - x).max(0.0), row.height()),
+                label,
+                TextCellPaint::new()
+                    .text_token(theme.text.sm)
+                    .color(pal.text_muted)
+                    .padding(0.0, 0.0),
+            );
+        }
+    }
+
+    /// A trace's summary row: status, what ran, how long it took, and the fold chevron. It has
+    /// no surface of its own; the control laid over it paints hover and focus.
+    fn paint_chain_row(
+        &self,
+        ctx: &mut PaintCtx,
+        pal: &SurfacePalette,
+        theme: &DefaultTheme,
+        bx: f32,
+        item: &TranscriptLaidTool,
+        y: f32,
+    ) {
+        let TranscriptLaidTool::Chain {
+            expanded,
+            tool_count,
+            tone,
+            summary,
+            duration,
+            duration_w,
+            bubble_w,
+            bubble_h,
+            ..
+        } = item
+        else {
+            return;
+        };
+        let row = Rect::new(bx, y, *bubble_w, *bubble_h);
+        let centered =
+            |x: f32, size: f32| Rect::new(x, row.y() + (row.height() - size) * 0.5, size, size);
+        let glyph = centered(row.x() + TOOL_CHAIN_ROW_PAD, TOOL_CHAIN_ROW_GLYPH);
+        match tone {
+            ActivityTone::Running => {
+                let dot = glyph.inflate(-4.0, -4.0);
+                let color = Color::rgba(
+                    pal.accent.red,
+                    pal.accent.green,
+                    pal.accent.blue,
+                    self.pulse_alpha(0),
+                );
+                paint_rounded_rect(ctx, dot, color, dot.width() * 0.5);
+            }
+            ActivityTone::Good => draw_glyph(ctx, IconGlyph::Check, glyph, pal.good_text),
+            ActivityTone::Bad | ActivityTone::Warn => {
+                draw_glyph(ctx, IconGlyph::Close, glyph, pal.bad_text);
+            }
+            ActivityTone::Neutral if *tool_count == 0 => {
+                draw_glyph(ctx, IconGlyph::Sparkles, glyph, pal.text_faint);
+            }
+            ActivityTone::Neutral => {
+                let dot = glyph.inflate(-5.0, -5.0);
+                paint_rounded_rect(ctx, dot, pal.text_faint, dot.width() * 0.5);
+            }
+        }
+
+        let chevron = centered(
+            row.max_x() - TOOL_CHAIN_ROW_PAD - TOOL_CHAIN_ROW_CHEVRON,
+            TOOL_CHAIN_ROW_CHEVRON,
+        );
+        let text_x = glyph.max_x() + TOOL_CHAIN_ROW_GAP;
+        let text_end = chevron.x() - TOOL_CHAIN_ROW_GAP;
+        let summary_w = (text_end - *duration_w - text_x).max(0.0);
+        paint_text_cell(
+            ctx,
+            theme,
+            Rect::new(text_x, row.y(), summary_w, row.height()),
+            summary,
+            TextCellPaint::new()
+                .text_token(theme.text.sm)
+                .color(pal.text_muted)
+                .padding(0.0, 0.0),
+        );
+        if let Some(duration) = duration {
+            let x = text_x + summary_w + TOOL_CHAIN_ROW_GAP;
+            paint_text_cell(
+                ctx,
+                theme,
+                Rect::new(x, row.y(), (text_end - x).max(0.0), row.height()),
+                duration,
+                TextCellPaint::new()
+                    .text_token(theme.text.xs)
+                    .color(pal.text_faint)
+                    .padding(0.0, 0.0),
+            );
+        }
+        draw_glyph(
+            ctx,
+            if *expanded {
+                IconGlyph::ChevronDown
+            } else {
+                IconGlyph::ChevronRight
+            },
+            chevron,
+            pal.text_faint,
+        );
     }
 
     fn tool_card_paint(pal: &SurfacePalette, theme: &DefaultTheme) -> ActionTilePaint {
@@ -17102,11 +18119,84 @@ impl TranscriptControlSignature {
     }
 }
 
+/// One transcript row's actions. The bar keeps its place under or beside its row, but is drawn,
+/// and can be pressed, focused or read out, only while the pointer is over the row, the row is
+/// the one the transcript keeps its bar in view for, or the bar holds keyboard focus.
+struct MessageActionBar {
+    key: u64,
+    signals: TranscriptRowSignals,
+    focus_within: bool,
+    row: WidgetPod,
+}
+
+impl MessageActionBar {
+    fn shown(&self) -> bool {
+        let key = Some(self.key);
+        self.focus_within
+            || self.signals.hovered.get() == key
+            || self.signals.pinned.get() == key
+            || self.signals.copied.get() == key
+    }
+}
+
+impl Widget for MessageActionBar {
+    fn focus_within_changed(&mut self, ctx: &mut EventCtx, within: bool) {
+        self.focus_within = within;
+        TranscriptView::request_action_bar_refresh(ctx);
+    }
+
+    fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
+        self.row.measure(ctx, constraints)
+    }
+
+    fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
+        self.row.arrange(ctx, bounds);
+    }
+
+    fn paint(&self, ctx: &mut PaintCtx) {
+        // Each of these decides whether the bar shows, so a change repaints it.
+        let _: Option<u64> = ctx.observe(&self.signals.hovered);
+        let _: Option<u64> = ctx.observe(&self.signals.pinned);
+        let _: Option<u64> = ctx.observe(&self.signals.copied);
+        if self.shown() {
+            self.row.paint(ctx);
+        }
+    }
+
+    fn semantics(&self, ctx: &mut SemanticsCtx) {
+        if self.shown() {
+            self.row.semantics(ctx);
+        }
+    }
+
+    fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
+        if self.shown() {
+            visitor.visit(&self.row);
+        }
+    }
+
+    fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
+        if self.shown() {
+            visitor.visit(&mut self.row);
+        }
+    }
+}
+
+/// One row's action bar, where the last measure placed it.
+struct TranscriptMessageBar {
+    key: u64,
+    actions: MessageActions,
+    rect: Rect,
+    pod: WidgetPod,
+}
+
 struct TranscriptControls {
     shared: Shared,
     reader: ThemeReader,
-    tool_chain_trailing_width: Rc<Cell<f32>>,
     rich_message_layouts: Rc<RefCell<Vec<TranscriptRichMessageLayout>>>,
+    row_signals: TranscriptRowSignals,
+    /// The action bars of the rows in view, in transcript order.
+    message_bars: Vec<TranscriptMessageBar>,
     signature: TranscriptControlSignature,
     empty_body: Option<WidgetPod>,
     empty_body_rect: Rect,
@@ -17124,14 +18214,15 @@ struct TranscriptControls {
 impl TranscriptControls {
     fn new(
         shared: Shared,
-        tool_chain_trailing_width: Rc<Cell<f32>>,
         rich_message_layouts: Rc<RefCell<Vec<TranscriptRichMessageLayout>>>,
+        row_signals: TranscriptRowSignals,
     ) -> Self {
         Self {
             reader: shared_reader(&shared),
             shared,
-            tool_chain_trailing_width,
             rich_message_layouts,
+            row_signals,
+            message_bars: Vec::new(),
             signature: TranscriptControlSignature::default(),
             empty_body: None,
             empty_body_rect: Rect::ZERO,
@@ -17230,10 +18321,9 @@ impl TranscriptControls {
             .with_child(Self::recovery_copy(reader, hint, |theme| theme.text.xs))
             // Room for the action row, which is laid over the card's bottom padding edge.
             .with_child(SizedBox::new().height(RECOVERY_CARD_ACTION_ROW_H));
+        // The warning is the icon's to give; the card itself stays a plain panel.
         WidgetPod::new(
             Surface::panel(body)
-                .appearance(SurfaceAppearance::Soft)
-                .tone(SemanticTone::Warning)
                 .padding(Insets {
                     left: RECOVERY_CARD_PAD_X,
                     top: RECOVERY_CARD_PAD_TOP,
@@ -17311,12 +18401,26 @@ impl TranscriptControls {
                     }),
             );
         }
-        let chain = matches!(action, RuntimeTranscriptAction::ToggleToolChain(_));
-        let label = move |expanded: bool| match (chain, expanded) {
-            (true, true) => "Hide",
-            (true, false) => "Show",
-            (false, true) => "Show less",
-            (false, false) => "Show more",
+        if matches!(action, RuntimeTranscriptAction::ToggleToolChain(_)) {
+            // The trace's summary row is the control. The transcript paints the row, and this
+            // unlabeled button, laid over all of it, takes its presses, hover and focus.
+            return WidgetPod::new(
+                sui::Button::new("")
+                    .semantic_name(runtime_action_label(action))
+                    .description(
+                        "Show or hide provider reasoning, intermediate output, and tool calls",
+                    )
+                    .theme_when(small_control_reader(reader))
+                    .appearance(sui::ButtonAppearance::Ghost)
+                    .tone(SemanticTone::Neutral)
+                    .on_press_with_ctx(move |ctx| {
+                        activate_transcript_runtime_action(&activation_shared, &activation);
+                        Self::refresh_after_activation(ctx);
+                    }),
+            );
+        }
+        let label = |expanded: bool| {
+            if expanded { "Show less" } else { "Show more" }
         };
         let icon = |expanded: bool| {
             if expanded {
@@ -17325,16 +18429,11 @@ impl TranscriptControls {
                 IconGlyph::ChevronDown
             }
         };
-        let description = if chain {
-            "Show or hide provider reasoning, intermediate output, and tool calls"
-        } else {
-            "Show or hide tool input, output, and file previews"
-        };
         let initial = expanded.get();
         WidgetPod::new(Restyle::new(
             sui::Button::new(label(initial))
                 .semantic_name(runtime_action_label(action))
-                .description(description)
+                .description("Show or hide tool input, output, and file previews")
                 .icon(icon(initial))
                 .theme_when(small_control_reader(reader))
                 .appearance(sui::ButtonAppearance::Ghost)
@@ -17349,6 +18448,107 @@ impl TranscriptControls {
                 button.icon(icon(*expanded))
             },
         ))
+    }
+
+    /// The icon buttons one row offers. Each acts on the message the row shows when it is
+    /// pressed, found by the row's selection key.
+    fn build_message_action_bar(
+        shared: &Shared,
+        reader: &ThemeReader,
+        signals: &TranscriptRowSignals,
+        key: u64,
+        actions: MessageActions,
+    ) -> WidgetPod {
+        fn tip<W: Widget + 'static>(
+            reader: &ThemeReader,
+            text: &'static str,
+            control: W,
+        ) -> impl Widget + use<W> {
+            Tooltip::new(text, control)
+                .placement(TooltipPlacement::Above)
+                .theme_when(clone_reader(reader))
+        }
+        let button = |icon: IconGlyph, name: &str, description: &str| {
+            IconButton::new(icon, name)
+                .description(description)
+                .size(MESSAGE_ACTION_SIZE)
+                .icon_size(MESSAGE_ACTION_ICON)
+                .theme_when(small_control_reader(reader))
+                .appearance(sui::ButtonAppearance::Ghost)
+                .tone(SemanticTone::Neutral)
+        };
+        let mut row = Flex::horizontal()
+            .main_gap(MESSAGE_ACTION_GAP)
+            .align_items(Alignment::Center);
+        if actions.copy {
+            let chat = shared.clone();
+            let copied = signals.copied.clone();
+            let copy = button(
+                IconGlyph::Restore,
+                "Copy message",
+                "Copy this message's text",
+            )
+            .on_press_with_ctx(move |ctx| {
+                let text = chat.chat().message_action_text(key);
+                if let Some(text) = text {
+                    ctx.set_clipboard_text(text);
+                    copied.set(Some(key));
+                }
+            });
+            // The button takes its confirming tone while the copy is fresh.
+            let copy = Restyle::new(
+                copy,
+                signals.copied.clone(),
+                move |button: IconButton, copied: &Option<u64>| {
+                    let done = *copied == Some(key);
+                    button
+                        .tone(if done {
+                            SemanticTone::Success
+                        } else {
+                            SemanticTone::Neutral
+                        })
+                        .selected(done)
+                },
+            );
+            row = row.with_child(tip(reader, "Copy", copy));
+        }
+        if actions.draft {
+            let chat = shared.clone();
+            let draft = button(
+                IconGlyph::Named("pencil"),
+                "Use as draft",
+                "Put this message's text in the composer to edit and send",
+            )
+            .on_press_with_ctx(move |ctx| {
+                let text = chat.chat().message_action_text(key);
+                if let Some(text) = text {
+                    chat.chat_mut().use_text_as_draft(&text);
+                    request_chat_window_relayout(ctx);
+                }
+            });
+            row = row.with_child(tip(reader, "Use as draft", draft));
+        }
+        if actions.retry {
+            let chat = shared.clone();
+            let enabled = shared.clone();
+            let retry = button(
+                IconGlyph::Named("refresh"),
+                "Retry last message",
+                "Send your last message again as a new turn",
+            )
+            .enabled_when(move || enabled.chat().can_retry())
+            .on_press_with_ctx(move |ctx| {
+                chat.chat_mut().retry_last_prompt();
+                request_chat_window_relayout(ctx);
+            });
+            row = row.with_child(tip(reader, "Retry", retry));
+        }
+        WidgetPod::new(MessageActionBar {
+            key,
+            signals: signals.clone(),
+            focus_within: false,
+            row: WidgetPod::new(row),
+        })
     }
 
     /// Reconcile the overlay controls with the transcript. Each group is replaced only when its
@@ -17492,25 +18692,22 @@ impl TranscriptControls {
         let theme = self.shared.theme();
         let pal = palette(&self.shared);
         let chat = self.shared.chat();
-        let layout_mode = TranscriptLayoutMode::for_width(area.width());
-        let max_bubble = match layout_mode {
-            TranscriptLayoutMode::Row => (area.width() - PAD * 2.0 - 34.0).clamp(260.0, 760.0),
-            TranscriptLayoutMode::Bubble => (area.width() * 0.85).clamp(200.0, 620.0),
-        };
+        let column = TranscriptColumn::for_area(area);
+        let max_bubble = column.body_width;
         let inner_w = max_bubble - 24.0;
-        let message_gap = layout_mode.message_gap();
         let laid = self.rich_message_layouts.borrow().clone();
         let traces =
             TranscriptView::transcript_trace_layouts(ctx, &pal, &theme, &chat, inner_w, max_bubble);
         let timeline_header_h = TranscriptView::timeline_header_height(&chat);
-        let mut total = PAD + timeline_header_h;
-        for item in &laid {
-            total += item.bubble_h + message_gap;
-        }
-        for item in traces.iter().flatten() {
-            total += TranscriptView::laid_tool_height(item) + 10.0;
-        }
-        total += PAD;
+        let total = TranscriptView::content_height(
+            timeline_header_h,
+            &laid,
+            traces
+                .iter()
+                .flatten()
+                .map(|item| TranscriptView::laid_tool_height(item) + TRANSCRIPT_ROW_GAP),
+            chat.turn_problem_notice().is_some(),
+        );
         let max_scroll = (total - area.height()).max(0.0);
         let scroll = if chat.stick_bottom {
             max_scroll
@@ -17520,55 +18717,16 @@ impl TranscriptControls {
 
         let mut y = area.y() + PAD - scroll + timeline_header_h;
         let mut runtime_slot = 0usize;
+        let mut bars = Vec::new();
         for (message_index, message_layout) in laid.iter().enumerate() {
+            y += message_layout.gap_before + message_layout.header_height();
             for item in traces.get(message_index).into_iter().flatten() {
                 let height = match item {
-                    TranscriptLaidTool::ChainCollapsed {
+                    TranscriptLaidTool::Chain {
                         bubble_w, bubble_h, ..
                     } => {
-                        let bubble = Rect::new(area.x() + PAD, y, *bubble_w, *bubble_h);
-                        let measured = runtime_action_sizes
-                            .get(runtime_slot)
-                            .copied()
-                            .unwrap_or(Size::ZERO);
-                        let size = Size::new(
-                            measured.width.min((bubble.width() - PAD * 2.0).max(0.0)),
-                            measured.height.min(bubble.height()),
-                        );
-                        let rect = Rect::from_origin_size(
-                            Point::new(
-                                bubble.max_x() - PAD - size.width,
-                                bubble.y() + (bubble.height() - size.height) * 0.5,
-                            ),
-                            size,
-                        );
-                        if let Some(slot) = self.runtime_action_rects.get_mut(runtime_slot)
-                            && Self::rect_is_visible(area, rect)
-                        {
-                            *slot = Some(rect);
-                        }
-                        runtime_slot += 1;
-                        *bubble_h
-                    }
-                    TranscriptLaidTool::ChainHeader {
-                        bubble_w, bubble_h, ..
-                    } => {
-                        let bubble = Rect::new(area.x() + PAD, y, *bubble_w, *bubble_h);
-                        let measured = runtime_action_sizes
-                            .get(runtime_slot)
-                            .copied()
-                            .unwrap_or(Size::ZERO);
-                        let size = Size::new(
-                            measured.width.min((bubble.width() - PAD * 2.0).max(0.0)),
-                            measured.height.min(bubble.height()),
-                        );
-                        let rect = Rect::from_origin_size(
-                            Point::new(
-                                bubble.max_x() - PAD - size.width,
-                                bubble.y() + (bubble.height() - size.height) * 0.5,
-                            ),
-                            size,
-                        );
+                        // The fold control covers the whole summary row.
+                        let rect = Rect::new(column.chain_row_x(), y, *bubble_w, *bubble_h);
                         if let Some(slot) = self.runtime_action_rects.get_mut(runtime_slot)
                             && Self::rect_is_visible(area, rect)
                         {
@@ -17587,7 +18745,7 @@ impl TranscriptControls {
                         bubble_h,
                         ..
                     } => {
-                        let bx = area.x() + PAD;
+                        let bx = column.body_x;
                         let mut ty = y + TranscriptView::tool_header_height(&theme, true);
                         for detail in [input_block.as_ref(), output_block.as_ref()]
                             .into_iter()
@@ -17658,9 +18816,46 @@ impl TranscriptControls {
                         *bubble_h
                     }
                 };
-                y += height + 10.0;
+                y += height + TRANSCRIPT_ROW_GAP;
             }
-            y += message_layout.bubble_h + message_gap;
+            if let Some(rect) = TranscriptView::message_action_rect(&column, message_layout, y)
+                && Self::rect_is_visible(area, rect)
+            {
+                bars.push((message_layout.message_key, message_layout.actions, rect));
+            }
+            y += message_layout.flow_height();
+        }
+        // Once its turn has ended, the transcript's last reply keeps its bar in view.
+        let pinned = (!chat.streaming)
+            .then(|| laid.iter().rev().find(|layout| layout.actions_h > 0.0))
+            .flatten()
+            .map(|layout| layout.message_key);
+        drop(chat);
+        if self.row_signals.pinned.get() != pinned {
+            self.row_signals.pinned.set(pinned);
+        }
+        // A bar stays mounted while its row stays in view and offers the same actions.
+        let mut retained = std::mem::take(&mut self.message_bars);
+        for (key, actions, rect) in bars {
+            let pod = match retained
+                .iter()
+                .position(|bar| bar.key == key && bar.actions == actions)
+            {
+                Some(index) => retained.swap_remove(index).pod,
+                None => Self::build_message_action_bar(
+                    &self.shared,
+                    &self.reader,
+                    &self.row_signals,
+                    key,
+                    actions,
+                ),
+            };
+            self.message_bars.push(TranscriptMessageBar {
+                key,
+                actions,
+                rect,
+                pod,
+            });
         }
     }
 }
@@ -17685,13 +18880,6 @@ impl Widget for TranscriptControls {
                 )
             })
             .collect::<Vec<_>>();
-        self.tool_chain_trailing_width.set(
-            runtime_action_sizes
-                .first()
-                .map(|size| size.width + PAD)
-                .unwrap_or(0.0),
-        );
-
         if let Some(empty) = &self.signature.empty {
             self.empty_body_rect = match empty {
                 TranscriptEmptyControlState::Standard { .. } => area,
@@ -17738,8 +18926,12 @@ impl Widget for TranscriptControls {
             for (slot, rect) in self.empty_action_rects.iter_mut().zip(rects) {
                 *slot = Some(rect);
             }
+            self.message_bars.clear();
         } else {
             self.compute_nonempty_rects(ctx, area, &runtime_action_sizes);
+        }
+        for bar in &mut self.message_bars {
+            Self::measure_pod_for_rect(&mut bar.pod, ctx, bar.rect);
         }
 
         for (pod, rect) in self
@@ -17792,6 +18984,9 @@ impl Widget for TranscriptControls {
                     .unwrap_or(Rect::ZERO),
             );
         }
+        for bar in &mut self.message_bars {
+            bar.pod.arrange(ctx, bar.rect.translate(translate));
+        }
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
@@ -17809,6 +19004,9 @@ impl Widget for TranscriptControls {
             if rect.is_some() {
                 pod.paint(ctx);
             }
+        }
+        for bar in &self.message_bars {
+            bar.pod.paint(ctx);
         }
         ctx.pop_clip();
     }
@@ -17828,6 +19026,9 @@ impl Widget for TranscriptControls {
                 pod.semantics(ctx);
             }
         }
+        for bar in &self.message_bars {
+            bar.pod.semantics(ctx);
+        }
     }
 
     fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
@@ -17844,6 +19045,9 @@ impl Widget for TranscriptControls {
             if rect.is_some() {
                 visitor.visit(pod);
             }
+        }
+        for bar in &self.message_bars {
+            visitor.visit(&bar.pod);
         }
     }
 
@@ -17866,11 +19070,21 @@ impl Widget for TranscriptControls {
                 visitor.visit(pod);
             }
         }
+        for bar in &mut self.message_bars {
+            visitor.visit(&mut bar.pod);
+        }
     }
 }
 
 impl Widget for TranscriptView {
     fn event(&mut self, ctx: &mut EventCtx, event: &Event) {
+        if let Event::Pointer(pointer) = event {
+            self.track_hover(ctx, pointer);
+        }
+        if self.row_signals.copied.get().is_some() && self.copied_timer.get().is_none() {
+            self.copied_timer
+                .set(Some(ctx.schedule_timer_after(MESSAGE_COPIED_SECONDS)));
+        }
         match event {
             Event::Pointer(pointer)
                 if pointer.kind == PointerEventKind::Down
@@ -17931,6 +19145,29 @@ impl Widget for TranscriptView {
                     _ => {}
                 }
             }
+            Event::Wake(sui::WakeEvent::AnimationFrame { .. }) if self.pulse_arming.get() => {
+                self.pulse_arming.set(false);
+                self.schedule_pulse(ctx);
+            }
+            Event::Wake(sui::WakeEvent::Timer { token, .. })
+                if self.pulse_timer.get() == Some(*token) =>
+            {
+                self.pulse_timer.set(None);
+                if self.shared.chat().streaming {
+                    self.pulse.set((self.pulse.get() + 1) % 3);
+                    ctx.request_paint();
+                    self.schedule_pulse(ctx);
+                } else {
+                    self.pulse.set(0);
+                }
+            }
+            Event::Wake(sui::WakeEvent::Timer { token, .. })
+                if self.copied_timer.get() == Some(*token) =>
+            {
+                self.copied_timer.set(None);
+                self.row_signals.copied.set(None);
+                Self::request_action_bar_refresh(ctx);
+            }
             _ => {}
         }
     }
@@ -17961,17 +19198,19 @@ impl Widget for TranscriptView {
 
     fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
         let available_size = constraints.max;
-        let rail_width = if available_size.width >= 320.0 { 36.0 } else { 0.0 };
+        let rail_width = if available_size.width >= 320.0 {
+            TRANSCRIPT_MINIMAP_RAIL_W
+        } else {
+            0.0
+        };
         let size = Size::new(available_size.width - rail_width, available_size.height);
+        let column = TranscriptColumn::for_area(Rect::from_origin_size(Point::ZERO, size));
+        self.layout_mode = column.mode;
         let messages = self.sync_rich_message_documents();
-        let layouts = self.measure_rich_messages(ctx, &messages, size);
+        let layouts = self.measure_rich_messages(ctx, &messages, column);
         *self.rich_message_layouts.borrow_mut() = layouts.clone();
 
-        let layout_mode = TranscriptLayoutMode::for_width(size.width);
-        let max_bubble = match layout_mode {
-            TranscriptLayoutMode::Row => (size.width - PAD * 2.0 - 34.0).clamp(260.0, 760.0),
-            TranscriptLayoutMode::Bubble => (size.width * 0.85).clamp(200.0, 620.0),
-        };
+        let max_bubble = column.body_width;
         let inner_w = max_bubble - 24.0;
         let chat = self.shared.chat();
         let trace_heights = Self::transcript_trace_layouts(
@@ -17986,16 +19225,21 @@ impl Widget for TranscriptView {
         .map(|items| {
             items
                 .iter()
-                .map(|item| Self::laid_tool_height(item) + 10.0)
+                .map(|item| Self::laid_tool_height(item) + TRANSCRIPT_ROW_GAP)
                 .sum::<f32>()
         })
         .collect::<Vec<_>>();
-        let mut total = PAD + Self::timeline_header_height(&chat);
-        for item in &layouts {
-            total += item.bubble_h + layout_mode.message_gap();
+        let total = Self::content_height(
+            Self::timeline_header_height(&chat),
+            &layouts,
+            trace_heights.iter().copied(),
+            chat.turn_problem_notice().is_some(),
+        );
+        if chat.streaming && self.pulse_timer.get().is_none() && !self.pulse_arming.get() {
+            // A timer starts from an event, so ask for one frame to start the pulse on.
+            self.pulse_arming.set(true);
+            ctx.request_animation_frame();
         }
-        total += trace_heights.iter().sum::<f32>();
-        total += PAD;
         *self.trace_heights.borrow_mut() = trace_heights;
         self.content_height.set(total);
         drop(chat);
@@ -18008,9 +19252,19 @@ impl Widget for TranscriptView {
         self.bounds.set(bounds);
         self.viewport_height.set(bounds.height());
         self.minimap.arrange(ctx, Rect::new(bounds.max_x() - 28.0, bounds.y(), 28.0, bounds.height()));
-        let bounds = Rect::new(bounds.x(), bounds.y(), bounds.width() - if bounds.width() >= 320.0 { 36.0 } else { 0.0 }, bounds.height());
+        let bounds = Rect::new(
+            bounds.x(),
+            bounds.y(),
+            bounds.width()
+                - if bounds.width() >= 320.0 {
+                    TRANSCRIPT_MINIMAP_RAIL_W
+                } else {
+                    0.0
+                },
+            bounds.height(),
+        );
         let layouts = self.rich_message_layouts.borrow().clone();
-        let layout_mode = TranscriptLayoutMode::for_width(bounds.width());
+        let column = TranscriptColumn::for_area(bounds);
         let max_scroll = (self.content_height.get() - bounds.height()).max(0.0);
         let chat = self.shared.chat();
         let scroll = if chat.stick_bottom {
@@ -18022,10 +19276,12 @@ impl Widget for TranscriptView {
         drop(chat);
         let trace_heights = self.trace_heights.borrow().clone();
         for (index, item) in layouts.iter().enumerate() {
-            y += trace_heights.get(index).copied().unwrap_or(0.0);
-            let (container, content_x, content_w, _) =
-                Self::rich_message_content_geometry(bounds, item, y, layout_mode);
-            let document_bounds = if item.composed_card {
+            y += item.gap_before
+                + item.header_height()
+                + trace_heights.get(index).copied().unwrap_or(0.0);
+            let (container, content_x, content_w, unboxed) =
+                Self::rich_message_content_geometry(&column, item, y);
+            let document_bounds = if item.composed_card || unboxed {
                 container
             } else {
                 Rect::new(content_x, container.y() + 10.0, content_w, item.document_h)
@@ -18034,7 +19290,7 @@ impl Widget for TranscriptView {
                 retained.bounds = document_bounds;
                 retained.pod.arrange(ctx, document_bounds);
             }
-            y += item.bubble_h + layout_mode.message_gap();
+            y += item.flow_height();
         }
         self.controls.arrange(ctx, bounds);
         if let Some((_, anchor)) = self.minimap_touch.get() {
@@ -18053,7 +19309,17 @@ impl Widget for TranscriptView {
         let area = ctx.bounds();
         self.bounds.set(area);
         self.viewport_height.set(area.height());
-        let area = Rect::new(area.x(), area.y(), area.width() - if area.width() >= 320.0 { 36.0 } else { 0.0 }, area.height());
+        let area = Rect::new(
+            area.x(),
+            area.y(),
+            area.width()
+                - if area.width() >= 320.0 {
+                    TRANSCRIPT_MINIMAP_RAIL_W
+                } else {
+                    0.0
+                },
+            area.height(),
+        );
 
         let chat = self.shared.chat();
         if chat.messages.is_empty() {
@@ -18065,13 +19331,9 @@ impl Widget for TranscriptView {
 
         ctx.push_clip_rect(area);
 
-        let layout_mode = TranscriptLayoutMode::for_width(area.width());
-        let max_bubble = match layout_mode {
-            TranscriptLayoutMode::Row => (area.width() - PAD * 2.0 - 34.0).clamp(260.0, 760.0),
-            TranscriptLayoutMode::Bubble => (area.width() * 0.85).clamp(200.0, 620.0),
-        };
+        let column = TranscriptColumn::for_area(area);
+        let max_bubble = column.body_width;
         let inner_w = max_bubble - 24.0;
-        let message_gap = layout_mode.message_gap();
         let layouts = self.rich_message_layouts.borrow().clone();
         let total = self.content_height.get();
         let timeline_summary = chat.timeline.visible_summary(chat.messages.len());
@@ -18092,38 +19354,46 @@ impl Widget for TranscriptView {
         let mut y = area.y() + PAD - scroll;
         if let Some(summary) = timeline_summary.as_deref() {
             if y + timeline_header_h >= area.y() && y <= area.y() + area.height() {
-                self.paint_timeline_header(ctx, &theme, &pal, area, y, summary);
+                self.paint_timeline_header(ctx, &theme, &pal, &column, y, summary);
             }
             y += timeline_header_h;
         }
         let mut trace_semantics = Vec::new();
+        // Summary rows are painted after the controls, above the fold control under each.
+        let mut chain_rows = Vec::new();
+        let mut progress_bounds = None;
         for (index, (message, item)) in chat.messages.iter().zip(&layouts).enumerate() {
+            y += item.gap_before;
+            if let Some(header) = &item.header {
+                if y + REPLY_AVATAR >= area.y() && y <= area.y() + area.height() {
+                    Self::paint_reply_header(ctx, &pal, &theme, &column, y, header);
+                }
+                y += item.header_height();
+            }
             for trace_item in traces.get(index).into_iter().flatten() {
                 let height = Self::laid_tool_height(trace_item);
                 if y + height >= area.y() && y <= area.y() + area.height() {
-                    self.paint_tool_item(ctx, &pal, &theme, area, trace_item, y);
+                    self.paint_tool_item(ctx, &pal, &theme, column.body_x, trace_item, y);
                     let (bubble_w, role, name, value) = match trace_item {
-                        TranscriptLaidTool::ChainCollapsed {
+                        TranscriptLaidTool::Chain {
                             call_count,
                             includes_reasoning,
+                            summary,
                             bubble_w,
                             ..
+                        } => {
+                            chain_rows.push((trace_item, y));
+                            (
+                                *bubble_w,
+                                SemanticsRole::Status,
+                                if *includes_reasoning {
+                                    format!("Reasoning and activity, {call_count} events")
+                                } else {
+                                    format!("Tool activity, {call_count} calls")
+                                },
+                                Some(summary.clone()),
+                            )
                         }
-                        | TranscriptLaidTool::ChainHeader {
-                            call_count,
-                            includes_reasoning,
-                            bubble_w,
-                            ..
-                        } => (
-                            *bubble_w,
-                            SemanticsRole::Status,
-                            if *includes_reasoning {
-                                format!("Reasoning and activity, {call_count} events")
-                            } else {
-                                format!("Tool activity, {call_count} calls")
-                            },
-                            None,
-                        ),
                         TranscriptLaidTool::Narrative {
                             label,
                             text,
@@ -18142,89 +19412,98 @@ impl Widget for TranscriptView {
                             Some(tool_call_summary(call)),
                         ),
                     };
+                    let x = if matches!(trace_item, TranscriptLaidTool::Chain { .. }) {
+                        column.chain_row_x()
+                    } else {
+                        column.body_x
+                    };
                     trace_semantics.push(TranscriptTraceSemantic {
-                        bounds: Rect::new(area.x() + PAD, y, bubble_w, height),
+                        bounds: Rect::new(x, y, bubble_w, height),
                         role,
                         name,
                         value,
                     });
                 }
-                y += height + 10.0;
+                y += height + TRANSCRIPT_ROW_GAP;
             }
-            if y + item.bubble_h >= area.y() && y <= area.y() + area.height() {
-                let (row_bounds, _, _, _) =
-                    Self::rich_message_content_geometry(area, item, y, layout_mode);
-                let speaker = match message.source {
-                    ChatMessageSource::User => "You".to_string(),
-                    ChatMessageSource::System => "System".to_string(),
-                    ChatMessageSource::Model => chat
-                        .agents
-                        .iter()
-                        .find(|agent| agent.key == chat.info.agent || agent.name == chat.info.agent)
-                        .map(|agent| agent.name.clone())
-                        .filter(|name| !name.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            if chat.info.agent.trim().is_empty() {
-                                "Sinomo".to_string()
-                            } else {
-                                chat.info.agent.clone()
-                            }
-                        }),
-                };
+            if y + item.flow_height() >= area.y() && y <= area.y() + area.height() {
+                let (row_bounds, _, _, unboxed) =
+                    Self::rich_message_content_geometry(&column, item, y);
+                let bounds = Rect::new(
+                    row_bounds.x(),
+                    row_bounds.y(),
+                    row_bounds.width(),
+                    item.flow_height() - item.actions_h,
+                );
                 message_semantics.push(TranscriptMessageSemantic {
                     message_key: item.message_key,
-                    bounds: row_bounds,
-                    speaker,
-                    text: transcript_message_display_text(message),
+                    bounds,
+                    hover_bounds: Self::message_action_rect(&column, item, y)
+                        .map_or(bounds, |bar| bounds.union(bar)),
+                    speaker: transcript_speaker(&chat, message),
+                    text: transcript_message_body_text(message),
                     position: index + 1,
                     total: chat.messages.len(),
                     busy: chat.streaming
                         && index + 1 == chat.messages.len()
                         && message.source == ChatMessageSource::Model,
                 });
-                let (_, _, _, row_mode) =
-                    Self::rich_message_content_geometry(area, item, y, layout_mode);
-                if !item.composed_card {
-                    Self::paint_message_surface(
-                        ctx,
-                        &pal,
-                        &theme,
-                        row_bounds,
-                        item.is_user,
-                        item.kind,
-                        row_mode,
-                    );
+                if item.document_h > 0.0 {
+                    if !item.composed_card && !unboxed {
+                        Self::paint_message_surface(
+                            ctx,
+                            &pal,
+                            &theme,
+                            row_bounds,
+                            item.is_user,
+                            item.kind,
+                        );
+                    }
+                    if let Some(retained) = self.message_documents.get(&item.message_key) {
+                        retained.pod.paint(ctx);
+                    }
                 }
-                if let Some(retained) = self.message_documents.get(&item.message_key) {
-                    retained.pod.paint(ctx);
+                if item.tail_h > 0.0 {
+                    // Under a bubble the row lines up with the bubble's text.
+                    let x = column.body_x + if unboxed { 0.0 } else { 12.0 };
+                    let row = Rect::new(
+                        x,
+                        y + item.flow_height() - TURN_PROGRESS_ROW_H,
+                        (column.x + column.width - x).max(0.0),
+                        TURN_PROGRESS_ROW_H,
+                    );
+                    self.paint_turn_progress(ctx, &pal, &theme, row, chat.turn_progress_label());
+                    progress_bounds = Some(row);
                 }
             }
-            y += item.bubble_h + message_gap;
+            y += item.flow_height();
         }
+        self.progress_bounds.set(progress_bounds);
         *self.transcript_message_semantics.borrow_mut() = message_semantics;
         *self.transcript_trace_semantics.borrow_mut() = trace_semantics;
         ctx.pop_clip();
         self.controls.paint(ctx);
+        ctx.push_clip_rect(area);
+        for (row, y) in chain_rows {
+            self.paint_chain_row(ctx, &pal, &theme, column.chain_row_x(), row, y);
+        }
+        ctx.pop_clip();
 
-        // Streaming / typing notice, pinned to the bottom of the transcript.
-        if chat.streaming
-            && let Some(notice) = &chat.notice
-        {
-            paint_text_cell(
+        // A problem the running turn reported stays in view above the composer.
+        if let Some(problem) = chat.turn_problem_notice() {
+            paint_callout(
                 ctx,
                 &theme,
-                Rect::new(
-                    area.x() + PAD,
-                    area.y() + area.height() - 22.0,
-                    area.width() - PAD * 2.0,
-                    18.0,
-                ),
-                notice,
-                TextCellPaint::new()
-                    .text_token(theme.text.xs)
-                    .weight(FontWeight::MEDIUM)
-                    .color(pal.text_faint)
-                    .padding(0.0, 0.0),
+                Self::problem_banner_rect(area, &column),
+                Some(IconGlyph::Alert),
+                None,
+                &compact_line(problem, 160),
+                CalloutPaint::new(SemanticTone::Danger).padding(Insets {
+                    left: 12.0,
+                    top: 6.0,
+                    right: 12.0,
+                    bottom: 6.0,
+                }),
             );
         }
         self.minimap.paint(ctx);
@@ -18296,9 +19575,12 @@ impl Widget for TranscriptView {
             return;
         }
 
-        let notice = {
+        let (progress_label, problem) = {
             let chat = self.shared.chat();
-            chat.notice.clone()
+            (
+                chat.turn_progress_label().map(str::to_string),
+                chat.turn_problem_notice().map(str::to_string),
+            )
         };
         let semantics = self.transcript_message_semantics.borrow();
         for message in semantics.iter() {
@@ -18323,6 +19605,7 @@ impl Widget for TranscriptView {
             node.state.busy = message.busy;
             ctx.push(node);
             if let Some(retained) = self.message_documents.get(&message.message_key)
+                && retained.bounds.height() > 0.0
                 && retained.bounds.max_y() >= ctx.bounds().y()
                 && retained.bounds.y() <= ctx.bounds().max_y()
             {
@@ -18342,24 +19625,50 @@ impl Widget for TranscriptView {
             ctx.push(node);
         }
         if streaming {
-            let progress_text = notice
-                .filter(|notice| !notice.trim().is_empty())
-                .unwrap_or_else(|| "Agent response in progress".to_string());
-            let mut progress = SemanticsNode::new(
-                Self::progress_widget_id(ctx.widget_id()),
-                SemanticsRole::BusyIndicator,
+            let progress_text =
+                progress_label.unwrap_or_else(|| "Agent response in progress".to_string());
+            // The activity row scrolls with its reply; out of view it reports from the bottom.
+            let bounds = self.progress_bounds.get().unwrap_or_else(|| {
                 Rect::new(
                     ctx.bounds().x() + PAD,
                     ctx.bounds().max_y() - 24.0,
                     (ctx.bounds().width() - PAD * 2.0).max(1.0),
                     22.0,
-                ),
+                )
+            });
+            let mut progress = SemanticsNode::new(
+                Self::progress_widget_id(ctx.widget_id()),
+                SemanticsRole::BusyIndicator,
+                bounds,
             );
             progress.parent = Some(ctx.widget_id());
             progress.name = Some(progress_text.clone());
             progress.value = Some(SemanticsValue::Text(progress_text));
             progress.state.busy = true;
             ctx.push(progress);
+        }
+        if let Some(problem) = problem {
+            let area = self.bounds.get();
+            let area = Rect::new(
+                area.x(),
+                area.y(),
+                area.width()
+                    - if area.width() >= 320.0 {
+                        TRANSCRIPT_MINIMAP_RAIL_W
+                    } else {
+                        0.0
+                    },
+                area.height(),
+            );
+            let mut node = SemanticsNode::new(
+                Self::problem_widget_id(ctx.widget_id()),
+                SemanticsRole::Status,
+                Self::problem_banner_rect(area, &TranscriptColumn::for_area(area)),
+            );
+            node.parent = Some(ctx.widget_id());
+            node.name = Some(problem.clone());
+            node.value = Some(SemanticsValue::Text(problem));
+            ctx.push(node);
         }
         let timeline_summary = {
             let chat = self.shared.chat();
@@ -19084,6 +20393,26 @@ fn popup_header(
         .with_child(close_popup_button(shared, reader, close_label))
 }
 
+/// The card a composer popup sits in, above the message field.
+fn composer_popup_card(reader: &ThemeReader, body: impl Widget + 'static) -> WidgetPod {
+    WidgetPod::new(
+        Surface::panel(
+            WidgetPadding::new(
+                Insets {
+                    left: PAD,
+                    top: COMPOSER_POPUP_PAD_Y,
+                    right: PAD,
+                    bottom: COMPOSER_POPUP_PAD_Y,
+                },
+                body,
+            )
+            .fill_child_height(true),
+        )
+        .fill()
+        .theme_when(clone_reader(reader)),
+    )
+}
+
 fn composer_model_popup(shared: &Shared, reader: &ThemeReader) -> WidgetPod {
     let selector_host = {
         let source = chat_projection(shared, "chat model selector structure", |snapshot| {
@@ -19119,14 +20448,7 @@ fn composer_model_popup(shared: &Shared, reader: &ThemeReader) -> WidgetPod {
         ))
         .with_child(SizedBox::new().height(SELECTOR_H).child(selector_host))
         .with_child(muted_label(shared, detail.get()).text_from(detail));
-    WidgetPod::new(
-        Surface::new(
-            SurfaceRole::Titlebar,
-            WidgetPadding::horizontal(PAD, body).fill_child_height(true),
-        )
-        .fill()
-        .theme_when(clone_reader(reader)),
-    )
+    composer_popup_card(reader, body)
 }
 
 fn composer_context_popup(shared: &Shared, reader: &ThemeReader) -> WidgetPod {
@@ -19186,14 +20508,7 @@ fn composer_context_popup(shared: &Shared, reader: &ThemeReader) -> WidgetPod {
             "Close context details",
         ))
         .with_child(content);
-    WidgetPod::new(
-        Surface::new(
-            SurfaceRole::Titlebar,
-            WidgetPadding::horizontal(PAD, body).fill_child_height(true),
-        )
-        .fill()
-        .theme_when(clone_reader(reader)),
-    )
+    composer_popup_card(reader, body)
 }
 
 fn composer_attachments_popup(
@@ -19219,14 +20534,7 @@ fn composer_attachments_popup(
                     .theme_when(clone_reader(reader)),
             ),
         );
-    WidgetPod::new(
-        Surface::new(
-            SurfaceRole::Titlebar,
-            WidgetPadding::horizontal(PAD, body).fill_child_height(true),
-        )
-        .fill()
-        .theme_when(clone_reader(reader)),
-    )
+    composer_popup_card(reader, body)
 }
 
 /// The workspace popup's scrolling list: the hint and one row per attached folder.
@@ -19532,14 +20840,7 @@ fn composer_activity_popup(
             ),
         );
 
-    WidgetPod::new(
-        Surface::new(
-            SurfaceRole::Titlebar,
-            WidgetPadding::horizontal(PAD, body).fill_child_height(true),
-        )
-        .fill()
-        .theme_when(clone_reader(reader)),
-    )
+    composer_popup_card(reader, body)
 }
 
 /// Retained state of the composer popups, created once with the composer so it outlives the
@@ -19822,7 +21123,7 @@ where
     })
 }
 
-/// Current model and workspace on the left, with compact actions grouped on the right.
+/// Attachments, model and workspace on the left; the turn's status, voice and Send on the right.
 /// The groups wrap independently when the writing surface is narrow.
 ///
 /// The bar is built once. Send and Interrupt+Cancel, and the idle and live voice buttons, are
@@ -19936,75 +21237,45 @@ fn composer_bar(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
         },
     );
 
-    let context = composer_tooltip_button(
+    // One readout for the turn: the runtime's state names it, and it shows the tokens used once
+    // there are any. It opens the activity popup, which leads on to context details and usage
+    // history.
+    let status = composer_tooltip_button(
         shared,
         reader,
-        "chat composer context button label",
-        |bar| (bar.context_label.clone(), bar.context_label.clone()),
-        |s, r, label| {
-            let press = s.clone();
-            widgets::Boxed::new(
-                IconButton::new(IconGlyph::History, label.clone())
-                    .theme_when(small_control_reader(r))
-                    .appearance(sui::ButtonAppearance::Ghost)
-                    .tone(SemanticTone::Neutral)
-                    .on_press_with_ctx(move |ctx| {
-                        press
-                            .chat_mut()
-                            .toggle_composer_popup(ComposerPopup::Context);
-                        request_chat_window_relayout(ctx);
-                    }),
-            )
-        },
-    );
-
-    let activity = composer_tooltip_button(
-        shared,
-        reader,
-        "chat composer activity button text",
-        |bar| (bar.activity_description.clone(), bar.activity_label.clone()),
-        |s, r, label| {
-            let press = s.clone();
-            widgets::Boxed::new(
-                IconButton::new(IconGlyph::Hourglass, label.clone())
-                    .theme_when(small_control_reader(r))
-                    .appearance(sui::ButtonAppearance::Ghost)
-                    .tone(SemanticTone::Neutral)
-                    .on_press_with_ctx(move |ctx| {
-                        press.chat_mut().toggle_activity_panel();
-                        request_chat_window_relayout(ctx);
-                    }),
-            )
-        },
-    );
-
-    let usage = composer_tooltip_button(
-        shared,
-        reader,
-        "chat usage indicator",
+        "chat composer status chip",
         |bar| {
             (
-                "Open retained usage for this conversation".to_string(),
-                bar.usage_label.clone(),
+                format!("{} {}.", bar.activity_description, bar.context_label),
+                (bar.activity_label.clone(), bar.usage_label.clone()),
             )
         },
-        |s, r, text| {
-            let action = s.clone();
-            widgets::Boxed::new(
-                sui::Button::new(text)
-                    .appearance(sui::ButtonAppearance::Ghost)
-                    .theme_when(small_control_reader(r))
-                    .on_press(move || {
-                        let chat = action.chat().session_id.clone();
-                        crate::ui::cluster::open_usage(
-                            &action,
-                            sinomo_client::usage_contract::UsageFilter {
-                                chat: Some(chat),
-                                ..Default::default()
-                            },
-                        );
-                    }),
-            )
+        |s, r, (label, usage)| {
+            let press = s.clone();
+            let toggle = move |ctx: &mut EventCtx| {
+                press.chat_mut().toggle_activity_panel();
+                request_chat_window_relayout(ctx);
+            };
+            match usage {
+                Some(usage) => widgets::Boxed::new(
+                    sui::Button::new(usage.clone())
+                        .semantic_name(label.clone())
+                        .description(format!("Tokens this turn: {usage}"))
+                        .icon(IconGlyph::Hourglass)
+                        .min_width(0.0)
+                        .theme_when(small_control_reader(r))
+                        .appearance(sui::ButtonAppearance::Ghost)
+                        .tone(SemanticTone::Neutral)
+                        .on_press_with_ctx(toggle),
+                ),
+                None => widgets::Boxed::new(
+                    IconButton::new(IconGlyph::Hourglass, label.clone())
+                        .theme_when(small_control_reader(r))
+                        .appearance(sui::ButtonAppearance::Ghost)
+                        .tone(SemanticTone::Neutral)
+                        .on_press_with_ctx(toggle),
+                ),
+            }
         },
     );
     let hint = {
@@ -20027,30 +21298,8 @@ fn composer_bar(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
         .collapse(Axis::Horizontal)
     };
 
-    let use_answer = {
-        let s = shared.clone();
-        let shown = chat_projection(shared, "chat composer reuse answer", |snapshot| {
-            snapshot.is_some_and(|snapshot| {
-                snapshot.composer_bar.can_reuse_latest_answer && !snapshot.composer_bar.streaming
-            })
-        });
-        Presence::new(
-            sui::Button::new("Use answer")
-                .icon(IconGlyph::Redo)
-                .theme_when(small_control_reader(reader))
-                .appearance(sui::ButtonAppearance::Ghost)
-                .tone(SemanticTone::Neutral)
-                .on_press(move || {
-                    s.chat_mut().use_latest_answer_as_draft();
-                }),
-        )
-        .shown_from(shown)
-        .transition(crate::ui::widgets::reveal_transition())
-        .collapse(Axis::Horizontal)
-    };
-
-    // Interruption is first-class: mid-stream the send button becomes
-    // interrupt (pause), with cancel beside it for an immediate full stop.
+    // Interruption is first-class: mid-stream the filled send button becomes a filled
+    // interrupt (pause), with a quiet cancel beside it for an immediate full stop.
     // Both variants keep the IME open through touch release: blurring the editor
     // on touch-down would move this bottom-anchored button out from under the tap.
     let send = {
@@ -20059,7 +21308,7 @@ fn composer_bar(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
             "Enter sends · Shift+Enter newline",
             IconButton::new(IconGlyph::ArrowUp, "Send message")
                 .theme_when(clone_reader(reader))
-                .appearance(sui::ButtonAppearance::Ghost)
+                .appearance(sui::ButtonAppearance::Filled)
                 .tone(SemanticTone::Accent)
                 .enabled_when({
                     let s = s.clone();
@@ -20082,7 +21331,7 @@ fn composer_bar(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
                 IconButton::new(IconGlyph::Close, "Cancel response")
                     .theme_when(small_control_reader(reader))
                     .appearance(sui::ButtonAppearance::Ghost)
-                    .tone(SemanticTone::Danger)
+                    .tone(SemanticTone::Neutral)
                     .on_press(move || {
                         s.chat_mut().cancel_turn();
                     }),
@@ -20097,7 +21346,7 @@ fn composer_bar(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
                 "Interrupt (Esc): running tools finish, then the agent waits · send a message to continue",
                 IconButton::new(IconGlyph::Stop, "Interrupt")
                     .theme_when(clone_reader(reader))
-                    .appearance(sui::ButtonAppearance::Ghost)
+                    .appearance(sui::ButtonAppearance::Filled)
                     .tone(SemanticTone::Accent)
                     .focus_on_press(!cfg!(target_os = "android"))
                     .on_press(move || {
@@ -20130,24 +21379,22 @@ fn composer_bar(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
         .gap(COMPOSER_BAR_GAP)
         .align_items(Alignment::Center)
         .spacer()
-        .with_child(attach)
-        .with_child(mic)
+        .with_child(status)
         .with_child(hint)
-        .with_child(context)
-        .with_child(activity)
-        .with_child(usage)
-        .with_child(use_answer)
+        .with_child(mic)
         .with_child(action);
 
-    // Room for the four quiet controls and Send before the action group wraps. Control sizes
-    // come from the theme's size tiers, which no theme mode or text scale changes.
-    let actions_min_width = 4.0 * small.metrics.icon_button_size
+    // What goes into the message sits on the left: files, model and workspace. Room for the
+    // status chip, the voice button and Send before the action group wraps. Control sizes come
+    // from the theme's size tiers, which no theme mode or text scale changes.
+    let actions_min_width = 2.0 * small.metrics.icon_button_size
         + medium.metrics.icon_button_size
-        + 4.0 * COMPOSER_BAR_GAP;
+        + 2.0 * COMPOSER_BAR_GAP;
     let row = Flex::horizontal()
         .wrap(FlexWrap::Wrap)
         .gap(12.0)
         .align_items(Alignment::Center)
+        .with_child(attach)
         .with_item(model, FlexItem::default().max_width(220.0))
         .with_item(workspace, FlexItem::default().max_width(220.0))
         .with_item(row, FlexItem::flex(1.0).min_width(actions_min_width));
@@ -20328,16 +21575,13 @@ fn composer_body(
     reader: &ThemeReader,
     selection: &SelectionScope,
 ) -> impl Widget + use<> {
-    let body = ComposerPanel::new(
+    // The field's own frame is the composer's only chrome: it sits on the pane, under the
+    // transcript, with no band or divider around it.
+    ComposerPanel::new(
         shared.clone(),
         WidgetPod::new(composer_popup_host(shared, reader)),
         WidgetPod::new(composer_field(shared, reader, selection)),
-    );
-
-    Surface::new(SurfaceRole::Titlebar, body)
-        .border(SurfaceBorder::Top)
-        .fill_width(true)
-        .theme_when(clone_reader(reader))
+    )
 }
 
 /// The full composer: a bottom-anchored panel with popups opening above the field.
@@ -20904,7 +22148,7 @@ impl ComposerPanel {
                 300.0
             }
         } else {
-            COMPOSER_POPUP_H
+            COMPOSER_POPUP_H + COMPOSER_POPUP_PAD_Y * 2.0
         }
     }
 
@@ -20916,13 +22160,25 @@ impl ComposerPanel {
         }
     }
 
+    /// Left edge and width of the field and its popup inside a pane `width` wide starting at
+    /// `x`: the transcript's reading column where the pane is wide enough to have one, and the
+    /// padded pane below that.
+    fn content_span(x: f32, width: f32) -> (f32, f32) {
+        let rail = if width >= 320.0 {
+            TRANSCRIPT_MINIMAP_RAIL_W
+        } else {
+            0.0
+        };
+        let column = TranscriptColumn::for_area(Rect::new(x, 0.0, width - rail, 0.0));
+        match column.mode {
+            TranscriptLayoutMode::Row => (column.x, column.width),
+            TranscriptLayoutMode::Bubble => (x + PAD, (width - PAD * 2.0).max(0.0)),
+        }
+    }
+
     fn content_rect(bounds: Rect, y: f32, height: f32) -> Rect {
-        Rect::new(
-            bounds.x() + PAD,
-            y,
-            (bounds.width() - PAD * 2.0).max(0.0),
-            height.max(0.0),
-        )
+        let (x, width) = Self::content_span(bounds.x(), bounds.width());
+        Rect::new(x, y, width, height.max(0.0))
     }
 }
 
@@ -20933,7 +22189,7 @@ impl Widget for ComposerPanel {
         } else {
             constraints.min.width.max(420.0)
         };
-        let content_w = (width - PAD * 2.0).max(0.0);
+        let (_, content_w) = Self::content_span(0.0, width);
         let popup_block_h = self.popup_block_h();
 
         if self.popup_visible() {
@@ -21552,6 +22808,376 @@ mod tests {
             TranscriptLayoutMode::for_width(720.0),
             TranscriptLayoutMode::Row
         );
+    }
+
+    #[test]
+    fn transcript_column_centers_the_reading_column_in_the_pane() {
+        let pane_width = 1236.0;
+        let area = Rect::new(0.0, 0.0, pane_width - TRANSCRIPT_MINIMAP_RAIL_W, 600.0);
+        let column = TranscriptColumn::for_area(area);
+        assert_eq!(column.mode, TranscriptLayoutMode::Row);
+        assert_eq!(column.body_width, TRANSCRIPT_BODY_MAX_W);
+        assert_eq!(
+            column.x + column.width * 0.5,
+            pane_width * 0.5,
+            "the column is centered in the pane, minimap rail included"
+        );
+        assert_eq!(
+            column.body_x + column.body_width,
+            column.x + column.width,
+            "replies and tool rows end at the column's right edge"
+        );
+        assert!(column.user_max < column.width);
+
+        // With less spare room than the rail, the column stops at the area's padding.
+        let snug = Rect::new(0.0, 0.0, column.width + PAD * 2.0 + 10.0, 600.0);
+        let snug_column = TranscriptColumn::for_area(snug);
+        assert_eq!(snug_column.x + snug_column.width, snug.max_x() - PAD);
+
+        let tight = TranscriptColumn::for_area(Rect::new(10.0, 0.0, 760.0, 600.0));
+        assert_eq!(tight.mode, TranscriptLayoutMode::Row);
+        assert_eq!((tight.x, tight.width), (10.0 + PAD, 760.0 - PAD * 2.0));
+
+        let bubble = TranscriptColumn::for_area(Rect::new(0.0, 0.0, 600.0, 600.0));
+        assert_eq!(bubble.mode, TranscriptLayoutMode::Bubble);
+        assert_eq!((bubble.x, bubble.width), (PAD, 600.0 - PAD * 2.0));
+        assert_eq!(bubble.body_x, bubble.x);
+        assert_eq!(bubble.user_max, bubble.body_width);
+    }
+
+    #[test]
+    fn transcript_gaps_group_rows_into_turns() {
+        assert_eq!(transcript_gap_before(None, false, true, false), 0.0);
+        assert_eq!(
+            transcript_gap_before(Some(false), false, true, false),
+            TRANSCRIPT_TURN_GAP
+        );
+        assert_eq!(
+            transcript_gap_before(Some(true), false, true, false),
+            TRANSCRIPT_TURN_GAP
+        );
+        assert_eq!(
+            transcript_gap_before(Some(true), false, false, true),
+            TRANSCRIPT_ROW_GAP
+        );
+        assert_eq!(
+            transcript_gap_before(Some(false), false, false, true),
+            TRANSCRIPT_SPEAKER_GAP
+        );
+        assert_eq!(
+            transcript_gap_before(Some(false), false, false, false),
+            TRANSCRIPT_ROW_GAP
+        );
+        assert_eq!(
+            transcript_gap_before(Some(false), true, true, false),
+            TRANSCRIPT_ROW_GAP,
+            "a question keeps clear of the actions of the reply above it"
+        );
+        for has_header in [true, false] {
+            assert_eq!(
+                transcript_gap_before(Some(false), true, false, has_header),
+                0.0,
+                "inside a turn the row of actions is the space between two rows"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_reply_body_drops_the_speaker_its_header_names() {
+        let backend = Backend::local_fallback();
+        let mut chat = ChatState::new(&backend);
+        seed_test_agents(&mut chat);
+        let reply = ChatMessage::model("coding-agent: Patch is ready").with_speaker("coding-agent");
+        assert_eq!(transcript_speaker(&chat, &reply), "coding-agent");
+        assert_eq!(transcript_message_body_text(&reply), "Patch is ready");
+        assert_eq!(
+            transcript_message_display_text(&reply),
+            "coding-agent: Patch is ready",
+            "copied and bubble-mode text keep the attribution"
+        );
+
+        let pending = ChatMessage::model("coding-agent: ").with_speaker("coding-agent");
+        assert_eq!(transcript_message_body_text(&pending), "…");
+
+        let direct = ChatMessage::model("Note: nothing to strip");
+        assert_eq!(transcript_speaker(&chat, &direct), "main-agent");
+        assert_eq!(
+            transcript_message_body_text(&direct),
+            "Note: nothing to strip"
+        );
+    }
+
+    #[test]
+    fn rendered_transcript_aligns_rows_to_one_column_and_groups_turns() -> sui::Result<()> {
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        let long_question = "Explain how placement picks replica nodes "
+            .repeat(8)
+            .trim()
+            .to_string();
+        {
+            let mut chat = shared.chat_mut();
+            seed_test_agents(&mut chat);
+            chat.messages = vec![
+                ChatMessage::user("Short question"),
+                ChatMessage::model("First answer"),
+                ChatMessage::model("Follow-up answer"),
+                ChatMessage::user(long_question.clone()),
+                ChatMessage::model("coding-agent: Second answer").with_speaker("coding-agent"),
+                ChatMessage::model("main-agent: Third answer").with_speaker("main-agent"),
+            ];
+            chat.stick_bottom = false;
+            chat.scroll = 0.0;
+        }
+        let size = Size::new(1236.0, 900.0);
+        let window = test_window(
+            "Transcript column",
+            TranscriptView::new(shared, SelectionScope::new()),
+            size,
+        )?;
+        let snapshot = window.snapshot()?;
+        let column = TranscriptColumn::for_area(Rect::new(
+            0.0,
+            0.0,
+            size.width - TRANSCRIPT_MINIMAP_RAIL_W,
+            size.height,
+        ));
+        let row = |name: &str| named_node_bounds(&snapshot, SemanticsRole::ListItem, name);
+        let short = row("You: Short question");
+        let first = row("main-agent: First answer");
+        let follow_up = row("main-agent: Follow-up answer");
+        let long = row(&format!("You: {long_question}"));
+        let second = row("coding-agent: Second answer");
+        let third = row("main-agent: Third answer");
+        let close = |actual: f32, expected: f32| (actual - expected).abs() < 0.5;
+        let column_right = column.x + column.width;
+
+        assert!(
+            close(short.max_x(), column_right) && close(long.max_x(), column_right),
+            "questions end at the column's right edge: {short:?} {long:?}"
+        );
+        assert!(
+            short.width() < column.user_max * 0.5,
+            "a short question hugs its text: {short:?}"
+        );
+        assert!(
+            long.width() <= column.user_max + 0.5 && long.width() > column.user_max * 0.8,
+            "a long question wraps at its share of the column: {long:?}"
+        );
+        assert!(long.height() > short.height());
+        for reply in [first, follow_up, second, third] {
+            assert!(
+                close(reply.x(), column.body_x) && close(reply.max_x(), column_right),
+                "replies span the body of the column: {reply:?}"
+            );
+        }
+
+        let header = REPLY_AVATAR + REPLY_HEADER_GAP;
+        assert!(
+            close(first.y() - short.max_y(), TRANSCRIPT_ROW_GAP + header),
+            "a reply opens under its speaker header, close to its question"
+        );
+        assert!(
+            close(follow_up.y() - first.max_y(), MESSAGE_ACTIONS_ROW_H),
+            "the same speaker continues under the reply's actions, without a second header"
+        );
+        assert!(
+            close(
+                long.y() - follow_up.max_y(),
+                MESSAGE_ACTIONS_ROW_H + TRANSCRIPT_ROW_GAP
+            ),
+            "the next question starts a new turn, clear of the reply's actions"
+        );
+        assert!(
+            close(third.y() - second.max_y(), MESSAGE_ACTIONS_ROW_H + header),
+            "another speaker in the turn gets its own header"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rendered_row_actions_show_for_the_last_reply_and_the_row_under_the_pointer()
+    -> sui::Result<()> {
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        {
+            let mut chat = shared.chat_mut();
+            seed_test_agents(&mut chat);
+            chat.messages = vec![
+                ChatMessage::user("First question"),
+                ChatMessage::model("First answer"),
+                ChatMessage::user("Second question"),
+                ChatMessage::model("Second answer"),
+            ];
+            chat.stick_bottom = false;
+            chat.scroll = 0.0;
+        }
+        let size = Size::new(1236.0, 900.0);
+        let window = test_window(
+            "Transcript row actions",
+            TranscriptView::new(shared.clone(), SelectionScope::new()),
+            size,
+        )?;
+        let buttons = |name: &str| window.get_by_role(SemanticsRole::Button).with_name(name);
+        let row = |name: &str| window.get_by_role(SemanticsRole::ListItem).with_name(name);
+        let node = |name: &str| -> sui::Result<Rect> {
+            Ok(named_node_bounds(
+                &window.snapshot()?,
+                SemanticsRole::Button,
+                name,
+            ))
+        };
+
+        // At rest only the last reply offers its actions, under its text.
+        for name in ["Copy message", "Use as draft", "Retry last message"] {
+            assert_eq!(buttons(name).count()?, 1, "{name} on the last reply");
+        }
+        let snapshot = window.snapshot()?;
+        let last = named_node_bounds(
+            &snapshot,
+            SemanticsRole::ListItem,
+            "main-agent: Second answer",
+        );
+        let copy = node("Copy message")?;
+        assert!(
+            copy.y() >= last.max_y() && copy.max_y() <= last.max_y() + MESSAGE_ACTIONS_ROW_H + 0.5,
+            "the bar sits in the row kept under the reply: {copy:?} under {last:?}"
+        );
+        assert!(
+            (copy.x() + (MESSAGE_ACTION_SIZE - MESSAGE_ACTION_ICON) * 0.5 - last.x()).abs() < 0.5,
+            "its first glyph lines up with the reply text: {copy:?} {last:?}"
+        );
+
+        // The pointer brings out an earlier reply's bar, which has no Retry.
+        row("main-agent: First answer").hover()?;
+        assert_eq!(buttons("Copy message").count()?, 2);
+        assert_eq!(buttons("Use as draft").count()?, 2);
+        assert_eq!(buttons("Retry last message").count()?, 1);
+
+        // A question's bar sits beside its bubble instead of under it.
+        row("You: First question").hover()?;
+        assert_eq!(buttons("Copy message").count()?, 2);
+        let snapshot = window.snapshot()?;
+        let question = named_node_bounds(&snapshot, SemanticsRole::ListItem, "You: First question");
+        let beside = snapshot
+            .accessibility
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.role == SemanticsRole::Button && node.name.as_deref() == Some("Copy message")
+            })
+            .map(|node| node.bounds)
+            .find(|bounds| bounds.max_x() <= question.x())
+            .expect("the hovered question's Copy sits left of its bubble");
+        assert!(
+            beside.y() >= question.y() && beside.max_y() <= question.max_y(),
+            "the bar is level with the bubble: {beside:?} beside {question:?}"
+        );
+
+        // Leaving the rows hides every bar but the last reply's.
+        let mut away = sui::PointerEvent::new(PointerEventKind::Move, Point::new(4.0, 4.0));
+        away.pointer_id = 1;
+        window.root().dispatch_event(Event::Pointer(away))?;
+        assert_eq!(buttons("Copy message").count()?, 1);
+
+        // While a turn runs, no bar stays in view: its last row has nothing finished to act on.
+        {
+            let mut chat = shared.chat_mut();
+            chat.messages.push(ChatMessage::user("Third question"));
+            chat.messages.push(ChatMessage::model(String::new()));
+            chat.streaming = true;
+        }
+        let running = test_window(
+            "Transcript row actions while running",
+            TranscriptView::new(shared, SelectionScope::new()),
+            size,
+        )?;
+        for name in ["Copy message", "Use as draft", "Retry last message"] {
+            assert_eq!(
+                running
+                    .get_by_role(SemanticsRole::Button)
+                    .with_name(name)
+                    .count()?,
+                0,
+                "{name} while the turn runs"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rendered_copy_action_copies_the_row_text_without_its_speaker() -> sui::Result<()> {
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        {
+            let mut chat = shared.chat_mut();
+            seed_test_agents(&mut chat);
+            chat.models_loading = false;
+            chat.messages = vec![
+                ChatMessage::user("Is the patch ready?"),
+                ChatMessage::model("coding-agent: Patch is **ready**.")
+                    .with_speaker("coding-agent"),
+            ];
+            chat.stick_bottom = false;
+        }
+        let mut runtime = sui::Application::new()
+            .window(
+                sui::WindowBuilder::new().title("Copy row").root(
+                    SizedBox::new()
+                        .size(Size::new(900.0, 520.0))
+                        .child(TranscriptView::new(shared, SelectionScope::new())),
+                ),
+            )
+            .build()?;
+        let window_id = runtime.window_ids()[0];
+        runtime.render(window_id)?;
+        let output = runtime.render(window_id)?;
+        let copy = output
+            .semantics
+            .iter()
+            .find(|node| {
+                node.role == SemanticsRole::Button && node.name.as_deref() == Some("Copy message")
+            })
+            .expect("the last reply's Copy button")
+            .bounds;
+        let at = Point::new(
+            copy.x() + copy.width() * 0.5,
+            copy.y() + copy.height() * 0.5,
+        );
+        let pointer = |kind, pressed| {
+            let mut pointer = sui::PointerEvent::new(kind, at);
+            pointer.pointer_id = 17;
+            if kind != PointerEventKind::Move {
+                pointer.button = Some(PointerButton::Primary);
+            }
+            pointer.buttons = if pressed {
+                sui::PointerButtons::new(1)
+            } else {
+                sui::PointerButtons::NONE
+            };
+            Event::Pointer(pointer)
+        };
+        runtime.handle_event(window_id, pointer(PointerEventKind::Move, false))?;
+        runtime.render(window_id)?;
+        runtime.handle_event(window_id, pointer(PointerEventKind::Down, true))?;
+        runtime.handle_event(window_id, pointer(PointerEventKind::Up, false))?;
+        assert_eq!(
+            runtime.clipboard().text().as_deref(),
+            Some("Patch is **ready**."),
+            "Copy takes the reply as written, without the name its header shows"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn message_headings_step_down_the_type_ramp() {
+        let stock = DefaultTheme::default();
+        let theme = transcript_document_theme(stock);
+        // The document view sets heading levels one to four in these tokens.
+        assert_eq!(theme.text._3xl, stock.text.xl);
+        assert_eq!(theme.text._2xl, stock.text.lg);
+        assert_eq!(theme.text.xl, stock.text.base);
+        assert_eq!(theme.text.lg, stock.text.base);
+        assert_eq!(theme.text.base, stock.text.base, "body text is untouched");
+        assert_eq!(theme.text.sm, stock.text.sm);
+        assert_eq!(theme.palette, stock.palette);
     }
 
     #[test]
@@ -25046,6 +26672,123 @@ mod tests {
     }
 
     #[test]
+    fn rendered_docked_side_panels_leave_naming_to_their_tabs() -> sui::Result<()> {
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        let open_id = SessionId::generate().to_string();
+        {
+            let mut chat = shared.chat_mut();
+            seed_test_agents(&mut chat);
+            chat.sessions = vec![
+                SessionRef {
+                    id: open_id.clone(),
+                    title: "Current chat".to_string(),
+                    kind: ConversationKind::Chat,
+                    updated_unix: 1,
+                    participant_count: 1,
+                    participant_names: Vec::new(),
+                },
+                SessionRef {
+                    id: SessionId::generate().to_string(),
+                    title: "Release triage".to_string(),
+                    kind: ConversationKind::Channel,
+                    updated_unix: 2,
+                    participant_count: 2,
+                    participant_names: Vec::new(),
+                },
+            ];
+            chat.session_id = open_id;
+            chat.session_list_loading = false;
+            chat.models_loading = false;
+        }
+        let size = Size::new(320.0, 600.0);
+
+        // The conversation list opens on its filter: the count heading belongs to the
+        // undocked sidebar, where no tab names the list.
+        let conversations =
+            test_window("Docked conversations", sidebar_panel(shared.clone()), size)?;
+        let snapshot = conversations.snapshot()?;
+        assert!(
+            !snapshot.accessibility.nodes.iter().any(|node| node
+                .name
+                .as_deref()
+                .is_some_and(|name| name.starts_with("CONVERSATIONS"))),
+            "the docked list repeats no heading under its tab"
+        );
+        assert_eq!(
+            conversations
+                .get_by_role(SemanticsRole::RadioButton)
+                .with_name("Show channels only")
+                .count()?,
+            1
+        );
+        // A row is one line: the conversation's title, without a line of details under it.
+        for title in ["Current chat", "Release triage"] {
+            let row = named_node_bounds(&snapshot, SemanticsRole::ListItem, title);
+            assert_eq!(row.height(), SIDEBAR_TITLE_ROW_H, "row of {title}");
+        }
+        assert!(
+            !snapshot.accessibility.nodes.iter().any(|node| node
+                .name
+                .as_deref()
+                .is_some_and(|name| name.ends_with(" ago") || name.contains("agents ·"))),
+            "no row shows when it was used or how many agents it has"
+        );
+        // Every row's edit button stays reachable, whether or not its row shows it.
+        for title in ["Current chat", "Release triage"] {
+            assert_eq!(
+                conversations
+                    .get_by_role(SemanticsRole::Button)
+                    .with_name(format!("Edit {title}"))
+                    .count()?,
+                1,
+                "edit button of {title}"
+            );
+        }
+
+        // The agents list is as tall as its rows, and marks the chat's agent without a label.
+        let agents = test_window("Docked agents", agents_panel(shared), size)?;
+        let snapshot = agents.snapshot()?;
+        let list = named_node_bounds(&snapshot, SemanticsRole::List, "chat-agents");
+        assert!(
+            list.height() <= SIDEBAR_TITLE_ROW_H * 2.0 + 24.0,
+            "two agents take two rows, not the panel: {list:?}"
+        );
+        let active = snapshot
+            .accessibility
+            .nodes
+            .iter()
+            .find(|node| {
+                node.role == SemanticsRole::ListItem && node.name.as_deref() == Some("main-agent")
+            })
+            .expect("the chat's agent row");
+        assert_eq!(
+            active.description.as_deref(),
+            Some("Active agent · Interactive assistant"),
+            "what the row no longer spells out stays in its description"
+        );
+        for detail in ["Interactive assistant", "Code and verification"] {
+            assert!(
+                !snapshot
+                    .accessibility
+                    .nodes
+                    .iter()
+                    .any(|node| node.name.as_deref() == Some(detail)),
+                "an agent row is its name alone, without {detail:?} under it"
+            );
+        }
+        assert!(
+            !snapshot
+                .accessibility
+                .nodes
+                .iter()
+                .any(|node| node.name.as_deref() == Some("Active")
+                    || matches!(&node.value, Some(SemanticsValue::Text(text)) if text == "Active")),
+            "no row spells the state out"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rendered_session_kind_filter_limits_sidebar_rows() -> sui::Result<()> {
         let backend = Backend::local_fallback();
         let shared = Shared::new(AppState::ready(backend));
@@ -25296,14 +27039,19 @@ mod tests {
             .get_by_role(SemanticsRole::Button)
             .with_name("Close model selector")
             .click()?;
+        // The status chip opens the activity popup, which leads on to the context details.
         window
             .get_by_role(SemanticsRole::Button)
-            .with_name("Context will refresh on the next send")
+            .with_name("Activity")
+            .click()?;
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Context details")
             .click()?;
         assert_eq!(
             window.get_by_text("Context").count()?,
             1,
-            "context bar should open context details"
+            "the activity popup should open context details"
         );
         window
             .get_by_role(SemanticsRole::Button)
@@ -25549,26 +27297,39 @@ mod tests {
                 .get_by_role(SemanticsRole::Button)
                 .with_name("Use answer")
                 .count()?,
-            1
+            0,
+            "the composer no longer carries the reuse action"
+        );
+        assert_eq!(
+            window
+                .get_by_role(SemanticsRole::Button)
+                .with_name("Use as draft")
+                .count()?,
+            1,
+            "the last reply offers it instead"
         );
 
         window
             .get_by_role(SemanticsRole::Button)
-            .with_name("Use answer")
+            .with_name("Use as draft")
             .click()?;
         app.run_until_idle()?;
 
         let chat = shared.chat();
         assert_eq!(chat.input, answer);
         assert_eq!(chat.cursor, answer.len());
+        assert!(
+            !chat.can_retry(),
+            "Retry waits while the composer holds the loaded draft"
+        );
         drop(chat);
         assert_eq!(
             window
                 .get_by_role(SemanticsRole::Button)
-                .with_name("Use answer")
+                .with_name("Use as draft")
                 .count()?,
-            0,
-            "a populated draft should hide the reuse action"
+            1,
+            "the reply keeps its action, which adds to a draft instead of replacing it"
         );
         assert_eq!(
             window
@@ -26258,11 +28019,7 @@ mod tests {
             .theme_sized(ControlSize::Small)
             .metrics
             .icon_button_size;
-        for name in [
-            "Attach files",
-            "Context will refresh on the next send",
-            "Activity",
-        ] {
+        for name in ["Attach files", "Activity"] {
             let bounds = named_node_bounds(&snapshot, SemanticsRole::Button, name);
             assert!(
                 bounds.width() <= ghost_size + 1.0 && bounds.height() <= ghost_size + 1.0,
@@ -26272,10 +28029,24 @@ mod tests {
         let model = named_node_bounds(&snapshot, SemanticsRole::Button, "gpt-5");
         let workspace = named_node_bounds(&snapshot, SemanticsRole::Button, "sinomo");
         let attach = named_node_bounds(&snapshot, SemanticsRole::Button, "Attach files");
+        let status = named_node_bounds(&snapshot, SemanticsRole::Button, "Activity");
+        let voice = named_node_bounds(&snapshot, SemanticsRole::Button, "Set up voice link");
+        let send = named_node_bounds(&snapshot, SemanticsRole::Button, "Send message");
         assert!(model.width() > ghost_size + 20.0);
         assert!(workspace.width() > ghost_size + 20.0);
+        // What goes into the message is grouped on the left; status, voice and Send on the right.
+        assert!(attach.max_x() <= model.x());
         assert!(model.max_x() <= workspace.x());
-        assert!(workspace.max_x() + 12.0 <= attach.x());
+        assert!(workspace.max_x() + 12.0 <= status.x());
+        assert!(status.max_x() <= voice.x() && voice.max_x() <= send.x());
+        assert_eq!(
+            window
+                .get_by_role(SemanticsRole::Button)
+                .with_name("Usage")
+                .count()?,
+            0,
+            "the status chip shows usage only once a turn has reported some"
+        );
 
         window
             .get_by_role(SemanticsRole::Button)
@@ -29532,6 +31303,108 @@ mod tests {
     }
 
     #[test]
+    fn composer_card_spans_the_reading_column_or_the_padded_pane() {
+        let pane = Rect::new(100.0, 0.0, 1236.0, 0.0);
+        let column = TranscriptColumn::for_area(Rect::new(
+            pane.x(),
+            0.0,
+            pane.width() - TRANSCRIPT_MINIMAP_RAIL_W,
+            0.0,
+        ));
+        assert_eq!(
+            ComposerPanel::content_span(pane.x(), pane.width()),
+            (column.x, column.width),
+            "a wide pane lines the composer up with the transcript's column"
+        );
+        assert_eq!(
+            ComposerPanel::content_span(0.0, 600.0),
+            (PAD, 600.0 - PAD * 2.0),
+            "a narrow pane gives the composer its padded width"
+        );
+    }
+
+    #[test]
+    fn rendered_composer_is_one_card_on_the_reading_column_with_a_status_chip() -> sui::Result<()> {
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        {
+            let mut chat = shared.chat_mut();
+            seed_default_provider(&mut chat);
+            seed_test_agents(&mut chat);
+            chat.models_loading = false;
+            chat.messages = vec![
+                ChatMessage::user("How much context did that use?"),
+                ChatMessage::model("About a third of the window."),
+            ];
+            chat.usage = Some(ChatUsageSnapshot {
+                provider: "openai".to_string(),
+                model: "gpt-5".to_string(),
+                input_tokens: Some(1200),
+                output_tokens: Some(42),
+            });
+        }
+        let window = test_window(
+            "Composer card",
+            view(shared.clone()),
+            Size::new(1280.0, 720.0),
+        )?;
+        let snapshot = window.snapshot()?;
+        let field = named_node_bounds(
+            &snapshot,
+            SemanticsRole::GenericContainer,
+            "Message composer",
+        );
+        let question = named_node_bounds(
+            &snapshot,
+            SemanticsRole::ListItem,
+            "You: How much context did that use?",
+        );
+        let reply = named_node_bounds(
+            &snapshot,
+            SemanticsRole::ListItem,
+            "main-agent: About a third of the window.",
+        );
+        let close = |actual: f32, expected: f32| (actual - expected).abs() < 0.5;
+        assert!(
+            close(field.max_x(), question.max_x()) && close(field.max_x(), reply.max_x()),
+            "the composer ends at the column's right edge: {field:?}"
+        );
+        assert!(
+            close(field.x() + REPLY_AVATAR + REPLY_AVATAR_GAP, reply.x()),
+            "the composer starts at the column's left edge: {field:?}"
+        );
+
+        let status = snapshot
+            .accessibility
+            .nodes
+            .iter()
+            .find(|node| {
+                node.role == SemanticsRole::Button && node.name.as_deref() == Some("Activity")
+            })
+            .expect("the composer has a status chip");
+        assert_eq!(
+            status.description.as_deref(),
+            Some("Tokens this turn: 1.2k in · 42 out"),
+            "the chip carries the turn's usage once there is some"
+        );
+
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Activity")
+            .click()?;
+        for name in ["Usage history", "Context details", "Close activity"] {
+            assert_eq!(
+                window
+                    .get_by_role(SemanticsRole::Button)
+                    .with_name(name)
+                    .count()?,
+                1,
+                "the status chip's popup should offer {name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn streaming_zero_output_usage_reads_as_waiting_and_collapses_activity() {
         let backend = Backend::local_fallback();
         let mut state = ChatState::new(&backend);
@@ -30421,6 +32294,232 @@ mod tests {
         assert!(!state.tool_detail_expanded(&key));
         state.toggle_tool_detail(key.clone());
         assert!(state.tool_detail_expanded(&key));
+    }
+
+    fn summary_call(tool: &str, input: &str, status: &str) -> ChatToolActivity {
+        ChatToolActivity {
+            step_index: 0,
+            call_id: Some(format!("{tool}-{status}")),
+            tool: tool.to_string(),
+            input: input.to_string(),
+            status: status.to_string(),
+            ..ChatToolActivity::default()
+        }
+    }
+
+    #[test]
+    fn tool_chain_summary_names_the_latest_call_and_counts_the_rest() {
+        let exec = ChatToolActivity {
+            process_command: Some("cargo test".to_string()),
+            elapsed_ms: Some(2_400),
+            ..summary_call("exec_command", r#"{"cmd":"cargo test"}"#, "completed")
+        };
+        let read = summary_call(
+            "fs.read_file",
+            r#"{"path":"crates/app/Cargo.toml"}"#,
+            "running",
+        );
+        assert_eq!(tool_call_headline(&exec), "Exec command cargo test");
+        assert_eq!(tool_call_headline(&read), "Read file Cargo.toml");
+        assert_eq!(
+            tool_call_headline(&summary_call("search", r#"{"limit":3}"#, "completed")),
+            "Search",
+            "structured input with no plain subject adds nothing"
+        );
+
+        let trace = tool_trace(vec![exec.clone(), read.clone()]);
+        assert_eq!(
+            tool_chain_summary(&trace),
+            "Read file Cargo.toml and 1 more"
+        );
+        assert_eq!(tool_chain_duration(&trace).as_deref(), Some("2.4s"));
+        assert_eq!(tool_chain_tone(&trace, false), ActivityTone::Running);
+
+        let done = ChatToolActivity {
+            status: "completed".to_string(),
+            ..read.clone()
+        };
+        let trace = tool_trace(vec![exec.clone(), done]);
+        assert_eq!(tool_chain_tone(&trace, false), ActivityTone::Good);
+
+        let failed = ChatToolActivity {
+            status: "failed".to_string(),
+            ..read.clone()
+        };
+        let trace = tool_trace(vec![failed, exec.clone()]);
+        assert_eq!(tool_chain_tone(&trace, true), ActivityTone::Bad);
+
+        // A requested call has no outcome yet: in flight while its turn runs, unknown after.
+        let requested = ChatToolActivity {
+            status: "requested".to_string(),
+            ..read
+        };
+        let trace = tool_trace(vec![exec, requested]);
+        assert_eq!(tool_chain_tone(&trace, true), ActivityTone::Running);
+        assert_eq!(tool_chain_tone(&trace, false), ActivityTone::Neutral);
+
+        let thinking = ChatWorkTrace::from_entries(vec![ChatWorkTraceEntry::Reasoning {
+            step_index: 0,
+            text: "Compare the two   rollout plans".to_string(),
+        }]);
+        assert_eq!(
+            tool_chain_summary(&thinking),
+            "Compare the two rollout plans"
+        );
+        assert_eq!(tool_chain_duration(&thinking), None);
+        assert_eq!(tool_chain_tone(&thinking, true), ActivityTone::Running);
+        assert_eq!(tool_chain_tone(&thinking, false), ActivityTone::Neutral);
+
+        assert_eq!(format_elapsed_ms(999), "999ms");
+        assert_eq!(format_elapsed_ms(12_300), "12s");
+        assert_eq!(format_elapsed_ms(65_000), "1m 5s");
+    }
+
+    #[test]
+    fn turn_notices_split_into_progress_and_problems() {
+        let backend = Backend::local_fallback();
+        let mut chat = ChatState::new(&backend);
+        chat.streaming = true;
+        chat.notice = Some("thinking…".to_string());
+        assert_eq!(chat.turn_progress_label(), Some("thinking…"));
+        assert_eq!(chat.turn_problem_notice(), None);
+
+        chat.notice = Some("session save failed: shard replay delayed".to_string());
+        assert_eq!(chat.turn_progress_label(), None);
+        assert_eq!(
+            chat.turn_problem_notice(),
+            Some("session save failed: shard replay delayed")
+        );
+
+        // Outside a running turn the transcript shows neither.
+        chat.streaming = false;
+        assert_eq!(chat.turn_progress_label(), None);
+        assert_eq!(chat.turn_problem_notice(), None);
+    }
+
+    #[test]
+    fn rendered_trace_summary_row_is_its_own_fold_control() -> sui::Result<()> {
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        {
+            let mut chat = shared.chat_mut();
+            seed_test_agents(&mut chat);
+            chat.messages = vec![
+                ChatMessage::user("Check the manifest"),
+                ChatMessage::model("Both look fine.").with_work_trace(tool_trace(vec![
+                    summary_call("exec_command", r#"{"cmd":"cargo metadata"}"#, "completed"),
+                    summary_call("read_file", r#"{"path":"Cargo.toml"}"#, "completed"),
+                ])),
+            ];
+            chat.stick_bottom = false;
+            chat.scroll = 0.0;
+        }
+        let window = test_window(
+            "Trace summary row",
+            TranscriptView::new(shared, SelectionScope::new()),
+            Size::new(1100.0, 700.0),
+        )?;
+        let snapshot = window.snapshot()?;
+        let row = snapshot
+            .accessibility
+            .nodes
+            .iter()
+            .find(|node| {
+                node.role == SemanticsRole::Status
+                    && node.name.as_deref() == Some("Tool activity, 2 calls")
+            })
+            .expect("the trace has a summary row");
+        assert_eq!(
+            row.value,
+            Some(SemanticsValue::Text(
+                "Read file Cargo.toml and 1 more".to_string()
+            ))
+        );
+        assert_eq!(row.bounds.height(), TOOL_CHAIN_ROW_H);
+        assert_eq!(
+            named_node_bounds(
+                &snapshot,
+                SemanticsRole::Button,
+                "Toggle response work trace"
+            ),
+            row.bounds,
+            "the fold control covers the whole row"
+        );
+        let calls = window
+            .get_by_role(SemanticsRole::ListItem)
+            .with_name("Tool: read file");
+        assert_eq!(calls.count()?, 0, "the trace starts folded");
+
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Toggle response work trace")
+            .click()?;
+        window.run_until_idle()?;
+        assert_eq!(calls.count()?, 1, "pressing the row unfolds its calls");
+        Ok(())
+    }
+
+    #[test]
+    fn rendered_running_turn_reports_at_the_reply_tail_and_problems_in_a_banner() -> sui::Result<()>
+    {
+        let size = Size::new(1100.0, 700.0);
+        let column = TranscriptColumn::for_area(Rect::new(
+            0.0,
+            0.0,
+            size.width - TRANSCRIPT_MINIMAP_RAIL_W,
+            size.height,
+        ));
+        let render = |notice: &str| -> sui::Result<sui_testing::WindowSnapshot> {
+            let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+            {
+                let mut chat = shared.chat_mut();
+                seed_test_agents(&mut chat);
+                chat.messages = vec![
+                    ChatMessage::user("Summarize the rollout"),
+                    ChatMessage::model(String::new()),
+                ];
+                chat.streaming = true;
+                chat.notice = Some(notice.to_string());
+                chat.stick_bottom = false;
+                chat.scroll = 0.0;
+            }
+            test_window(
+                "Running turn",
+                TranscriptView::new(shared, SelectionScope::new()),
+                size,
+            )?
+            .snapshot()
+        };
+
+        let snapshot = render("thinking…")?;
+        let progress = named_node_bounds(&snapshot, SemanticsRole::BusyIndicator, "thinking…");
+        assert_eq!(progress.x(), column.body_x);
+        assert_eq!(progress.height(), TURN_PROGRESS_ROW_H);
+        assert!(
+            progress.max_y() < size.height * 0.5,
+            "progress follows the reply instead of the viewport's bottom edge: {progress:?}"
+        );
+        let reply = named_node_bounds(&snapshot, SemanticsRole::ListItem, "main-agent: …");
+        assert_eq!(
+            (reply.y(), reply.height()),
+            (progress.y(), TURN_PROGRESS_ROW_H),
+            "a reply with no text yet shows only its activity row"
+        );
+
+        let problem = "session save failed: shard replay delayed";
+        let snapshot = render(problem)?;
+        let banner = named_node_bounds(&snapshot, SemanticsRole::Status, problem);
+        assert_eq!(banner.height(), TURN_PROBLEM_BANNER_H);
+        assert_eq!((banner.x(), banner.width()), (column.x, column.width));
+        assert!(
+            banner.max_y() > size.height - PAD,
+            "the banner is pinned above the composer: {banner:?}"
+        );
+        named_node_bounds(
+            &snapshot,
+            SemanticsRole::BusyIndicator,
+            "Agent response in progress",
+        );
+        Ok(())
     }
 
     #[test]
@@ -31903,41 +34002,141 @@ mod tests {
     }
 
     #[test]
-    fn latest_model_answer_can_be_reused_as_draft() {
+    fn message_rows_offer_copy_and_draft_and_the_last_row_retry() {
         let backend = Backend::local_fallback();
         let mut state = ChatState::new(&backend);
         seed_default_provider(&mut state);
         let answer = "# Draft\n\nFinished text ready to revise.";
         state.messages = vec![
             ChatMessage::user("write a short draft"),
-            ChatMessage::model("old answer"),
+            ChatMessage::model("coding-agent: old answer").with_speaker("coding-agent"),
             ChatMessage::system_info("cluster connected"),
             ChatMessage::model(String::new()),
             ChatMessage::model(answer),
         ];
+        let keys = state
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| transcript_message_selection_key(index, message))
+            .collect::<Vec<_>>();
+        let reusable = MessageActions {
+            copy: true,
+            draft: true,
+            retry: false,
+        };
 
-        assert_eq!(state.latest_reusable_answer(), Some(answer));
-        assert!(state.can_reuse_latest_answer());
+        assert_eq!(state.message_actions(0), reusable);
+        assert_eq!(state.message_actions(1), reusable);
+        assert_eq!(
+            state.message_actions(2),
+            MessageActions::default(),
+            "a notice has nothing to reuse"
+        );
+        assert_eq!(
+            state.message_actions(3),
+            MessageActions::default(),
+            "an empty reply has nothing to reuse"
+        );
+        assert_eq!(
+            state.message_actions(4),
+            MessageActions {
+                retry: true,
+                ..reusable
+            },
+            "the last reply can also be asked for again"
+        );
+        assert_eq!(
+            state.message_action_text(keys[1]).as_deref(),
+            Some("old answer"),
+            "a channel reply is taken without the speaker its header names"
+        );
+        assert_eq!(state.message_action_text(keys[3]), None);
 
-        state.use_latest_answer_as_draft();
-
+        state.use_text_as_draft(answer);
         assert_eq!(state.input, answer);
         assert_eq!(state.cursor, answer.len());
-        assert!(
-            !state.can_reuse_latest_answer(),
-            "a populated draft should hide the reuse action"
-        );
         assert!(
             state.draft_revision > 0,
             "loading the answer should refresh the composer host"
         );
 
+        state.set_draft("Reply to this:  \n".to_string());
+        state.use_text_as_draft("  quoted line\n");
+        assert_eq!(
+            state.input, "Reply to this:\n\nquoted line",
+            "a draft in progress is kept above the added text"
+        );
+        assert_eq!(state.cursor, state.input.len());
+
         state.clear_draft();
         state.streaming = true;
-        assert!(
-            !state.can_reuse_latest_answer(),
-            "active streams use the interrupt action instead"
+        assert_eq!(
+            state.message_actions(4),
+            MessageActions::default(),
+            "a reply still being written has no actions"
         );
+        assert_eq!(state.message_actions(1), reusable);
+    }
+
+    #[test]
+    fn retry_asks_the_last_question_again_once_the_composer_is_free() {
+        let backend = Backend::local_fallback();
+        let mut state = ChatState::new(&backend);
+        seed_default_provider(&mut state);
+        state.messages = vec![
+            ChatMessage::user("first question"),
+            ChatMessage::model("first answer"),
+            ChatMessage::user("second question"),
+            ChatMessage::system_error("Error: the model returned an empty response"),
+        ];
+
+        assert_eq!(state.retry_prompt(), Some("second question"));
+        assert_eq!(
+            state.message_actions(3),
+            MessageActions {
+                copy: true,
+                draft: false,
+                retry: true,
+            },
+            "a failure that ends the transcript offers the way to try again"
+        );
+        assert!(!state.message_actions(1).retry, "only the last row retries");
+        assert!(state.can_retry());
+
+        state.set_draft("half-typed".to_string());
+        assert!(
+            !state.can_retry(),
+            "Retry waits while a draft is in progress"
+        );
+        state.retry_last_prompt();
+        assert_eq!(state.input, "half-typed");
+        assert_eq!(state.messages.len(), 4);
+
+        state.clear_draft();
+        state.retry_last_prompt();
+        assert!(state.streaming, "the question is sent as a new turn");
+        assert_eq!(state.messages.len(), 6);
+        assert_eq!(state.messages[4].text, "second question");
+        assert_eq!(state.messages[4].role, ChatRole::User);
+        assert!(state.input.is_empty());
+        assert_eq!(
+            state.retry_prompt(),
+            None,
+            "nothing retries while a turn runs"
+        );
+
+        state.streaming = false;
+        state.messages = vec![
+            ChatMessage::user("read this\n\nAttachments:\n- notes.txt (5 B)"),
+            ChatMessage::model("done"),
+        ];
+        assert_eq!(
+            state.retry_prompt(),
+            None,
+            "a question sent with files cannot be sent again without them"
+        );
+        assert!(!state.message_actions(1).retry);
     }
 
     #[test]
