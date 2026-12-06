@@ -20,6 +20,7 @@ pub(super) fn start(
     source_repo: PathBuf,
     source_revision: Option<String>,
     targets: Vec<(RolloutTarget, PreparedClusterBinaryRollout)>,
+    unavailable: &mut UnavailableRolloutTargets,
 ) -> Result<(), CliError> {
     let source_repo = if source_revision.is_some() {
         fs::canonicalize(&source_repo).map_err(|error| CliError::Io {
@@ -40,7 +41,9 @@ pub(super) fn start(
         targets: Vec::new(),
     };
     for (target, mut prepared) in targets {
-        let preflight = read_rollout_target_status_before_cluster_activation(&target)?;
+        let Some(preflight) = unavailable.preflight(&target)? else {
+            continue;
+        };
         // Each manifest is owned by exactly one node, even when artifacts are
         // shared by a platform group. Listener preservation follows that node.
         prepared.manifest.upload_id = format!("{}-{}", plan.id, preflight.cluster_target.node_id);
@@ -88,6 +91,9 @@ pub(super) fn start(
             verified: false,
         });
     }
+    if plan.targets.is_empty() {
+        return unavailable.require_all();
+    }
     // Preserve the coordinator globally last, independent of platform grouping.
     plan.targets
         .sort_by_key(|target| target.node_id == state.local_node_id);
@@ -96,10 +102,13 @@ pub(super) fn start(
         "rollout {} saved; recover with `sinomo rollout resume --id {}`",
         plan.id, plan.id
     );
-    run(paths, &mut plan)
+    run(paths, &mut plan, unavailable)
 }
 
-pub(super) fn start_binary(options: RolloutOptions) -> Result<(), CliError> {
+pub(super) fn start_binary(
+    options: RolloutOptions,
+    unavailable: &mut UnavailableRolloutTargets,
+) -> Result<(), CliError> {
     validate_cluster_native_module_skip(&options)?;
     let paths = rollout_paths_from_defaults()?;
     let _lock = lock_for_new(&paths)?;
@@ -118,7 +127,9 @@ pub(super) fn start_binary(options: RolloutOptions) -> Result<(), CliError> {
         })?;
     let mut prepared = Vec::new();
     for target in targets {
-        let status = read_rollout_target_status(&target)?;
+        let Some(status) = unavailable.status(&target)? else {
+            continue;
+        };
         ensure_rollout_target_platform_from_status(target.label(), &status)?;
         let mut candidate = prepare_cluster_binary_rollout_for_target(
             artifacts.built_binary.display().to_string(),
@@ -135,7 +146,7 @@ pub(super) fn start_binary(options: RolloutOptions) -> Result<(), CliError> {
         candidate.manifest.host_override = options.host_explicit.then(|| options.host.clone());
         prepared.push((target, candidate));
     }
-    start(&paths, source_repo, None, prepared)
+    start(&paths, source_repo, None, prepared, unavailable)
 }
 
 pub(super) fn resume(options: RecoveryOptions) -> Result<(), CliError> {
@@ -147,7 +158,9 @@ pub(super) fn resume(options: RecoveryOptions) -> Result<(), CliError> {
             detail: "this rollout plan was cancelled; start a new plan".into(),
         });
     }
-    run(&paths, &mut plan)
+    let mut unavailable = UnavailableRolloutTargets::default();
+    run(&paths, &mut plan, &mut unavailable)?;
+    unavailable.require_all()
 }
 
 pub(super) fn cancel(options: RecoveryOptions) -> Result<(), CliError> {
@@ -253,7 +266,17 @@ fn verify_target(
     saved: &RolloutCoordinatorTarget,
 ) -> Result<(), CliError> {
     let target = target(saved);
-    let preflight = read_rollout_target_status_before_cluster_activation(&target)?;
+    let status = read_rollout_target_status(&target)?;
+    verify_target_with_status(plan, saved, &target, status)
+}
+
+fn verify_target_with_status(
+    plan: &RolloutCoordinatorPlan,
+    saved: &RolloutCoordinatorTarget,
+    target: &RolloutTarget,
+    status: DaemonStatus,
+) -> Result<(), CliError> {
+    let preflight = classify_rollout_target(target, status, saved.was_voter)?;
     if preflight.cluster_target.cluster_id != plan.cluster_id
         || preflight.cluster_target.node_id != saved.node_id
         || !current_matches(saved, &preflight.status)
@@ -278,14 +301,9 @@ fn verify_target(
     .ok_or_else(|| CliError::ClusterReadOnly {
         detail: format!("{} rollout has not finalized", saved.node_id),
     })?;
-    let authority = if saved.was_voter {
-        Some(&expected)
-    } else {
-        preflight.authority_target.as_ref()
-    };
     ensure_rollout_target_authority_ready_after_acceptance(
-        &target,
-        authority,
+        target,
+        preflight.authority_target.as_ref(),
         plan.source_revision
             .as_deref()
             .map(|revision| RolloutRuntimeSourceIdentity {
@@ -313,29 +331,44 @@ fn verify_target(
     Ok(())
 }
 
-fn run(paths: &SelfRolloutPaths, plan: &mut RolloutCoordinatorPlan) -> Result<(), CliError> {
+fn run(
+    paths: &SelfRolloutPaths,
+    plan: &mut RolloutCoordinatorPlan,
+    unavailable: &mut UnavailableRolloutTargets,
+) -> Result<(), CliError> {
     let state = cluster::read_cluster_state_without_kv(&cluster_paths_from_defaults()?)?;
     if state.cluster_id != plan.cluster_id {
         return Err(CliError::ClusterReadOnly {
             detail: "saved rollout belongs to a different cluster".into(),
         });
     }
-    for index in 0..plan.targets.len() {
+    // A deferred target may precede a later, interrupted activation in the
+    // saved order. Reconcile submitted work before starting any fresh upload.
+    let mut order: Vec<_> = (0..plan.targets.len()).collect();
+    order.sort_by_key(|&i| (!plan.targets[i].verified, !plan.targets[i].submitted));
+    for index in order {
         let saved = plan.targets[index].clone();
         let target = target(&saved);
         let expected = RolloutAuthorityTarget {
             cluster_id: plan.cluster_id.clone(),
             node_id: saved.node_id.clone(),
         };
-        let status = read_rollout_target_status(&target);
+        let status = if saved.submitted && !saved.verified {
+            // An unavailable status cannot clear a prior activation claim.
+            read_rollout_target_status(&target)
+        } else {
+            let Some(status) = unavailable.status(&target)? else {
+                continue;
+            };
+            Ok(status)
+        };
+        if saved.verified {
+            verify_target_with_status(plan, &saved, &target, status?)?;
+            continue;
+        }
         let matching = status
             .as_ref()
             .is_ok_and(|status| current_matches(&saved, status));
-        if saved.verified {
-            // Revalidate even completed voters before moving to an unfinished one.
-            verify_target(plan, &saved)?;
-            continue;
-        }
         if matching {
             observe(&target, &saved, &expected)?;
         } else {
@@ -357,7 +390,11 @@ fn run(paths: &SelfRolloutPaths, plan: &mut RolloutCoordinatorPlan) -> Result<()
                     continue;
                 }
             }
-            let preflight = read_rollout_target_status_before_cluster_activation(&target)?;
+            let preflight = if saved.submitted {
+                read_rollout_target_status_before_cluster_activation(&target)?
+            } else {
+                rollout_activation_preflight(&target, status?)?
+            };
             if preflight.cluster_target.cluster_id != plan.cluster_id {
                 return Err(CliError::ClusterReadOnly {
                     detail: "rollout target changed cluster".into(),
@@ -379,15 +416,10 @@ fn run(paths: &SelfRolloutPaths, plan: &mut RolloutCoordinatorPlan) -> Result<()
             let response = match send_prepared_daemon_rollout_binary(&target, &prepared, &expected)
             {
                 Ok(response) => response,
-                Err(
-                    error @ CliError::NetworkDelivery {
-                        delivery_state: network::NetworkDeliveryState::DefinitelyNotSent,
-                        ..
-                    },
-                ) => {
+                Err(error) if unavailable.unsent(&target, &error) => {
                     plan.targets[index].submitted = false;
                     rollout::save_rollout_coordinator_plan(paths, plan)?;
-                    return Err(error);
+                    continue;
                 }
                 Err(error) => return Err(error),
             };
@@ -405,8 +437,21 @@ fn run(paths: &SelfRolloutPaths, plan: &mut RolloutCoordinatorPlan) -> Result<()
         rollout::save_rollout_coordinator_plan(paths, plan)?;
         println!("{}: verified", saved.node_id);
     }
+    if !plan.complete() {
+        let verified = plan.targets.iter().filter(|saved| saved.verified).count();
+        eprintln!(
+            "rollout {}: {verified} of {} targets verified; continue with `sinomo rollout resume --id {}`",
+            plan.id,
+            plan.targets.len(),
+            plan.id
+        );
+        if verified == 0 {
+            return unavailable.require_all();
+        }
+        return Ok(());
+    }
     println!(
-        "rollout {}: all {} targets verified",
+        "rollout {}: all {} saved targets verified",
         plan.id,
         plan.targets.len()
     );
@@ -467,33 +512,52 @@ pub(super) fn verify(options: RecoveryOptions) -> Result<(), CliError> {
             targets: options.targets,
             ..Default::default()
         };
-        for target in rollout_cluster_targets(&options)? {
-            let preflight = read_rollout_target_status_before_cluster_activation(&target)?;
-            rollout_authority_status_pid(&preflight.cluster_target, &preflight.status)
-                .map_err(|detail| CliError::ClusterReadOnly { detail })?;
-            let response = ClusterRolloutBinaryResponse {
-                status: "accepted".into(),
-                detail: String::new(),
-                main_binary: PathBuf::new(),
-                shadow_binary: PathBuf::new(),
-                source_head: None,
-            };
-            ensure_rollout_target_authority_ready_after_acceptance(
-                &target,
-                preflight.authority_target.as_ref(),
-                Some(RolloutRuntimeSourceIdentity {
-                    repo: &repo,
-                    revision: &commit,
-                }),
-                None,
-                preflight.status.port,
-                &response,
-            )?;
-            println!(
-                "{}: verified runtime {}",
-                preflight.cluster_target.node_id, commit
-            );
-        }
+        let mut unavailable = UnavailableRolloutTargets::default();
+        verify_revision(
+            &rollout_cluster_targets(&options)?,
+            &repo,
+            &commit,
+            &mut unavailable,
+        )?;
+        unavailable.require_all()?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_revision<'a>(
+    targets: impl IntoIterator<Item = &'a RolloutTarget>,
+    repo: &Path,
+    commit: &str,
+    unavailable: &mut UnavailableRolloutTargets,
+) -> Result<(), CliError> {
+    for target in targets {
+        let Some(preflight) = unavailable.preflight(target)? else {
+            continue;
+        };
+        rollout_authority_status_pid(&preflight.cluster_target, &preflight.status)
+            .map_err(|detail| CliError::ClusterReadOnly { detail })?;
+        let response = ClusterRolloutBinaryResponse {
+            status: "accepted".into(),
+            detail: String::new(),
+            main_binary: PathBuf::new(),
+            shadow_binary: PathBuf::new(),
+            source_head: None,
+        };
+        ensure_rollout_target_authority_ready_after_acceptance(
+            target,
+            preflight.authority_target.as_ref(),
+            Some(RolloutRuntimeSourceIdentity {
+                repo,
+                revision: commit,
+            }),
+            None,
+            preflight.status.port,
+            &response,
+        )?;
+        println!(
+            "{}: verified runtime {}",
+            preflight.cluster_target.node_id, commit
+        );
     }
     Ok(())
 }

@@ -88,6 +88,90 @@ impl RolloutTarget {
     }
 }
 
+/// Availability is scoped to this invocation. Only transport failures on target
+/// reads, or a definitely unsent activation, can exclude a member.
+#[derive(Default)]
+struct UnavailableRolloutTargets {
+    labels: BTreeSet<String>,
+}
+
+impl UnavailableRolloutTargets {
+    fn contains(&self, target: &RolloutTarget) -> bool {
+        self.labels.contains(
+            target
+                .rollout_node_id()
+                .map_or(target.label(), |id| id.as_str()),
+        )
+    }
+
+    fn record(&mut self, target: &RolloutTarget, error: &CliError) {
+        let label = target
+            .rollout_node_id()
+            .map_or(target.label(), |id| id.as_str());
+        if self.labels.insert(label.to_owned()) {
+            eprintln!("{label}: skipped unavailable rollout target: {error}");
+        }
+    }
+
+    fn read<T>(
+        &mut self,
+        target: &RolloutTarget,
+        result: Result<T, CliError>,
+    ) -> Result<Option<T>, CliError> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error @ (CliError::NetworkDelivery { .. } | CliError::DaemonNotRunning { .. })) => {
+                self.record(target, &error);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn unsent(&mut self, target: &RolloutTarget, error: &CliError) -> bool {
+        if matches!(
+            error,
+            CliError::NetworkDelivery {
+                delivery_state: network::NetworkDeliveryState::DefinitelyNotSent,
+                ..
+            }
+        ) {
+            self.record(target, error);
+            return true;
+        }
+        false
+    }
+
+    fn status(&mut self, target: &RolloutTarget) -> Result<Option<DaemonStatus>, CliError> {
+        if self.contains(target) {
+            return Ok(None);
+        }
+        self.read(target, read_rollout_target_status(target))
+    }
+
+    fn preflight(
+        &mut self,
+        target: &RolloutTarget,
+    ) -> Result<Option<RolloutClusterActivationPreflight>, CliError> {
+        self.status(target)?
+            .map(|status| rollout_activation_preflight(target, status))
+            .transpose()
+    }
+
+    fn require_all(&self) -> Result<(), CliError> {
+        if self.labels.is_empty() {
+            return Ok(());
+        }
+        Err(CliError::ExternalCommand {
+            command: "rollout".into(),
+            detail: format!(
+                "unavailable rollout targets: {}",
+                self.labels.iter().cloned().collect::<Vec<_>>().join(", ")
+            ),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RolloutAuthorityTarget {
     cluster_id: Id,
@@ -228,12 +312,19 @@ pub(crate) fn rollout_paths_from_defaults() -> Result<SelfRolloutPaths, CliError
 pub(crate) fn rollout_module_native_dylib(
     options: RolloutModuleNativeDylibOptions,
 ) -> Result<(), CliError> {
-    rollout_native_module_targets(options, None)
+    let explicit = !options.rollout.targets.is_empty();
+    let mut unavailable = UnavailableRolloutTargets::default();
+    rollout_native_module_targets(options, None, &mut unavailable)?;
+    if explicit {
+        unavailable.require_all()?;
+    }
+    Ok(())
 }
 
 fn rollout_native_module_targets(
     options: RolloutModuleNativeDylibOptions,
     installed: Option<&std::collections::BTreeMap<String, repository::InstalledNative>>,
+    unavailable: &mut UnavailableRolloutTargets,
 ) -> Result<(), CliError> {
     let targets = rollout_cluster_targets(&options.rollout)?;
     if targets.is_empty() {
@@ -246,9 +337,14 @@ fn rollout_native_module_targets(
         targets,
         &mut outcomes,
         options.rollout.rust_target_override.as_deref(),
+        |target| unavailable.status(target),
     );
     if groups.is_empty() {
-        return outcomes.finish();
+        outcomes.finish()?;
+        if installed.is_none() {
+            unavailable.require_all()?;
+        }
+        return Ok(());
     }
     if block_cluster_build_groups_after_discovery_failure(&mut outcomes, &groups, "module") {
         return outcomes.finish();
@@ -326,37 +422,45 @@ fn rollout_native_module_targets(
         .iter()
         .map(|(_, request)| request.artifact.module_id.clone())
         .collect::<std::collections::BTreeSet<_>>();
+    let mut deployed = false;
     for (group, request) in prepared {
         for target in &group.rollout_targets {
             let mut request = Arc::clone(&request);
             if let Some(installed) = installed {
                 let id = match target.rollout_node_id() {
                     Some(id) => id.to_string(),
-                    None => read_rollout_target_status(target)?
-                        .cluster
-                        .map(|c| c.node_id.to_string())
-                        .unwrap_or_else(|| target.address.clone()),
+                    None => {
+                        let Some(status) = unavailable.status(target)? else {
+                            continue;
+                        };
+                        status
+                            .cluster
+                            .map(|cluster| cluster.node_id.to_string())
+                            .unwrap_or_else(|| target.address.clone())
+                    }
                 };
                 let expected = installed.get(&id).ok_or_else(|| {
                     build_service_cli_error("module target no longer matches the installation plan")
                 })?;
-                if repository::deliver_if_cached(target, &request, expected)? {
-                    continue;
+                match repository::deliver_if_cached(target, &request, expected) {
+                    Ok(true) => {
+                        deployed = true;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) if unavailable.unsent(target, &error) => continue,
+                    Err(error) => return Err(error),
                 }
                 if let repository::InstalledNative::Active(hash) = expected {
                     Arc::make_mut(&mut request).expected_active_hash = Some(hash.clone());
                 }
             }
-            let preflight = match read_rollout_target_status_before_cluster_activation(target) {
-                Ok(status) => status,
-                Err(error) => {
-                    println!("{}: failed: {error}", target.label());
-                    outcomes.record_failure(target.label(), "failed", error.to_string());
-                    return outcomes.finish();
-                }
+            let Some(preflight) = unavailable.preflight(target)? else {
+                continue;
             };
             match send_daemon_rollout_native_dylib_module(target, Arc::clone(&request)) {
                 Ok(response) => {
+                    deployed |= response.status == "accepted";
                     println!("{}: {}", target.label(), response.status);
                     if response.status != "accepted" {
                         outcomes.record_failure(
@@ -409,6 +513,7 @@ fn rollout_native_module_targets(
                         return outcomes.finish();
                     }
                 }
+                Err(error) if unavailable.unsent(target, &error) => continue,
                 Err(error) => {
                     println!("{}: failed: {error}", target.label());
                     outcomes.record_failure(target.label(), "failed", error.to_string());
@@ -427,6 +532,9 @@ fn rollout_native_module_targets(
     }
     outcomes.finish()?;
     if installed.is_none() {
+        if !deployed {
+            return unavailable.require_all();
+        }
         for id in source_modules {
             if let Err(error) = repository::remember_native(
                 &source,
@@ -1139,13 +1247,19 @@ pub(crate) fn rollout_apply(options: RolloutOptions) -> Result<(), CliError> {
 }
 
 pub(crate) fn rollout_cluster(options: RolloutOptions) -> Result<(), CliError> {
+    let explicit = !options.targets.is_empty();
+    let mut unavailable = UnavailableRolloutTargets::default();
     if options.binary.is_some() || (options.skip_native_modules && options.remote_repo.is_none()) {
-        return recovery::start_binary(options);
+        recovery::start_binary(options, &mut unavailable)?;
+    } else if rollout_cluster_uses_compatibility_transport(&options) {
+        rollout_cluster_legacy(options, &mut unavailable)?;
+    } else {
+        rollout_cluster_via_build_service(options, &mut unavailable)?;
     }
-    if rollout_cluster_uses_compatibility_transport(&options) {
-        return rollout_cluster_legacy(options);
+    if explicit {
+        unavailable.require_all()?;
     }
-    rollout_cluster_via_build_service(options)
+    Ok(())
 }
 
 fn rollout_cluster_uses_compatibility_transport(options: &RolloutOptions) -> bool {
@@ -1234,6 +1348,7 @@ fn collect_cluster_build_target_groups(
     targets: Vec<RolloutTarget>,
     outcomes: &mut ClusterRolloutOutcomeSummary,
     rust_target_override: Option<&str>,
+    mut read_status: impl FnMut(&RolloutTarget) -> Result<Option<DaemonStatus>, CliError>,
 ) -> Vec<ClusterBuildTargetGroup> {
     let mut classified = Vec::new();
     let mut seen_nodes = BTreeSet::new();
@@ -1245,8 +1360,9 @@ fn collect_cluster_build_target_groups(
             continue;
         }
         outcomes.begin_target();
-        let status = match read_rollout_target_status(&target) {
-            Ok(status) => status,
+        let status = match read_status(&target) {
+            Ok(Some(status)) => status,
+            Ok(None) => continue,
             Err(error) => {
                 println!("{}: failed: {error}", target.label());
                 outcomes.record_failure(target.label(), "failed", error.to_string());
@@ -2058,7 +2174,15 @@ fn validate_cluster_build_artifact_set(
 }
 
 fn cluster_builder_error_allows_retry(error: &CliError) -> bool {
-    matches!(error, CliError::Network { .. } | CliError::Io { .. })
+    matches!(
+        error,
+        CliError::Network { .. }
+            | CliError::Io { .. }
+            | CliError::NetworkDelivery {
+                delivery_state: network::NetworkDeliveryState::DefinitelyNotSent,
+                ..
+            }
+    )
 }
 
 fn resolve_cluster_build_group(
@@ -2140,7 +2264,10 @@ fn build_service_cli_error(error: impl std::fmt::Display) -> CliError {
     }
 }
 
-fn rollout_cluster_via_build_service(options: RolloutOptions) -> Result<(), CliError> {
+fn rollout_cluster_via_build_service(
+    options: RolloutOptions,
+    unavailable: &mut UnavailableRolloutTargets,
+) -> Result<(), CliError> {
     validate_cluster_native_module_skip(&options)?;
     let coordinator_paths = rollout_paths_from_defaults()?;
     let _coordinator_lock = recovery::lock_for_new(&coordinator_paths)?;
@@ -2156,9 +2283,11 @@ fn rollout_cluster_via_build_service(options: RolloutOptions) -> Result<(), CliE
         targets,
         &mut outcomes,
         options.rust_target_override.as_deref(),
+        |target| unavailable.status(target),
     );
     if groups.is_empty() {
-        return outcomes.finish();
+        outcomes.finish()?;
+        return unavailable.require_all();
     }
     if block_cluster_build_groups_after_discovery_failure(&mut outcomes, &groups, "rollout") {
         return outcomes.finish();
@@ -2246,6 +2375,7 @@ fn rollout_cluster_via_build_service(options: RolloutOptions) -> Result<(), CliE
         source.source_repo,
         source.source.revision,
         targets,
+        unavailable,
     )
 }
 
@@ -2720,7 +2850,72 @@ mod cluster_build_service_tests {
     }
 
     #[test]
-    fn target_discovery_failure_blocks_every_group_before_build_submission() {
+    fn unavailable_target_allows_the_remaining_platform_to_build() {
+        let offline = RolloutTarget::address("offline:21353".into());
+        let healthy = RolloutTarget::address("healthy:21353".into());
+        let mut unavailable = UnavailableRolloutTargets::default();
+        let mut outcomes = ClusterRolloutOutcomeSummary::default();
+        let groups = collect_cluster_build_target_groups(
+            vec![offline.clone(), healthy.clone()],
+            &mut outcomes,
+            None,
+            |target| {
+                let status = if target == &offline {
+                    Err(CliError::NetworkDelivery {
+                        address: target.address.clone(),
+                        detail: "carrier connect timeout".into(),
+                        delivery_state: network::NetworkDeliveryState::DefinitelyNotSent,
+                    })
+                } else {
+                    Ok(super::rollout_authority_readiness_tests::accepted_voter_status(7))
+                };
+                unavailable.read(target, status)
+            },
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].rollout_targets, [healthy]);
+        assert!(!block_cluster_build_groups_after_discovery_failure(
+            &mut outcomes,
+            &groups,
+            "rollout"
+        ));
+        assert!(
+            unavailable
+                .require_all()
+                .unwrap_err()
+                .to_string()
+                .contains(offline.label())
+        );
+        outcomes.finish().unwrap();
+    }
+
+    #[test]
+    fn a_lost_read_reply_can_skip_a_target_but_an_uncertain_activation_cannot() {
+        let target = RolloutTarget::address("offline:21353".into());
+        let error = || CliError::NetworkDelivery {
+            address: target.address.clone(),
+            detail: "lost reply".into(),
+            delivery_state: network::NetworkDeliveryState::PossiblyApplied,
+        };
+        let mut unavailable = UnavailableRolloutTargets::default();
+        assert!(!unavailable.unsent(&target, &error()));
+        assert!(!unavailable.contains(&target));
+        assert!(
+            unavailable
+                .read::<()>(&target, Err(CliError::AuthDenied))
+                .is_err()
+        );
+        assert!(
+            unavailable
+                .read::<()>(&target, Err(error()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(unavailable.contains(&target));
+    }
+
+    #[test]
+    fn invalid_target_platform_blocks_every_group_before_build_submission() {
         let groups = group_cluster_build_targets([(
             BuildTarget::new("linux", "x86_64").expect("target"),
             RolloutTarget::address("healthy:21353".to_string()),
@@ -2728,9 +2923,9 @@ mod cluster_build_service_tests {
         let mut outcomes = ClusterRolloutOutcomeSummary::default();
         outcomes.begin_target();
         outcomes.record_failure(
-            "unreachable:21353",
+            "invalid:21353",
             "failed",
-            "status unavailable".to_string(),
+            "missing target architecture".to_string(),
         );
         outcomes.begin_target();
 
@@ -2747,7 +2942,10 @@ mod cluster_build_service_tests {
     }
 }
 
-fn rollout_cluster_legacy(options: RolloutOptions) -> Result<(), CliError> {
+fn rollout_cluster_legacy(
+    options: RolloutOptions,
+    unavailable: &mut UnavailableRolloutTargets,
+) -> Result<(), CliError> {
     validate_cluster_native_module_skip(&options)?;
     let targets = rollout_cluster_targets(&options)?;
     if targets.is_empty() {
@@ -2805,15 +3003,17 @@ fn rollout_cluster_legacy(options: RolloutOptions) -> Result<(), CliError> {
         {
             continue;
         }
-        outcomes.begin_target();
-        let preflight = match read_rollout_target_status_before_cluster_activation(&target) {
-            Ok(status) => status,
+        let preflight = match unavailable.preflight(&target) {
+            Ok(Some(status)) => status,
+            Ok(None) => continue,
             Err(error) => {
+                outcomes.begin_target();
                 println!("{}: failed: {error}", target.label());
                 outcomes.record_failure(target.label(), "failed", error.to_string());
                 return outcomes.finish();
             }
         };
+        outcomes.begin_target();
         let RolloutClusterActivationPreflight {
             status: target_status,
             cluster_target,
@@ -2923,6 +3123,10 @@ fn rollout_cluster_legacy(options: RolloutOptions) -> Result<(), CliError> {
                         );
                         return outcomes.finish();
                     }
+                }
+                Err(error) if unavailable.unsent(&target, &error) => {
+                    outcomes.attempted -= 1;
+                    continue;
                 }
                 Err(error) => {
                     println!("{}: failed: {error}", target.label());
@@ -3047,6 +3251,10 @@ fn rollout_cluster_legacy(options: RolloutOptions) -> Result<(), CliError> {
                     return outcomes.finish();
                 }
             }
+            Err(error) if unavailable.unsent(&target, &error) => {
+                outcomes.attempted -= 1;
+                continue;
+            }
             Err(error) => {
                 println!("{}: failed: {error}", target.label());
                 outcomes.record_failure(target.label(), "failed", error.to_string());
@@ -3059,6 +3267,9 @@ fn rollout_cluster_legacy(options: RolloutOptions) -> Result<(), CliError> {
                 }
             }
         }
+    }
+    if outcomes.attempted == 0 {
+        unavailable.require_all()?;
     }
     outcomes.finish()
 }
@@ -3570,6 +3781,8 @@ pub(crate) fn rollout_cluster_targets_from_state(
                 RolloutTarget::endpoint_for_node(rollout_endpoint, main_node_id.clone())
                     .with_restart_endpoints(target_endpoints),
             );
+        } else {
+            push_unique_rollout_target(&mut targets, RolloutTarget::routed_node(main_node_id));
         }
     }
 
@@ -4757,7 +4970,21 @@ struct RolloutClusterActivationPreflight {
 fn read_rollout_target_status_before_cluster_activation(
     target: &RolloutTarget,
 ) -> Result<RolloutClusterActivationPreflight, CliError> {
-    let status = read_rollout_target_status(target)?;
+    rollout_activation_preflight(target, read_rollout_target_status(target)?)
+}
+
+fn rollout_activation_preflight(
+    target: &RolloutTarget,
+    status: DaemonStatus,
+) -> Result<RolloutClusterActivationPreflight, CliError> {
+    classify_rollout_target(target, status, false)
+}
+
+fn classify_rollout_target(
+    target: &RolloutTarget,
+    status: DaemonStatus,
+    was_voter: bool,
+) -> Result<RolloutClusterActivationPreflight, CliError> {
     let identity = rollout_cluster_target_from_status(&status).ok_or_else(|| CliError::Network {
         address: target.label().to_string(),
         detail: format!(
@@ -4804,11 +5031,16 @@ fn read_rollout_target_status_before_cluster_activation(
             ),
         });
     }
-    let (_, _, committed_voters) =
-        read_rollout_authoritative_raft_config(&identity, DAEMON_CLUSTER_KV_TXN_TIMEOUT)?;
-    let authority_target = (member.role == ClusterMemberRole::Voter
-        || committed_voters.contains(&identity.node_id))
-    .then(|| identity.clone());
+    // A saved voter must pass the full quorum-backed rejoin check. That check
+    // owns the retry window when its restart temporarily interrupts quorum.
+    let requires_voter_readiness = if was_voter {
+        true
+    } else {
+        let (_, _, committed_voters) =
+            read_rollout_authoritative_raft_config(&identity, DAEMON_CLUSTER_KV_TXN_TIMEOUT)?;
+        member.role == ClusterMemberRole::Voter || committed_voters.contains(&identity.node_id)
+    };
+    let authority_target = requires_voter_readiness.then(|| identity.clone());
     if status
         .cluster
         .as_ref()
@@ -5988,7 +6220,7 @@ mod rollout_authority_readiness_tests {
     use super::*;
     use std::process::Command;
 
-    fn accepted_voter_status(pid: u32) -> DaemonStatus {
+    pub(super) fn accepted_voter_status(pid: u32) -> DaemonStatus {
         DaemonStatus {
             pid,
             host: "127.0.0.1".to_string(),

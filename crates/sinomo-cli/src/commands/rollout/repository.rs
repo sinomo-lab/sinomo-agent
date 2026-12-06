@@ -24,10 +24,12 @@ impl Target {
     }
 }
 
-fn targets() -> Result<Vec<Target>, CliError> {
+fn targets(unavailable: &mut UnavailableRolloutTargets) -> Result<Vec<Target>, CliError> {
     let mut result = Vec::new();
     for address in rollout_cluster_targets(&RolloutOptions::default())? {
-        let status = read_rollout_target_status(&address)?;
+        let Some(status) = unavailable.status(&address)? else {
+            continue;
+        };
         let id = address
             .rollout_node_id()
             .map(ToString::to_string)
@@ -40,6 +42,7 @@ fn targets() -> Result<Vec<Target>, CliError> {
         });
     }
     if result.is_empty() {
+        unavailable.require_all()?;
         return Err(invalid("No installed rollout targets were discovered."));
     }
     Ok(result)
@@ -166,7 +169,11 @@ pub(super) fn deliver_if_cached(
 
 type ModuleTargets = BTreeMap<ModuleId, BTreeMap<String, InstalledNative>>;
 
-fn ship_native(source: &Path, selected: ModuleTargets) -> Result<(), CliError> {
+fn ship_native(
+    source: &Path,
+    selected: ModuleTargets,
+    unavailable: &mut UnavailableRolloutTargets,
+) -> Result<(), CliError> {
     for (module, nodes) in selected {
         rollout_native_module_targets(
             RolloutModuleNativeDylibOptions {
@@ -178,6 +185,7 @@ fn ship_native(source: &Path, selected: ModuleTargets) -> Result<(), CliError> {
                 },
             },
             Some(&nodes),
+            unavailable,
         )?;
     }
     Ok(())
@@ -389,6 +397,7 @@ fn product_is_current(
     source: &Path,
     commit: &str,
     nodes: &[Target],
+    unavailable: &mut UnavailableRolloutTargets,
 ) -> Result<bool, CliError> {
     use sinomo_runtime::rollout::load_rollout_coordinator_plan;
     if !nodes.iter().all(|node| {
@@ -404,11 +413,7 @@ fn product_is_current(
     let Ok(plan) = load_rollout_coordinator_plan(paths, None) else {
         return Ok(false);
     };
-    if !plan.complete()
-        || plan.cancelled
-        || plan.source_revision.as_deref() != Some(commit)
-        || plan.targets.len() != nodes.len()
-    {
+    if !plan.complete() || plan.cancelled || plan.source_revision.as_deref() != Some(commit) {
         return Ok(false);
     }
     for node in nodes {
@@ -423,7 +428,10 @@ fn product_is_current(
         {
             return Ok(false);
         }
-        let active = observations(node)?.native_dylib.map_err(invalid)?;
+        let Some(observed) = unavailable.read(&node.address, observations(node))? else {
+            continue;
+        };
+        let active = observed.native_dylib.map_err(invalid)?;
         for module in &saved.manifest.native_dylib_modules {
             let id = ModuleId::new(&module.module_id)
                 .or_else(|_| ModuleId::from_legacy_named(&module.module_id))
@@ -452,12 +460,6 @@ fn installation(target: &Target) -> Result<sinomo_runtime::rollout::RolloutInsta
         &(),
         DAEMON_JOIN_TIMEOUT,
     )
-    .map_err(|e| {
-        invalid(format!(
-            "Could not read rollout installation on {}: {e}",
-            target.id
-        ))
-    })
 }
 
 fn desktops(
@@ -465,35 +467,49 @@ fn desktops(
     source: &Path,
     scratch: &Path,
     inventory: &Inventory,
+    unavailable: &mut UnavailableRolloutTargets,
 ) -> Result<(), CliError> {
     let mut installed: BTreeMap<BuildTarget, Vec<&Target>> = BTreeMap::new();
     for t in targets {
-        if inventory[&t.id].1.desktop {
+        if inventory[&t.id].1.desktop && !unavailable.contains(&t.address) {
             installed.entry(t.platform()?).or_default().push(t);
         }
     }
     for (platform, nodes) in installed {
         let directory = scratch.join("desktop").join(platform.path_key());
+        desktop::build_for_group(
+            &RolloutOptions {
+                repo: Some(source.to_owned()),
+                ..Default::default()
+            },
+            ClusterBuildTargetGroup {
+                target: platform.clone(),
+                rollout_targets: nodes.iter().map(|node| node.address.clone()).collect(),
+            },
+            Some(directory.clone()),
+        )?;
         let options = DesktopOptions {
-            action: "build".into(),
+            action: "stage".into(),
             directory: Some(directory),
             repo: Some(source.to_owned()),
             revision: None,
             target_os: platform.os,
             target_arch: platform.arch,
-            targets: vec![nodes[0].id.clone()],
+            targets: Vec::new(),
         };
-        desktop::run(options.clone())?;
         for node in nodes {
             let targets = match resolve_rollout_node_dispatch(&node.address)? {
                 RolloutNodeDispatch::LocalMain(_) => vec![],
                 _ => vec![node.id.clone()],
             };
-            desktop::run(DesktopOptions {
-                action: "stage".into(),
+            match desktop::run(DesktopOptions {
                 targets,
                 ..options.clone()
-            })?;
+            }) {
+                Ok(()) => {}
+                Err(error) if unavailable.unsent(&node.address, &error) => continue,
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())
@@ -534,7 +550,8 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
             modules.push((id, p));
         }
     }
-    let members = targets()?;
+    let mut unavailable = UnavailableRolloutTargets::default();
+    let mut members = targets(&mut unavailable)?;
     println!("Repository {} at {revision}", source.display());
     let product_source = if let Some(core) = core {
         let prepared = prepare(
@@ -546,20 +563,27 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
         )?;
         core.apply(&prepared).map_err(invalid)?;
         let commit = build::build_source_head(&prepared).map_err(invalid)?;
-        let targets = members.iter().map(|t| t.id.clone()).collect();
-        if product_is_current(&paths, &prepared, &commit, &members)? {
-            recovery::verify(recovery::RecoveryOptions {
-                id: None,
-                targets,
-                commit: Some(commit),
-                repo: Some(prepared.clone()),
-            })?;
+        let current = product_is_current(&paths, &prepared, &commit, &members, &mut unavailable)?;
+        members.retain(|node| !unavailable.contains(&node.address));
+        if members.is_empty() {
+            return unavailable.require_all();
+        }
+        if current {
+            recovery::verify_revision(
+                members.iter().map(|t| &t.address),
+                &prepared,
+                &commit,
+                &mut unavailable,
+            )?;
         } else {
-            rollout_cluster(RolloutOptions {
-                repo: Some(prepared.clone()),
-                targets,
-                ..Default::default()
-            })?;
+            rollout_cluster_via_build_service(
+                RolloutOptions {
+                    repo: Some(prepared.clone()),
+                    targets: members.iter().map(|t| t.id.clone()).collect(),
+                    ..Default::default()
+                },
+                &mut unavailable,
+            )?;
         }
         Some(prepared)
     } else {
@@ -571,7 +595,16 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
         let mut origins = BTreeMap::new();
         let mut hashes = BTreeSet::new();
         for node in &members {
-            let observed = native_installations(observations(node)?)?;
+            if unavailable.labels.contains(&node.id) || unavailable.contains(&node.address) {
+                continue;
+            }
+            let Some(observed) = unavailable.read(&node.address, observations(node))? else {
+                continue;
+            };
+            let Some(inventory) = unavailable.read(&node.address, installation(node))? else {
+                continue;
+            };
+            let observed = native_installations(observed)?;
             for (id, state) in &observed {
                 if !build_paths.managed_module_source(id).exists() {
                     let hash = match state {
@@ -580,7 +613,6 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
                     hashes.insert((id.clone(), hash.clone()));
                 }
             }
-            let inventory = installation(node)?;
             // A module initially installed from Git on another member carries
             // its reviewed baseline and package location on that member.
             for (id, origin) in &inventory.sources {
@@ -598,6 +630,10 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
                 }
             }
             inventories.insert(node.id.clone(), (observed, inventory));
+        }
+        members.retain(|node| inventories.contains_key(&node.id));
+        if members.is_empty() {
+            return unavailable.require_all();
         }
         if product_source.is_none() && source.join("Cargo.toml").is_file() {
             for (id, previous) in build::installed_native_build_sources(
@@ -662,6 +698,7 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
         ship_native(
             prepared,
             optional_product_modules(prepared, &members, &inventories)?,
+            &mut unavailable,
         )?;
     }
     if !modules.is_empty() {
@@ -674,10 +711,17 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
             product_source.as_deref(),
             scratch.path(),
             &repository_sources,
+            &mut unavailable,
         )?;
     }
     if let Some(prepared) = product_source {
-        desktops(&members, &prepared, scratch.path(), &inventories)?;
+        desktops(
+            &members,
+            &prepared,
+            scratch.path(),
+            &inventories,
+            &mut unavailable,
+        )?;
     }
     Ok(())
 }
@@ -699,6 +743,7 @@ fn update_modules(
     product_source: Option<&Path>,
     scratch: &Path,
     repository_sources: &Path,
+    unavailable: &mut UnavailableRolloutTargets,
 ) -> Result<(), CliError> {
     let mut native = ModuleTargets::new();
     let mut packages = BTreeMap::<ModuleId, (Vec<u8>, Vec<(&Target, String)>)>::new();
@@ -766,7 +811,7 @@ fn update_modules(
         }
     }
     if let Some(prepared) = prepared {
-        ship_native(&prepared, native)?;
+        ship_native(&prepared, native, unavailable)?;
     }
     for (module, (archive, destinations)) in packages {
         for (target, expected_payload) in destinations {
@@ -776,11 +821,15 @@ fn update_modules(
                 revision: revision.to_owned(),
                 archive: archive.clone(),
             };
-            let payload = send_module_update(
+            let payload = match send_module_update(
                 &target.address,
                 sinomo_runtime::rollout::ROLLOUT_DECLARATIVE_ROUTE,
                 request,
-            )?;
+            ) {
+                Ok(payload) => payload,
+                Err(error) if unavailable.unsent(&target.address, &error) => continue,
+                Err(error) => return Err(error),
+            };
             println!("{}: updated module {module} to {payload}", target.id);
         }
     }

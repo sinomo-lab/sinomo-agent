@@ -135,15 +135,23 @@ fn build(options: DesktopOptions) -> Result<(), CliError> {
         target,
         rollout_targets: vec![local],
     };
-    let source = prepare_cluster_build_source_input(&rollout_options)?;
-    let contacts = cluster_build_contacts(&rollout_options, std::slice::from_ref(&group));
+    build_for_group(&rollout_options, group, options.directory)
+}
+
+pub(super) fn build_for_group(
+    rollout_options: &RolloutOptions,
+    group: ClusterBuildTargetGroup,
+    directory: Option<PathBuf>,
+) -> Result<(), CliError> {
+    let source = prepare_cluster_build_source_input(rollout_options)?;
+    let contacts = cluster_build_contacts(rollout_options, std::slice::from_ref(&group));
     let built = resolve_cluster_build_group(
         &source,
         group,
         &contacts,
         &ClusterBuildOutputSelection::Desktop,
     )?;
-    let directory = options.directory.unwrap_or_else(|| {
+    let directory = directory.unwrap_or_else(|| {
         rollout_paths_from_defaults()
             .expect("validated rollout paths")
             .root

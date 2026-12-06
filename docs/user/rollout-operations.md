@@ -204,6 +204,14 @@ authorized remote members discoverable from cluster state. Treat it as a
 cluster-wide operation. Use explicit `--target` values and `--skip-local` when
 the change should reach only selected nodes.
 
+Repository and cluster rollouts report members that cannot answer preflight
+and continue with reachable targets. Automatic discovery can succeed with
+skipped members. An explicit target list returns a partial failure after
+processing the reachable members. A rollout with no reachable targets fails.
+Run the rollout again when a member skipped before plan creation returns.
+If it already has a saved upload manifest, use the printed rollout ID with
+`sinomo rollout resume`. Activation and Raft readiness checks still apply.
+
 Import the reviewed checkout into managed source, then request cluster build
 resolution and rollout:
 
