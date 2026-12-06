@@ -98,6 +98,16 @@ pub(crate) fn bounded_intents_from_tables(
             ..Default::default()
         };
     }
+    let mut page = DfsWriteIntentMaintenancePage {
+        visited_shard_count: 1,
+        scanned_shard_id: Some(shard_id.clone()),
+        ..Default::default()
+    };
+    // The count and the scan use the same active-status predicate at this
+    // physical shard's materialized cut. A later birth is visible next sweep.
+    if !tables.has_active_write_intents() {
+        return page;
+    }
     let resume = resume.filter(|cursor| &cursor.shard_id == shard_id);
     let through = resume
         .and_then(|cursor| cursor.through.clone())
@@ -107,11 +117,6 @@ pub(crate) fn bounded_intents_from_tables(
                 .last_key_value()
                 .map(|(key, _)| cursor_from_key(key))
         });
-    let mut page = DfsWriteIntentMaintenancePage {
-        visited_shard_count: 1,
-        scanned_shard_id: Some(shard_id.clone()),
-        ..Default::default()
-    };
     let Some(through) = through else {
         return page;
     };
@@ -177,16 +182,7 @@ mod bounded_raw_page_tests {
     }
 
     fn insert(tables: &mut DfsMetadataTables, record: DfsWriteIntentRecord) {
-        let key = (record.object_id.clone(), record.intent_id.clone());
-        tables.intent_order.insert(
-            (
-                record.created_at,
-                record.intent_id.clone(),
-                record.object_id.clone(),
-            ),
-            key.clone(),
-        );
-        tables.intents.insert(key, record);
+        tables.apply(crate::metadata_records::DfsMetadataTableOp::PutIntent { intent: record });
     }
 
     #[test]
@@ -195,10 +191,10 @@ mod bounded_raw_page_tests {
         let mut tables = DfsMetadataTables::default();
         insert(&mut tables, record(0, DfsWriteIntentStatus::Committed));
         let missing = record(1, DfsWriteIntentStatus::ReceiptsPending);
-        insert(&mut tables, missing.clone());
-        tables
-            .intents
-            .remove(&(missing.object_id, missing.intent_id));
+        tables.intent_order.insert(
+            crate::metadata_keys::write_intent_scan_key(&missing),
+            crate::metadata_keys::intent_key(&missing),
+        );
         insert(
             &mut tables,
             record(2, DfsWriteIntentStatus::ReceiptsPending),
@@ -271,6 +267,45 @@ mod bounded_raw_page_tests {
             wrapped.intents.last().unwrap().intent_id,
             "physical-intent-50"
         );
+    }
+
+    #[test]
+    fn last_active_intent_controls_shard_completion_at_each_materialized_cut() {
+        use crate::metadata_records::DfsMetadataTableOp;
+        use crate::metadata_tables::DfsMetadataTableRollback;
+
+        let shard = DfsMetadataShardId::new("services");
+        let mut tables = DfsMetadataTables::default();
+        for second in 0..3 {
+            insert(&mut tables, record(second, DfsWriteIntentStatus::Committed));
+        }
+        let empty = bounded_intents_from_tables(&tables, &shard, None, 1);
+        assert_eq!(empty.scanned_shard_id.as_ref(), Some(&shard));
+        assert_eq!(
+            (empty.visited_shard_count, empty.visited_record_count),
+            (1, 0)
+        );
+        assert!(empty.next_cursor.is_none());
+
+        let active = record(3, DfsWriteIntentStatus::Staging);
+        insert(&mut tables, active.clone());
+        let cursor = bounded_intents_from_tables(&tables, &shard, None, 3)
+            .next_cursor
+            .expect("an active intent follows the terminal prefix");
+        let mut rollback = DfsMetadataTableRollback::default();
+        tables.apply_with_rollback(
+            DfsMetadataTableOp::PutIntent {
+                intent: record(3, DfsWriteIntentStatus::Aborted),
+            },
+            &mut rollback,
+        );
+        let empty = bounded_intents_from_tables(&tables, &shard, Some(&cursor), 1);
+        assert_eq!(empty.visited_record_count, 0);
+        assert!(empty.next_cursor.is_none());
+        rollback.rollback(&mut tables);
+        let resumed = bounded_intents_from_tables(&tables, &shard, Some(&cursor), 1);
+        assert_eq!(resumed.intents, vec![active]);
+        assert!(resumed.next_cursor.is_none());
     }
 
     #[test]

@@ -890,7 +890,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // Object/version/receipt reads and their journal precondition must
             // describe the same refreshed cut under the actual execution owner.
             // An immutable read cache can otherwise expose fresh rows while the
-            // resident exporter still holds the previous journal prefix.
+            // resident writer still holds the previous journal prefix.
             self.metadata_backend
                 .as_mut()
                 .expect("location backend")
@@ -904,8 +904,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 if current.version != *version || current.content_hash != *content_hash {
                     return Ok(None);
                 }
-                let cut = backend
-                    .export_shard_table_snapshot(&scope.shard_id)?
+                let prefix = backend
+                    .metadata_prefix_proof(&scope.shard_id)?
                     .ok_or_else(|| DfsError::Metadata {
                         message: "location withdrawal has no current shard cut".into(),
                     })?;
@@ -952,7 +952,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     effects,
                     time::OffsetDateTime::now_utc(),
                 )?;
-                payload.expected_journal_sequence = Some(cut.prefix_proof.journal_sequence);
+                payload.expected_journal_sequence = Some(prefix.journal_sequence);
                 Ok(Some((payload, current)))
             })();
             self.metadata_backend

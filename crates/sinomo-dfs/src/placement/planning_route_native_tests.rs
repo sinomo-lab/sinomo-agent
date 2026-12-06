@@ -807,6 +807,45 @@ fn native_routed_placement_reaches_intent_publication_entry_during_real_configur
 }
 
 #[test]
+fn routed_placement_retries_on_release_of_a_live_remote_permit() {
+    let fixture = RoutingFixture::new("native-placement-retry-on-release");
+    let mut holder = fixture.native.client(&fixture.caller).unwrap();
+    let (_, _, mut permit) = holder
+        .acquire_authoritative_placement_reconciliation_for_path(
+            &fixture.job.file_system_id,
+            &fixture.job.job_id,
+            &fixture.stat.path,
+        )
+        .unwrap()
+        .unwrap();
+    let (waiting, observed) = std::sync::mpsc::sync_channel(1);
+    let job = fixture.job.job_id.clone();
+    let caller = fixture.caller.clone();
+    fixture.phases.set_extra_hook(Arc::new(move |point, command, _| {
+        if point == DaemonDfsPreDispatchTestPoint::PlacementPermitRetry
+            && command.is_some_and(|cmd| cmd.routed_message.source_node_id == caller
+                && matches!(&cmd.routed_message.message, DfsNetworkMessage::NamespaceRequest(ns)
+                    if matches!(&ns.operation, DfsNamespaceOperation::ReconcilePlacement { job_id, .. } if job_id == &job)))
+        {
+            let _ = waiting.try_send(());
+        }
+        Ok(())
+    }));
+    let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    let worker = fixture.spawn_reconcile(deadline);
+    let parked = observed.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    holder
+        .release_placement_authority_permit(&mut permit)
+        .unwrap();
+    parked.expect("the real request encountered the held permit");
+    worker.join().unwrap().unwrap();
+    let cut = fixture.inspect(&fixture.owner, None);
+    assert_eq!(cut.intent.unwrap().intent_id, fixture.intent_id());
+    drop(holder);
+    fixture.close();
+}
+
+#[test]
 fn foreground_shard_lookup_progresses_during_both_placement_quorum_waits() {
     let fixture = RoutingFixture::new("native-placement-quorum-outside-admission");
     let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;

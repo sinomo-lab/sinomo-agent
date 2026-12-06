@@ -169,6 +169,7 @@ impl RetryFixture {
                     | DaemonDfsPreDispatchTestPoint::PublishGenerationWorkerStarted { .. }
                     | DaemonDfsPreDispatchTestPoint::AfterReport { .. }
                     | DaemonDfsPreDispatchTestPoint::PlacementPermitQuorum { .. }
+                    | DaemonDfsPreDispatchTestPoint::PlacementPermitRetry
                     | DaemonDfsPreDispatchTestPoint::LocalPlacementAuthorityAcquired { .. }
                     | DaemonDfsPreDispatchTestPoint::BeforeLocalPlacementIntentPublication {
                         ..

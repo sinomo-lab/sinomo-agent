@@ -159,6 +159,11 @@ fn metadata_durable_table_reloads() -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn metadata_export_table_snapshot_calls() -> usize {
+    METADATA_EXPORT_TABLE_SNAPSHOT_CALLS.get()
+}
+
+#[cfg(test)]
 pub(crate) fn reset_metadata_current_tables_snapshot_calls() {
     METADATA_CURRENT_TABLES_SNAPSHOT_CALLS.set(0);
 }

@@ -40,6 +40,8 @@ pub(crate) enum DaemonDfsPreDispatchTestPoint<'a> {
         releasing: bool,
     },
     #[cfg(test)]
+    PlacementPermitRetry,
+    #[cfg(test)]
     LocalPlacementAuthorityAcquired {
         job_id: &'a str,
         path: &'a str,
@@ -5913,6 +5915,7 @@ async fn handle_served_daemon_dfs_message(
             metadata_authority_preflight.as_ref(),
             &data_owner_lock,
             runtime,
+            served,
         )
         .await?;
         let process_data_dir = data_dir.clone();

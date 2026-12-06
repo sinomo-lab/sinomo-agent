@@ -818,6 +818,10 @@ impl DfsMetadataTables {
         })
     }
 
+    pub(crate) fn has_active_write_intents(&self) -> bool {
+        self.status_index.pending_write_count != 0
+    }
+
     /// Return the operator counters maintained incrementally with table
     /// materialization. This is bounded by the filesystem catalog, not by the
     /// number of objects, versions, receipts, intents, or jobs.
