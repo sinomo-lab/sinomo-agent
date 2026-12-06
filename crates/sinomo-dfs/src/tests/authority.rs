@@ -1049,6 +1049,7 @@ fn committed_intent_replay_preserves_original_capture_after_replica_withdrawal()
             intent.object_id == stat.object_id && intent.status == DfsWriteIntentStatus::Committed
         })
         .unwrap();
+    let exports = crate::metadata_backend::metadata_export_table_snapshot_calls();
     owner
         .mark_remote_read_location_missing(
             &stat.object_id,
@@ -1057,6 +1058,10 @@ fn committed_intent_replay_preserves_original_capture_after_replica_withdrawal()
             &participants[1],
         )
         .unwrap();
+    assert_eq!(
+        crate::metadata_backend::metadata_export_table_snapshot_calls(),
+        exports
+    );
     let current = owner.current_read_object_metadata(&stat.object_id).unwrap();
     assert_ne!(recorded.object_metadata.as_ref(), Some(&current));
     let intent = crate::intent::distributed_intent_from_record(&recorded);
