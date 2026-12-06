@@ -23,10 +23,85 @@ pub struct RolloutCoordinatorTarget {
     pub endpoint: Option<ClusterEndpointRecord>,
     pub restart_endpoints: Vec<ClusterEndpointRecord>,
     pub was_voter: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<sinomo_build::BuildTarget>,
     pub manifest: ClusterRolloutBinaryManifest,
     pub artifacts: Vec<RolloutArtifactSource>,
     pub submitted: bool,
     pub verified: bool,
+}
+
+/// Frozen inputs and the selection made before any target inventory RPC.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum CoordinatorInput {
+    Repository,
+    NativeModule(String),
+    Source,
+    Binary(ClusterRolloutBinaryManifest),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemberProgress {
+    AwaitingInventory,
+    Applying,
+    Verified,
+    NoInstallation,
+    Superseded,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativeActivationReceipt {
+    pub module: String,
+    pub hash: String,
+    pub source: String,
+    pub requested_at: String,
+    pub was_voter: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum AppliedComponent {
+    ActiveNative(String),
+    CachedNative(String),
+    Declarative(String),
+    DesktopRelease(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RequestedRolloutMember {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub components: std::collections::BTreeMap<String, AppliedComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_activation: Option<NativeActivationReceipt>,
+    pub address: String,
+    pub node_id: Option<NodeId>,
+    pub endpoint: Option<ClusterEndpointRecord>,
+    pub routed: bool,
+    pub awaiting_reconnect: bool,
+    pub progress: MemberProgress,
+    pub last_verified_revision: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl RequestedRolloutMember {
+    pub fn settled(&self) -> bool {
+        matches!(
+            self.progress,
+            MemberProgress::Verified | MemberProgress::NoInstallation | MemberProgress::Superseded
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RolloutSelection {
+    pub generation: u64,
+    pub input: CoordinatorInput,
+    pub revision: String,
+    pub members: Vec<RequestedRolloutMember>,
+    pub host_override: Option<String>,
+    pub port: u16,
+    pub shadow_port: u16,
+    pub rust_target: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,16 +114,62 @@ pub struct RolloutCoordinatorPlan {
     pub source_repo: PathBuf,
     pub source_revision: Option<String>,
     pub targets: Vec<RolloutCoordinatorTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<RolloutSelection>,
 }
 
 impl RolloutCoordinatorPlan {
     pub fn complete(&self) -> bool {
-        !self.targets.is_empty() && self.targets.iter().all(|target| target.verified)
+        self.selection
+            .as_ref()
+            .map_or(!self.targets.is_empty(), |selection| {
+                !selection.members.is_empty()
+                    && selection
+                        .members
+                        .iter()
+                        .all(RequestedRolloutMember::settled)
+            })
+            && self.targets.iter().all(|target| target.verified)
     }
 
     pub fn validate(&self) -> Result<(), RolloutError> {
         crate::validate_rollout_upload_component("coordinator id", &self.id)?;
-        if self.schema_version != 1 || self.targets.is_empty() {
+        let supported = match (&self.selection, self.schema_version) {
+            (None, 1) => !self.targets.is_empty(),
+            (Some(selection), 2) => {
+                if let CoordinatorInput::Binary(manifest) = &selection.input {
+                    crate::validate_rollout_binary_manifest(manifest)?;
+                }
+                let revision_ok = match &selection.input {
+                    CoordinatorInput::Binary(manifest) => {
+                        selection.revision
+                            == format!(
+                                "blake3:{}",
+                                manifest
+                                    .binary
+                                    .blake3
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect::<String>()
+                            )
+                    }
+                    _ => {
+                        matches!(selection.revision.len(), 40 | 64)
+                            && selection.revision.bytes().all(|b| b.is_ascii_hexdigit())
+                    }
+                };
+                selection.generation > 0
+                    && revision_ok
+                    && !selection.members.is_empty()
+                    && selection.members.iter().all(|m| {
+                        !m.address.is_empty()
+                            && (!m.routed || m.node_id.is_some())
+                            && (!m.settled() || m.native_activation.is_none())
+                    })
+            }
+            _ => false,
+        };
+        if !supported {
             return Err(RolloutError::InvalidArtifact {
                 detail: "unsupported or empty rollout coordinator plan".into(),
             });
@@ -56,6 +177,16 @@ impl RolloutCoordinatorPlan {
         let mut nodes = std::collections::BTreeSet::new();
         for target in &self.targets {
             crate::validate_rollout_binary_manifest(&target.manifest)?;
+            if self.selection.as_ref().is_some_and(|s| {
+                !s.members
+                    .iter()
+                    .any(|m| m.node_id.as_ref() == Some(&target.node_id))
+                    || target.manifest.upload_id != format!("{}-{}", self.id, target.node_id)
+            }) {
+                return Err(RolloutError::InvalidArtifact {
+                    detail: "upload is outside its saved rollout selection".into(),
+                });
+            }
             if !nodes.insert(&target.node_id)
                 || target
                     .endpoint
@@ -216,9 +347,24 @@ pub fn load_rollout_coordinator_plan(
 pub fn unfinished_rollout_coordinator_plan_ids(
     paths: &SelfRolloutPaths,
 ) -> Result<Vec<String>, RolloutError> {
+    Ok(rollout_coordinator_plans(paths)?
+        .into_iter()
+        .filter(|plan| !plan.complete() && !plan.cancelled)
+        .map(|plan| plan.id)
+        .collect())
+}
+
+pub fn rollout_coordinator_plans(
+    paths: &SelfRolloutPaths,
+) -> Result<Vec<RolloutCoordinatorPlan>, RolloutError> {
     let directory = paths.root.join("coordinator");
     let mut ids = Vec::new();
-    for entry in fs::read_dir(&directory).map_err(|error| io_error(&directory, error))? {
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
+        Err(error) => return Err(io_error(&directory, error)),
+    };
+    for entry in entries {
         let path = entry.map_err(|error| io_error(&directory, error))?.path();
         if path
             .extension()
@@ -231,18 +377,51 @@ pub fn unfinished_rollout_coordinator_plan_ids(
                 }
             })?;
             let plan = load_rollout_coordinator_plan(paths, Some(id))?;
-            if !plan.complete() && !plan.cancelled {
-                ids.push(id.to_string());
-            }
+            ids.push(plan);
         }
     }
-    ids.sort();
+    ids.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(ids)
+}
+
+/// Subscribe before reading the journal, so a newly deferred request can arm
+/// reconnect recovery even if no routing generation changes.
+pub fn watch_rollout_coordinator(
+    paths: &SelfRolloutPaths,
+) -> Result<(notify::RecommendedWatcher, tokio::sync::mpsc::Receiver<()>), RolloutError> {
+    use notify::Watcher;
+    let dir = paths.root.join("coordinator");
+    fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if event.is_err()
+            || event.is_ok_and(|e| {
+                !matches!(e.kind, notify::EventKind::Access(_))
+                    && e.paths
+                        .iter()
+                        .any(|p| p.extension().is_some_and(|ext| ext == "sobj"))
+            })
+        {
+            let _ = tx.try_send(());
+        }
+    })
+    .map_err(|e| io_error(&dir, std::io::Error::other(e)))?;
+    watcher
+        .watch(&dir, notify::RecursiveMode::NonRecursive)
+        .map_err(|e| io_error(&dir, std::io::Error::other(e)))?;
+    Ok((watcher, rx))
 }
 
 /// Held by every activating coordinator, including resume. A second CLI may
 /// inspect state but cannot race a live coordinator's target sequence.
 pub fn lock_rollout_coordinator(paths: &SelfRolloutPaths) -> Result<fs::File, RolloutError> {
+    acquire_rollout_coordinator(paths, false)
+}
+
+pub fn acquire_rollout_coordinator(
+    paths: &SelfRolloutPaths,
+    wait: bool,
+) -> Result<fs::File, RolloutError> {
     let dir = paths.root.join("coordinator");
     fs::create_dir_all(&dir).map_err(|error| io_error(&dir, error))?;
     let path = dir.join("coordinator.lock");
@@ -253,7 +432,12 @@ pub fn lock_rollout_coordinator(paths: &SelfRolloutPaths) -> Result<fs::File, Ro
         .write(true)
         .open(&path)
         .map_err(|error| io_error(&path, error))?;
-    fs2::FileExt::try_lock_exclusive(&file).map_err(|error| RolloutError::Io {
+    (if wait {
+        fs2::FileExt::lock_exclusive(&file)
+    } else {
+        fs2::FileExt::try_lock_exclusive(&file)
+    })
+    .map_err(|error| RolloutError::Io {
         path: path.display().to_string(),
         detail: format!("another rollout coordinator is active: {error}"),
     })?;
@@ -334,6 +518,7 @@ mod tests {
         assert_eq!(fs::read(&retained).unwrap(), b"candidate");
         let mut plan = RolloutCoordinatorPlan {
             schema_version: 1,
+            selection: None,
             cancelled: false,
             id: Id::generate().to_string(),
             cluster_id: Id::generate(),
@@ -345,6 +530,7 @@ mod tests {
                 endpoint: None,
                 restart_endpoints: vec![],
                 was_voter: true,
+                platform: None,
                 artifacts: vec![RolloutArtifactSource {
                     artifact_id: manifest.binary.artifact_id.clone(),
                     path: retained,

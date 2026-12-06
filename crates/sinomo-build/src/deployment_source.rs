@@ -301,8 +301,20 @@ fn materialize(
                 pin.name
             )));
         }
-        let dependency_repo = dunce::canonicalize(source.join(&pin.repository))
-            .map_err(|error| io(&pin.repository, error))?;
+        let logical_path = normalize(&source.join(&pin.repository));
+        let retained = format!("refs/sinomo/rollout-pins/{}", pin.revision);
+        let (dependency_repo, original_path) =
+            if git(&source, &["rev-parse", "--verify", &retained])
+                .ok()
+                .as_deref()
+                == Some(pin.revision.as_str())
+            {
+                (source.clone(), logical_path)
+            } else {
+                let repo =
+                    dunce::canonicalize(&logical_path).map_err(|e| io(&pin.repository, e))?;
+                (repo.clone(), repo)
+            };
         let commit = crate::resolve_build_source_commit(&dependency_repo, &pin.revision)?;
         let tree = git(
             &dependency_repo,
@@ -324,7 +336,7 @@ fn materialize(
             output,
             &["read-tree", &format!("--prefix={prefix}"), "-u", &commit],
         )?;
-        pinned.push((dependency_repo, prefix.clone()));
+        pinned.push((original_path, prefix.clone()));
         provenance.push(serde_json::json!({"name": pin.name, "revision": commit, "tree": tree, "prefix": prefix}));
     }
     // Only source manifests are rewritten. Vendored trees retain exact bytes,
@@ -506,6 +518,23 @@ mod tests {
         .unwrap();
         commit(&source);
         (source, dep, revision)
+    }
+
+    #[test]
+    fn deferred_preparation_keeps_the_exact_dependency_tree_after_checkout_removal() {
+        let root = sinomo_testdir::TestDir::new("deferred-rollout-pin");
+        let (source, dependency, _) = fixture(&root);
+        let revision = crate::build_source_head(&source).unwrap();
+        let expected =
+            prepare_deployment_source_at(&source, &revision, &root.join("expected"), &[]).unwrap();
+        let frozen = root.join("inputs/source");
+        fs::create_dir_all(frozen.parent().unwrap()).unwrap();
+        crate::pin_rollout_source(&source, &revision, &frozen, true).unwrap();
+        fs::remove_dir_all(source).unwrap();
+        fs::remove_dir_all(dependency).unwrap();
+        let actual =
+            prepare_deployment_source_at(&frozen, &revision, &root.join("actual"), &[]).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

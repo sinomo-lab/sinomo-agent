@@ -75,6 +75,84 @@ pub fn build_source_head(repo: &Path) -> Result<String> {
     git_one_line(repo, &["rev-parse", "HEAD"])
 }
 
+/// Materialize the exact committed source for an independently resumable local rollout.
+pub fn pin_rollout_source(
+    repo: &Path,
+    revision: &str,
+    destination: &Path,
+    include_dependency_pins: bool,
+) -> Result<()> {
+    let revision = resolve_build_source_commit(repo, revision)?;
+    let object_format = git_one_line(repo, &["rev-parse", "--show-object-format"])?;
+    run_git_paths(
+        repo,
+        &[
+            "init",
+            "--quiet",
+            &format!("--object-format={object_format}"),
+            "--",
+        ],
+        &[destination],
+    )?;
+    run_git(destination, &["config", "core.autocrlf", "false"])?;
+    fetch_rollout_pin(repo, destination, &revision, "refs/sinomo/rollout-input")?;
+    run_git(destination, &["checkout", "--detach", &revision])?;
+    let pins = destination.join("rollout-source.json");
+    if include_dependency_pins && pins.is_file() {
+        let pins: crate::DeploymentSourcePins =
+            serde_json::from_slice(&fs::read(&pins).map_err(|e| BuildError::Io {
+                path: pins.display().to_string(),
+                detail: e.to_string(),
+            })?)
+            .map_err(|e| BuildError::InvalidValue {
+                detail: e.to_string(),
+            })?;
+        for pin in pins.dependencies {
+            let dependency = repo.join(&pin.repository);
+            let commit = resolve_build_source_commit(&dependency, &pin.revision)?;
+            if commit != pin.revision {
+                return Err(BuildError::InvalidValue {
+                    detail: "dependency requires its full pinned commit".into(),
+                });
+            }
+            fetch_rollout_pin(
+                &dependency,
+                destination,
+                &commit,
+                &format!("refs/sinomo/rollout-pins/{commit}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn fetch_rollout_pin(
+    source: &Path,
+    destination: &Path,
+    commit: &str,
+    reference: &str,
+) -> Result<()> {
+    let output = crate::process::noninteractive_command("git")
+        .arg("-C")
+        .arg(sinomo_core::local::command_path(destination))
+        .args(["fetch", "--no-tags", "--no-write-fetch-head", "--"])
+        .arg(sinomo_core::local::command_path(source))
+        .arg(format!("{commit}:{reference}"))
+        .output()
+        .map_err(|e| BuildError::Io {
+            path: source.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    if !output.status.success() {
+        return Err(BuildError::Process {
+            command: "git fetch rollout input".into(),
+            status: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(())
+}
+
 pub fn resolve_build_source_commit(repo: &Path, revision: &str) -> Result<String> {
     let revision = revision.trim();
     if revision.len() < 7 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {

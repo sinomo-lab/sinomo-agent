@@ -441,27 +441,18 @@ impl DesktopReleases {
         .flatten()
         .collect::<std::collections::BTreeSet<_>>();
         let releases = self.root.join("releases");
-        let mut owned = Vec::new();
         if releases.is_dir() {
             for entry in fs::read_dir(&releases).map_err(err)? {
                 let entry = entry.map_err(err)?;
-                let name = entry.file_name().to_string_lossy().into_owned();
+                let id = entry.file_name().to_string_lossy().into_owned();
                 if entry.file_type().map_err(err)?.is_dir()
-                    && name.len() == 64
-                    && name.bytes().all(|b| b.is_ascii_hexdigit())
+                    && id.len() == 64
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !protected.contains(&id)
                 {
-                    owned.push((
-                        entry.metadata().and_then(|m| m.modified()).map_err(err)?,
-                        name,
-                        entry.path(),
-                    ));
+                    sinomo_core::storage::scratch::remove_owned_scratch_path(&entry.path())
+                        .map_err(err)?;
                 }
-            }
-        }
-        owned.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (_, id, path) in owned.into_iter().skip(crate::ROLLOUT_ARTIFACT_GENERATIONS) {
-            if !protected.contains(&id) {
-                sinomo_core::storage::scratch::remove_owned_scratch_path(&path).map_err(err)?;
             }
         }
         for entry in fs::read_dir(&self.root).map_err(err)? {

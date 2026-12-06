@@ -435,3 +435,235 @@ mod native_watch_route_tests {
         verification.expect("real watch read/drain provenance");
     }
 }
+
+/// A route transition wakes the coordinator which owns the persisted inputs.
+/// The normal resume command takes the same lock and reconciles receiver claims.
+pub(crate) async fn resume_on_reconnect(
+    data: sinomo_core::local::SinomoDataDir,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    use sinomo_core::network::{PeerPathVerdict, subscribe_peer_reachability};
+    let coordinator = SelfRolloutPaths::new(&data.root());
+    if coordinator.root.join("coordinator").is_dir() {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(_lock) = sinomo_rollout::lock_rollout_coordinator(&coordinator)
+                && let Err(error) =
+                    sinomo_rollout::prune_rollout_coordinator_artifacts(&coordinator)
+            {
+                tracing::warn!(%error,"rollout startup reclamation incomplete");
+            }
+        })
+        .await;
+    }
+    let rollout_paths = SelfRolloutPaths::new(&data.root());
+    let (_watcher, mut updates) = match sinomo_rollout::watch_rollout_coordinator(&rollout_paths) {
+        Ok(watch) => watch,
+        Err(error) => {
+            tracing::error!(%error,"cannot watch rollout coordinator");
+            return;
+        }
+    };
+    let paths = ClusterPaths::new(&data);
+    let mut delay = Duration::from_secs(2);
+    let mut next = tokio::time::Instant::now();
+    let mut subscription = None;
+    let mut subscription_state = None;
+    let mut membership = sinomo_core::cluster::subscribe_local_cluster_state_changes();
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let scan_paths = rollout_paths.clone();
+        let deferred =
+            match tokio::task::spawn_blocking(move || deferred_members(&scan_paths)).await {
+                Err(error) => {
+                    tracing::error!(%error,"rollout journal reader stopped");
+                    return;
+                }
+                Ok(result) => match result {
+                    Ok(waiting) => waiting,
+                    Err(error) => {
+                        tracing::warn!(%error,"cannot read deferred rollout selection");
+                        Default::default()
+                    }
+                },
+            };
+        if deferred.is_empty() {
+            subscription = None;
+            subscription_state = None;
+            delay = Duration::from_secs(2);
+            next = tokio::time::Instant::now();
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                event = updates.recv() => if event.is_none() { return; },
+            }
+            continue;
+        }
+        let state = sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(&paths).ok();
+        if state.as_deref() != subscription_state.as_deref() {
+            subscription = state
+                .as_ref()
+                .map(|state| subscribe_peer_reachability(&paths, state));
+            subscription_state = state;
+        }
+        let route_change = async {
+            match subscription.as_mut() {
+                Some(view) => view.changed().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            event = updates.recv() => {
+                if event.is_none() { return; }
+                continue;
+            }
+            event = membership.changed() => {
+                if event.is_err() { return; }
+                continue;
+            }
+            changes = route_change => {
+                let relevant = changes.iter().any(|change| {
+                    change.current.as_ref().is_some_and(|peer| peer.verdict == PeerPathVerdict::Path)
+                        && deferred.values().any(|peers| peers.contains(&change.peer_node_id))
+                });
+                if !relevant { continue; }
+                delay = Duration::from_secs(2);
+            }
+            _ = tokio::time::sleep_until(next) => {}
+        }
+        let owner = data.clone();
+        let stopped = shutdown.clone();
+        let work = tokio::task::spawn_blocking(move || resume_reachable(&owner, deferred, stopped));
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = work => {}
+        }
+        next = tokio::time::Instant::now() + delay;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+type DeferredMembers =
+    std::collections::BTreeMap<String, std::collections::BTreeSet<sinomo_core::node::NodeId>>;
+
+fn deferred_members(
+    paths: &SelfRolloutPaths,
+) -> Result<DeferredMembers, sinomo_rollout::RolloutError> {
+    let mut result = DeferredMembers::new();
+    let mut active = false;
+    let mut clean = false;
+    for plan in sinomo_rollout::rollout_coordinator_plans(paths)? {
+        if plan.cancelled || plan.complete() {
+            clean |= paths
+                .root
+                .join("coordinator/inputs")
+                .join(&plan.id)
+                .exists();
+            continue;
+        }
+        active = true;
+        if let Some(selection) = plan.selection {
+            let nodes = selection
+                .members
+                .into_iter()
+                .filter(|m| !m.settled() && m.awaiting_reconnect)
+                .filter_map(|m| m.node_id)
+                .collect::<std::collections::BTreeSet<_>>();
+            if !nodes.is_empty() {
+                result.insert(plan.id, nodes);
+            }
+        }
+    }
+    if !active
+        && paths
+            .root
+            .join("coordinator/artifacts")
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_some())
+    {
+        clean = true;
+    }
+    if clean {
+        let _lock = sinomo_rollout::acquire_rollout_coordinator(paths, true)?;
+        sinomo_rollout::prune_rollout_coordinator_artifacts(paths)?;
+    }
+    Ok(result)
+}
+
+fn resume_reachable(
+    data: &sinomo_core::local::SinomoDataDir,
+    deferred: DeferredMembers,
+    stopped: tokio::sync::watch::Receiver<bool>,
+) {
+    use sinomo_api::{
+        DAEMON_RPC_CATEGORY, DAEMON_STATUS_ROUTE, DaemonApiClient,
+        DaemonObjectRpcDestinationProcessAffinity, DaemonStatus,
+    };
+    let timeout = Duration::from_secs(3);
+    let Ok(client) =
+        DaemonApiClient::connect_for_paths_with_timeout(&DaemonPaths::new(data), timeout)
+    else {
+        return;
+    };
+    let Ok(state) =
+        sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(&ClusterPaths::new(data))
+    else {
+        return;
+    };
+    let mut reachable = std::collections::BTreeMap::new();
+    let paths = SelfRolloutPaths::new(&data.root());
+    for (id, nodes) in deferred {
+        let ready = nodes.into_iter().any(|node| {
+            *reachable.entry(node.clone()).or_insert_with(|| {
+                let Ok(request) = sinomo_core::network::ObjectRpcRequest::encode_body(
+                    DAEMON_STATUS_ROUTE,
+                    DAEMON_RPC_CATEGORY,
+                    &(),
+                ) else {
+                    return false;
+                };
+                client
+                    .object_rpc_to_target_from_data_dir_with_affinity(
+                        data,
+                        &node,
+                        request,
+                        timeout,
+                        DaemonObjectRpcDestinationProcessAffinity::MainDaemon,
+                    )
+                    .ok()
+                    .and_then(|r| r.decode_body::<DaemonStatus>().ok())
+                    .and_then(|s| s.cluster)
+                    .is_some_and(|c| {
+                        c.cluster_id == state.cluster_id
+                            && c.node_id == node
+                            && c.process == sinomo_core::node::DAEMON_MAIN_CLUSTER_ROLE
+                    })
+            })
+        });
+        if *stopped.borrow() {
+            return;
+        }
+        if !ready {
+            continue;
+        }
+        let exe = if paths.main_binary.is_file() {
+            paths.main_binary.clone()
+        } else if let Ok(path) = std::env::current_exe() {
+            path
+        } else {
+            continue;
+        };
+        // Use the same coordinator and receipt path as manual recovery. This
+        // process can outlive the old daemon during its own authorized restart.
+        let result = std::process::Command::new(exe)
+            .args(["rollout", "resume", "--id", &id])
+            .env("SINOMO_DATA_DIR", data.root())
+            .env("SINOMO_ROLLOUT_RECONNECT_WORKER", "1")
+            .stdin(std::process::Stdio::null())
+            .status();
+        if !result.is_ok_and(|s| s.success()) {
+            tracing::warn!(%id,"reconnect rollout has pending work");
+        }
+    }
+}

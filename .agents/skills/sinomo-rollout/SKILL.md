@@ -111,7 +111,8 @@ A client connection reset during activation can leave the remote state machine
 running successfully. Correlate the request time/source with accepted,
 shadow-finalized diagnostics, absent pending replacements, and direct main-daemon
 status at the expected revision. Cluster health can briefly retain an older
-PID/revision. Use `rollout resume --id ID` to reconcile the saved operation;
+PID/revision. Use `rollout status` to see active work and `rollout resume` to reconcile it.
+An optional `--id` selects one plan. For saved operations,
 completed targets are verified without another activation. Receiver claims and
 receipts protect replay of the same upload identity.
 When the authorized intent abandons a settled plan, use `rollout cancel --id ID`.

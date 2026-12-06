@@ -121,8 +121,8 @@ pub use binary_ingress::{
     verify_rollout_uploaded_module,
 };
 pub use cleanup::{
-    ROLLOUT_ARTIFACT_GENERATIONS, ROLLOUT_LOG_GENERATIONS, prune_rollout_coordinator_artifacts,
-    prune_rollout_process_logs, reclaim_rollout_transfers, record_rollout_process_logs,
+    ROLLOUT_LOG_GENERATIONS, prune_rollout_coordinator_artifacts, prune_rollout_process_logs,
+    reclaim_rollout_transfers, record_rollout_process_logs,
 };
 pub use client_protocol::{rollout_binary_rpc_call, rollout_build_rpc_call};
 pub use cluster_kv::{
@@ -143,10 +143,12 @@ pub use controller::{
     shadow_telemetry_scorecard_from_events,
 };
 pub use coordinator::{
-    RolloutArtifactSource, RolloutCoordinatorPlan, RolloutCoordinatorTarget,
+    AppliedComponent, CoordinatorInput, MemberProgress, NativeActivationReceipt,
+    RequestedRolloutMember, RolloutArtifactSource, RolloutCoordinatorPlan,
+    RolloutCoordinatorTarget, RolloutSelection, acquire_rollout_coordinator,
     cache_rollout_coordinator_artifact, load_rollout_coordinator_plan, lock_rollout_coordinator,
-    rollout_coordinator_plan_path, save_rollout_coordinator_plan,
-    unfinished_rollout_coordinator_plan_ids,
+    rollout_coordinator_plan_path, rollout_coordinator_plans, save_rollout_coordinator_plan,
+    unfinished_rollout_coordinator_plan_ids, watch_rollout_coordinator,
 };
 pub use desired_reactor::{
     DESIRED_ROLLOUT_RETRY_MAX, DESIRED_ROLLOUT_RETRY_MIN,

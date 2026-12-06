@@ -6,6 +6,7 @@ pub(crate) use sinomo_runtime::rollout_host::cli::{
 };
 mod build_log;
 mod desktop;
+mod intent;
 mod recovery;
 mod repository;
 pub(crate) use repository::record_package_source;
@@ -92,12 +93,12 @@ impl RolloutTarget {
 /// reads, or a definitely unsent activation, can exclude a member.
 #[derive(Default)]
 struct UnavailableRolloutTargets {
-    labels: BTreeSet<String>,
+    labels: BTreeMap<String, String>,
 }
 
 impl UnavailableRolloutTargets {
     fn contains(&self, target: &RolloutTarget) -> bool {
-        self.labels.contains(
+        self.labels.contains_key(
             target
                 .rollout_node_id()
                 .map_or(target.label(), |id| id.as_str()),
@@ -108,7 +109,9 @@ impl UnavailableRolloutTargets {
         let label = target
             .rollout_node_id()
             .map_or(target.label(), |id| id.as_str());
-        if self.labels.insert(label.to_owned()) {
+        let reason = error.to_string();
+        let summary: String = reason.chars().take(384).collect();
+        if self.labels.insert(label.to_owned(), summary).is_none() {
             eprintln!("{label}: skipped unavailable rollout target: {error}");
         }
     }
@@ -166,7 +169,7 @@ impl UnavailableRolloutTargets {
             command: "rollout".into(),
             detail: format!(
                 "unavailable rollout targets: {}",
-                self.labels.iter().cloned().collect::<Vec<_>>().join(", ")
+                self.labels.keys().cloned().collect::<Vec<_>>().join(", ")
             ),
         })
     }
@@ -274,10 +277,10 @@ pub(crate) fn run_rollout_cli_command(command: RolloutCliCommand) -> Result<(), 
         RolloutCliCommand::ApplyExternal(options) => rollout_apply_external(options),
         RolloutCliCommand::Apply(options) => rollout_apply(options),
         RolloutCliCommand::Cluster(options) => rollout_cluster(options),
-        RolloutCliCommand::Repository(path) => repository::run(&path),
+        RolloutCliCommand::Repository(path) => intent::begin_repository(&path),
         RolloutCliCommand::Desktop(options) => desktop::run(options),
         RolloutCliCommand::Verify(options) => recovery::verify(options),
-        RolloutCliCommand::Resume(options) => recovery::resume(options),
+        RolloutCliCommand::Resume(options) => intent::resume(options.id.as_deref()),
         RolloutCliCommand::Cancel(options) => recovery::cancel(options),
         RolloutCliCommand::BuildLog(options) => build_log::run(options),
         RolloutCliCommand::PrepareSource {
@@ -299,7 +302,8 @@ pub(crate) fn run_rollout_cli_command(command: RolloutCliCommand) -> Result<(), 
         RolloutCliCommand::TelemetryGatesSet(options) => rollout_telemetry_gates_set(options),
         RolloutCliCommand::Diagnostics(options) => rollout_diagnostics(options),
         RolloutCliCommand::ClearStatus(options) => rollout_clear_status(options),
-        RolloutCliCommand::Status => rollout_status(),
+        RolloutCliCommand::Status { id, json } => intent::status(id.as_deref(), json),
+        RolloutCliCommand::Preview(options) => intent::preview(options),
     }
 }
 
@@ -312,19 +316,14 @@ pub(crate) fn rollout_paths_from_defaults() -> Result<SelfRolloutPaths, CliError
 pub(crate) fn rollout_module_native_dylib(
     options: RolloutModuleNativeDylibOptions,
 ) -> Result<(), CliError> {
-    let explicit = !options.rollout.targets.is_empty();
-    let mut unavailable = UnavailableRolloutTargets::default();
-    rollout_native_module_targets(options, None, &mut unavailable)?;
-    if explicit {
-        unavailable.require_all()?;
-    }
-    Ok(())
+    intent::begin_native(options)
 }
 
 fn rollout_native_module_targets(
     options: RolloutModuleNativeDylibOptions,
     installed: Option<&std::collections::BTreeMap<String, repository::InstalledNative>>,
     unavailable: &mut UnavailableRolloutTargets,
+    mut journal: Option<&mut sinomo_runtime::rollout::RolloutCoordinatorPlan>,
 ) -> Result<(), CliError> {
     let targets = rollout_cluster_targets(&options.rollout)?;
     if targets.is_empty() {
@@ -442,8 +441,35 @@ fn rollout_native_module_targets(
                 let expected = installed.get(&id).ok_or_else(|| {
                     build_service_cli_error("module target no longer matches the installation plan")
                 })?;
+                if let Some(plan) = journal.as_deref_mut()
+                    && matches!(expected,repository::InstalledNative::Cached(old) if old!=&sinomo_runtime::build::build_content_hash(&request.artifact.library))
+                {
+                    repository::record_component_dispatch(
+                        plan,
+                        &NodeId::new(&id).map_err(build_service_cli_error)?,
+                    )?;
+                }
                 match repository::deliver_if_cached(target, &request, expected) {
                     Ok(true) => {
+                        if let Some(plan) = journal.as_deref_mut() {
+                            let hash = sinomo_runtime::build::build_content_hash(
+                                &request.artifact.library,
+                            );
+                            let receipt = match expected {
+                                repository::InstalledNative::Cached(_) => {
+                                    sinomo_runtime::rollout::AppliedComponent::CachedNative(hash)
+                                }
+                                repository::InstalledNative::Active(_) => {
+                                    sinomo_runtime::rollout::AppliedComponent::ActiveNative(hash)
+                                }
+                            };
+                            repository::record_component(
+                                plan,
+                                &NodeId::new(&id).map_err(build_service_cli_error)?,
+                                request.artifact.module_id.clone(),
+                                receipt,
+                            )?;
+                        }
                         deployed = true;
                         continue;
                     }
@@ -458,6 +484,9 @@ fn rollout_native_module_targets(
             let Some(preflight) = unavailable.preflight(target)? else {
                 continue;
             };
+            if let Some(plan) = journal.as_deref_mut() {
+                repository::record_native_request(plan, &preflight, &request)?;
+            }
             match send_daemon_rollout_native_dylib_module(target, Arc::clone(&request)) {
                 Ok(response) => {
                     deployed |= response.status == "accepted";
@@ -501,6 +530,9 @@ fn rollout_native_module_targets(
                         |restart_target, requested_at| {
                             let mut retry = request.as_ref().clone();
                             retry.requested_at = requested_at;
+                            if let Some(plan) = journal.as_deref_mut() {
+                                repository::record_native_request(plan, &preflight, &retry)?;
+                            }
                             send_daemon_rollout_native_dylib_module(restart_target, Arc::new(retry))
                         },
                     ) {
@@ -513,7 +545,16 @@ fn rollout_native_module_targets(
                         return outcomes.finish();
                     }
                 }
-                Err(error) if unavailable.unsent(target, &error) => continue,
+                Err(error) if unavailable.unsent(target, &error) => {
+                    if let Some(plan) = journal.as_deref_mut() {
+                        repository::record_native_activation(
+                            plan,
+                            &preflight.cluster_target.node_id,
+                            None,
+                        )?;
+                    }
+                    continue;
+                }
                 Err(error) => {
                     println!("{}: failed: {error}", target.label());
                     outcomes.record_failure(target.label(), "failed", error.to_string());
@@ -526,6 +567,31 @@ fn rollout_native_module_targets(
                         );
                         return outcomes.finish();
                     }
+                }
+            }
+            if let Some(plan) = journal.as_deref_mut() {
+                if outcomes.has_failures() {
+                    return outcomes.finish();
+                }
+                repository::record_component(
+                    plan,
+                    &preflight.cluster_target.node_id,
+                    request.artifact.module_id.clone(),
+                    sinomo_runtime::rollout::AppliedComponent::ActiveNative(
+                        sinomo_runtime::build::build_content_hash(&request.artifact.library),
+                    ),
+                )?;
+                if !plan.selection.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.input,
+                        sinomo_runtime::rollout::CoordinatorInput::NativeModule(_)
+                    )
+                }) {
+                    repository::record_native_activation(
+                        plan,
+                        &preflight.cluster_target.node_id,
+                        None,
+                    )?;
                 }
             }
         }
@@ -1250,11 +1316,11 @@ pub(crate) fn rollout_cluster(options: RolloutOptions) -> Result<(), CliError> {
     let explicit = !options.targets.is_empty();
     let mut unavailable = UnavailableRolloutTargets::default();
     if options.binary.is_some() || (options.skip_native_modules && options.remote_repo.is_none()) {
-        recovery::start_binary(options, &mut unavailable)?;
+        intent::begin_binary(options, &mut unavailable)?;
     } else if rollout_cluster_uses_compatibility_transport(&options) {
         rollout_cluster_legacy(options, &mut unavailable)?;
     } else {
-        rollout_cluster_via_build_service(options, &mut unavailable)?;
+        intent::begin_source(options, &mut unavailable)?;
     }
     if explicit {
         unavailable.require_all()?;
@@ -2264,19 +2330,14 @@ fn build_service_cli_error(error: impl std::fmt::Display) -> CliError {
     }
 }
 
-fn rollout_cluster_via_build_service(
-    options: RolloutOptions,
+fn prepare_source_targets(
+    options: &RolloutOptions,
+    targets: Vec<RolloutTarget>,
+    plan: &mut sinomo_runtime::rollout::RolloutCoordinatorPlan,
     unavailable: &mut UnavailableRolloutTargets,
 ) -> Result<(), CliError> {
-    validate_cluster_native_module_skip(&options)?;
-    let coordinator_paths = rollout_paths_from_defaults()?;
-    let _coordinator_lock = recovery::lock_for_new(&coordinator_paths)?;
-    let targets = rollout_cluster_targets(&options)?;
     if targets.is_empty() {
-        return Err(CliError::Parse {
-            detail: "no rollout targets found; pass --target <host:port> or start a clustered local daemon"
-                .to_string(),
-        });
+        return Ok(());
     }
     let mut outcomes = ClusterRolloutOutcomeSummary::default();
     let groups = collect_cluster_build_target_groups(
@@ -2285,15 +2346,58 @@ fn rollout_cluster_via_build_service(
         options.rust_target_override.as_deref(),
         |target| unavailable.status(target),
     );
+    intent::checkpoint_inventory(&rollout_paths_from_defaults()?, plan, unavailable)?;
     if groups.is_empty() {
         outcomes.finish()?;
-        return unavailable.require_all();
+        return Ok(());
     }
     if block_cluster_build_groups_after_discovery_failure(&mut outcomes, &groups, "rollout") {
         return outcomes.finish();
     }
-    let source = prepare_cluster_build_source_input(&options)?;
-    let contacts = cluster_build_contacts(&options, &groups);
+    let mut fresh = Vec::new();
+    let mut retained = Vec::new();
+    for group in groups {
+        if let Some(saved) = plan
+            .targets
+            .iter()
+            .find(|s| s.platform.as_ref() == Some(&group.target))
+        {
+            let mut manifest = saved.manifest.clone();
+            manifest.requested_at = OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .map_err(build_service_cli_error)?;
+            let prepared = PreparedClusterBinaryRollout {
+                manifest,
+                artifacts: saved
+                    .artifacts
+                    .iter()
+                    .map(|a| RolloutUploadSource {
+                        artifact_id: a.artifact_id.clone(),
+                        path: a.path.clone(),
+                    })
+                    .collect(),
+            };
+            retained.extend(
+                group
+                    .rollout_targets
+                    .into_iter()
+                    .map(|t| (t, prepared.clone())),
+            );
+        } else {
+            fresh.push(group);
+        }
+    }
+    let groups = fresh;
+    if groups.is_empty() {
+        return recovery::append_prepared(
+            &rollout_paths_from_defaults()?,
+            plan,
+            retained,
+            unavailable,
+        );
+    }
+    let source = prepare_cluster_build_source_input(options)?;
+    let contacts = cluster_build_contacts(options, &groups);
     let selection = ClusterBuildOutputSelection::FullRollout;
     let mut resolved = Vec::new();
     let mut resolution_failed = false;
@@ -2361,22 +2465,21 @@ fn rollout_cluster_via_build_service(
             Ok((group.group.clone(), prepared))
         })
         .collect::<Result<Vec<_>, CliError>>()?;
-    let targets = prepared
-        .into_iter()
-        .flat_map(|(group, prepared)| {
-            group
-                .rollout_targets
-                .into_iter()
-                .map(move |target| (target, prepared.clone()))
-        })
-        .collect();
-    recovery::start(
-        &coordinator_paths,
-        source.source_repo,
-        source.source.revision,
-        targets,
-        unavailable,
-    )
+    retained.extend(prepared.into_iter().flat_map(|(group, prepared)| {
+        group
+            .rollout_targets
+            .into_iter()
+            .map(move |target| (target, prepared.clone()))
+    }));
+    if let Some(previous) = &plan.source_revision
+        && Some(previous) != source.source.revision.as_ref()
+    {
+        return Err(CliError::ClusterReadOnly {
+            detail: "pinned executable source changed".into(),
+        });
+    }
+    plan.source_revision = source.source.revision;
+    recovery::append_prepared(&rollout_paths_from_defaults()?, plan, retained, unavailable)
 }
 
 #[cfg(test)]
@@ -5013,16 +5116,48 @@ fn classify_rollout_target(
             ),
         });
     }
-    let member = state
-        .members
-        .iter()
-        .find(|member| member.node_id == identity.node_id)
-        .ok_or_else(|| CliError::ClusterReadOnly {
-            detail: format!(
-                "cluster rollout target {} is absent from durable routing membership; refusing an activation with unknown voter state",
-                identity.node_id
-            ),
+    // A remote node may already be committed while the coordinator's local
+    // bootstrap file still contains only its introducers. In that case bind
+    // the exact member record from a current-term read before classifying it.
+    let committed_member;
+    let member = if let Some(member) = state.members.iter().find(|m| m.node_id == identity.node_id)
+    {
+        member
+    } else {
+        let key = sinomo_runtime::node::cluster_member_key(&identity.node_id);
+        let payload = sinomo_runtime::kv::cluster_kv_authoritative_entry_rpc_payload(key.clone())?;
+        let request = network::ObjectRpcRequest::from_encoded_body(
+            payload.route,
+            payload.category,
+            payload.body,
+        );
+        let response = send_rollout_coordinator_object_rpc_with_timeout(
+            &identity.cluster_id,
+            &request,
+            DAEMON_CLUSTER_KV_TXN_TIMEOUT,
+        )?;
+        response.error_detail()?;
+        let read =
+            sinomo_runtime::kv::decode_cluster_kv_authoritative_entry_rpc_body(&response.body)?;
+        sinomo_runtime::kv::validate_cluster_kv_current_term_authority_proof(&read.authority)?;
+        let entry = read.value.filter(|entry| entry.key == key).ok_or_else(|| {
+            CliError::ClusterReadOnly {
+                detail: format!(
+                    "rollout target {} is absent from committed membership",
+                    identity.node_id
+                ),
+            }
         })?;
+        committed_member = entry.decode::<ClusterMemberRecord>()?;
+        if committed_member.cluster_id != identity.cluster_id
+            || committed_member.node_id != identity.node_id
+        {
+            return Err(CliError::ClusterReadOnly {
+                detail: "committed rollout member identity mismatch".into(),
+            });
+        }
+        &committed_member
+    };
     if !member.state.is_authorized() {
         return Err(CliError::ClusterReadOnly {
             detail: format!(

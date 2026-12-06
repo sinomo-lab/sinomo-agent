@@ -57,6 +57,35 @@ fn digest_name(name: &str) -> bool {
 }
 
 fn prune_at(paths: &BuildPaths, now: SystemTime, grace: Duration) -> std::io::Result<()> {
+    prune_with_budgets(
+        paths,
+        now,
+        grace,
+        byte_budget("SINOMO_BUILD_ARTIFACT_CACHE_BYTES", 8 << 30)?,
+        byte_budget("SINOMO_BUILD_INCREMENTAL_CACHE_BYTES", 16 << 30)?,
+    )
+}
+
+fn byte_budget(name: &str, default: u64) -> std::io::Result<u64> {
+    match std::env::var(name) {
+        Ok(value) => value.parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{name} must be a byte count"),
+            )
+        }),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)),
+    }
+}
+
+fn prune_with_budgets(
+    paths: &BuildPaths,
+    now: SystemTime,
+    grace: Duration,
+    artifact_budget: u64,
+    incremental_budget: u64,
+) -> std::io::Result<()> {
     // Shared by local builds, main/shadow servers, and readers. A maintenance
     // pass never races another pass, and cache-entry locks fence publication.
     fs::create_dir_all(&paths.cache)?;
@@ -157,41 +186,65 @@ fn prune_at(paths: &BuildPaths, now: SystemTime, grace: Duration) -> std::io::Re
             .or_default()
             .push((used, entry.path(), manifest));
     }
+    let mut candidates = Vec::new();
+    let mut charged = 0u64;
     for entries in groups.values_mut() {
         entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (index, (_, path, manifest)) in entries.iter().enumerate() {
+        for (index, (used, path, manifest)) in entries.iter().enumerate() {
+            let size = manifest
+                .artifacts
+                .iter()
+                .fold(0u64, |n, a| n.saturating_add(a.size_bytes));
             let name = path.file_name().unwrap().to_string_lossy();
-            let recent = !old(&path.join("last-used"), now, grace)
-                && path.join("last-used").exists()
+            let recent = path.join("last-used").exists()
+                && !old(&path.join("last-used"), now, grace)
                 || !old(&path.join("manifest.sobj"), now, grace);
-            if index < BUILD_CACHE_GENERATIONS || protected.contains(name.as_ref()) || recent {
+            if protected.contains(name.as_ref()) || recent {
+                charged = charged.saturating_add(size);
                 source_hashes.insert(
                     manifest
                         .provenance
                         .source
                         .bundle_hash
                         .trim_start_matches("blake3:")
-                        .to_string(),
+                        .to_owned(),
                 );
-                continue;
+            } else {
+                candidates.push((*used, path, manifest, size, index < BUILD_CACHE_GENERATIONS));
             }
-            let lock = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path.with_extension("lock"))?;
-            let Ok(_lease) = crate::manager::BuildPathLock::try_lock_file(lock) else {
-                continue;
-            };
-            // A reader may have refreshed its transfer grace while this pass
-            // was collecting manifests. Recheck after acquiring its lock.
-            if path.join("last-used").exists() && !old(&path.join("last-used"), now, grace) {
-                continue;
-            }
-            remove_owned_scratch_path(path)?;
         }
     }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
+    for (_, path, manifest, size, within_generations) in candidates {
+        if within_generations && size <= artifact_budget.saturating_sub(charged) {
+            charged += size;
+            source_hashes.insert(
+                manifest
+                    .provenance
+                    .source
+                    .bundle_hash
+                    .trim_start_matches("blake3:")
+                    .to_owned(),
+            );
+            continue;
+        }
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        let Ok(_lease) = crate::manager::BuildPathLock::try_lock_file(lock) else {
+            continue;
+        };
+        // A reader may have refreshed its transfer grace while this pass
+        // was collecting manifests. Recheck after acquiring its lock.
+        if path.join("last-used").exists() && !old(&path.join("last-used"), now, grace) {
+            continue;
+        }
+        remove_owned_scratch_path(path)?;
+    }
+    prune_incremental(paths, incremental_budget)?;
     for entry in regular_entries(&paths.sources)? {
         if entry.file_type()?.is_dir()
             && entry.file_name().to_string_lossy().starts_with("prepare-")
@@ -256,6 +309,116 @@ fn prune_at(paths: &BuildPaths, now: SystemTime, grace: Duration) -> std::io::Re
         if old(&path.join("status.sobj"), now, grace) {
             remove_owned_scratch_path(&path)?;
         }
+    }
+    Ok(())
+}
+
+// The compiler and evictor use the same stable lock inode. Removing its
+// directory could split the lock between an existing waiter and a new build.
+const USAGE: &str = ".sinomo-cache-bytes";
+const BUILD_LOCK: &str = ".sinomo-build.lock";
+
+fn tree_bytes(dir: &Path) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            total = total.saturating_add(tree_bytes(&entry.path())?);
+        } else if ty.is_file() && entry.file_name() != USAGE && entry.file_name() != BUILD_LOCK {
+            total = total.saturating_add(entry.metadata()?.len());
+        }
+    }
+    Ok(total)
+}
+
+pub(crate) fn invalidate_incremental_size(dir: &Path) -> std::io::Result<()> {
+    match fs::remove_file(dir.join(USAGE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn prune_incremental(paths: &BuildPaths, budget: u64) -> std::io::Result<()> {
+    let mut dirs = Vec::new();
+    for target in regular_entries(&paths.incremental)? {
+        if !target.file_type()?.is_dir() {
+            continue;
+        }
+        for toolchain in regular_entries(&target.path())? {
+            let name = toolchain.file_name();
+            if !toolchain.file_type()?.is_dir()
+                || !name
+                    .to_str()
+                    .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                continue;
+            }
+            for entry in regular_entries(&toolchain.path())? {
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let dir = entry.path();
+                let lock_path = dir.join(BUILD_LOCK);
+                if !fs::symlink_metadata(&lock_path).is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
+                let lock = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)?;
+                let Ok(lease) = crate::manager::BuildPathLock::try_lock_file(lock) else {
+                    continue;
+                };
+                let marker = dir.join(USAGE);
+                if fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_symlink()) {
+                    fs::remove_file(&marker)?;
+                }
+                let size = match fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    Some(size) => size,
+                    None => {
+                        let size = tree_bytes(&dir)?;
+                        fs::write(&marker, size.to_string())?;
+                        size
+                    }
+                };
+                dirs.push((fs::metadata(marker)?.modified()?, dir, size));
+                drop(lease);
+            }
+        }
+    }
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+    let mut remaining = budget;
+    for (measured, dir, size) in dirs {
+        if size <= remaining {
+            remaining -= size;
+            continue;
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(BUILD_LOCK))?;
+        let Ok(_lease) = crate::manager::BuildPathLock::try_lock_file(lock) else {
+            continue;
+        };
+        if fs::metadata(dir.join(USAGE))
+            .and_then(|m| m.modified())
+            .ok()
+            != Some(measured)
+        {
+            continue;
+        }
+        invalidate_incremental_size(&dir)?;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_name() != BUILD_LOCK {
+                remove_owned_scratch_path(&entry.path())?;
+            }
+        }
+        fs::write(dir.join(USAGE), "0")?;
     }
     Ok(())
 }
@@ -350,6 +513,32 @@ mod tests {
         fs::create_dir_all(paths.job_work_dir(&id)).unwrap();
         fs::write(paths.job_work_dir(&id).join("output"), b"output").unwrap();
         id
+    }
+
+    #[test]
+    fn byte_budgets_evict_only_unleased_build_outputs() {
+        let root = sinomo_testdir::TestDir::new("build-byte-retention");
+        let paths = BuildPaths::new(&root);
+        paths.ensure_layout().unwrap();
+        let a = cache(&paths, 1);
+        let b = cache(&paths, 2);
+        let retained = paths.incremental_target_dir(&a);
+        fs::create_dir_all(&retained).unwrap();
+        let lease = crate::manager::BuildPathLock::acquire(&retained.join(BUILD_LOCK)).unwrap();
+        fs::write(retained.join("object"), vec![1u8; 4096]).unwrap();
+        let cache_lease = crate::manager::BuildPathLock::acquire(
+            &paths.cache_entry_dir(&a.key).with_extension("lock"),
+        )
+        .unwrap();
+        prune_with_budgets(&paths, SystemTime::now(), Duration::ZERO, 0, 0).unwrap();
+        assert!(paths.cache_entry_dir(&a.key).exists());
+        assert!(!paths.cache_entry_dir(&b.key).exists());
+        assert_eq!(fs::metadata(retained.join("object")).unwrap().len(), 4096);
+        drop((lease, cache_lease));
+        prune_with_budgets(&paths, SystemTime::now(), Duration::ZERO, 0, 0).unwrap();
+        assert!(!paths.cache_entry_dir(&a.key).exists());
+        assert_eq!(tree_bytes(&retained).unwrap(), 0);
+        assert!(retained.join(BUILD_LOCK).exists());
     }
 
     #[test]

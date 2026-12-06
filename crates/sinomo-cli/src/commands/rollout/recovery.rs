@@ -2,48 +2,30 @@ use super::*;
 use sinomo_runtime::rollout::{self as rollout, RolloutCoordinatorPlan, RolloutCoordinatorTarget};
 pub(crate) use sinomo_runtime::rollout_host::cli::RecoveryOptions;
 
-pub(super) fn lock_for_new(paths: &SelfRolloutPaths) -> Result<fs::File, CliError> {
-    let lock = rollout::lock_rollout_coordinator(paths)?;
-    if let Some(previous_id) = rollout::unfinished_rollout_coordinator_plan_ids(paths)?.first() {
-        return Err(CliError::ClusterReadOnly {
-            detail: format!(
-                "rollout {previous_id} is unfinished; use `sinomo rollout resume --id {previous_id}`, or cancel a settled plan after proving node readiness"
-            ),
-        });
-    }
-    rollout::prune_rollout_coordinator_artifacts(paths)?;
-    Ok(lock)
-}
-
-pub(super) fn start(
+pub(super) fn append_prepared(
     paths: &SelfRolloutPaths,
-    source_repo: PathBuf,
-    source_revision: Option<String>,
+    plan: &mut RolloutCoordinatorPlan,
     targets: Vec<(RolloutTarget, PreparedClusterBinaryRollout)>,
     unavailable: &mut UnavailableRolloutTargets,
 ) -> Result<(), CliError> {
-    let source_repo = if source_revision.is_some() {
-        fs::canonicalize(&source_repo).map_err(|error| CliError::Io {
-            path: source_repo.display().to_string(),
-            detail: error.to_string(),
-        })?
-    } else {
-        source_repo
-    };
     let state = cluster::read_cluster_state_without_kv(&cluster_paths_from_defaults()?)?;
-    let mut plan = RolloutCoordinatorPlan {
-        schema_version: 1,
-        cancelled: false,
-        id: Id::generate().to_string(),
-        cluster_id: state.cluster_id.clone(),
-        source_repo,
-        source_revision,
-        targets: Vec::new(),
-    };
+    if state.cluster_id != plan.cluster_id {
+        return Err(CliError::ClusterReadOnly {
+            detail: "rollout cluster changed during preparation".into(),
+        });
+    }
     for (target, mut prepared) in targets {
         let Some(preflight) = unavailable.preflight(&target)? else {
             continue;
         };
+        intent::bind_member(plan, &target, &preflight.cluster_target.node_id)?;
+        if plan
+            .targets
+            .iter()
+            .any(|saved| saved.node_id == preflight.cluster_target.node_id)
+        {
+            continue;
+        }
         // Each manifest is owned by exactly one node, even when artifacts are
         // shared by a platform group. Listener preservation follows that node.
         prepared.manifest.upload_id = format!("{}-{}", plan.id, preflight.cluster_target.node_id);
@@ -79,94 +61,66 @@ pub(super) fn start(
                 })
             })
             .collect::<Result<Vec<_>, CliError>>()?;
+        let platform = build_target_from_daemon_status(
+            target.label(),
+            &preflight.status,
+            plan.selection
+                .as_ref()
+                .and_then(|s| s.rust_target.as_deref()),
+        )?;
+        if platform.os != prepared.manifest.target_os
+            || platform.arch != prepared.manifest.target_arch
+        {
+            return Err(CliError::ClusterReadOnly {
+                detail: "rollout platform changed during preparation".into(),
+            });
+        }
         plan.targets.push(RolloutCoordinatorTarget {
             node_id: preflight.cluster_target.node_id,
             address: target.address,
             endpoint: target.endpoint,
             restart_endpoints: endpoints,
             was_voter: preflight.authority_target.is_some(),
+            platform: Some(platform),
             manifest: prepared.manifest,
             artifacts,
             submitted: false,
             verified: false,
         });
     }
-    if plan.targets.is_empty() {
-        return unavailable.require_all();
-    }
-    // Preserve the coordinator globally last, independent of platform grouping.
     plan.targets
         .sort_by_key(|target| target.node_id == state.local_node_id);
-    rollout::save_rollout_coordinator_plan(paths, &plan)?;
-    println!(
-        "rollout {} saved; recover with `sinomo rollout resume --id {}`",
-        plan.id, plan.id
-    );
-    run(paths, &mut plan, unavailable)
-}
-
-pub(super) fn start_binary(
-    options: RolloutOptions,
-    unavailable: &mut UnavailableRolloutTargets,
-) -> Result<(), CliError> {
-    validate_cluster_native_module_skip(&options)?;
-    let paths = rollout_paths_from_defaults()?;
-    let _lock = lock_for_new(&paths)?;
-    let targets = rollout_cluster_targets(&options)?;
-    if targets.is_empty() {
-        return Err(CliError::Parse {
-            detail: "no rollout targets".into(),
-        });
-    }
-    let artifacts = rollout_prepare_artifacts(&options)?;
-    let source_repo = rollout_source_repo_from_options(&options)?;
-    let requested_at = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|error| CliError::Parse {
-            detail: error.to_string(),
-        })?;
-    let mut prepared = Vec::new();
-    for target in targets {
-        let Some(status) = unavailable.status(&target)? else {
-            continue;
-        };
-        ensure_rollout_target_platform_from_status(target.label(), &status)?;
-        let mut candidate = prepare_cluster_binary_rollout_for_target(
-            artifacts.built_binary.display().to_string(),
-            &artifacts.built_binary,
-            &artifacts.native_dylib_modules,
-            options.skip_native_modules,
-            status.target_os.expect("validated OS"),
-            status.target_arch.expect("validated architecture"),
-            options.host.clone(),
-            status.port,
-            options.shadow_port,
-            requested_at.clone(),
-        )?;
-        candidate.manifest.host_override = options.host_explicit.then(|| options.host.clone());
-        prepared.push((target, candidate));
-    }
-    start(&paths, source_repo, None, prepared, unavailable)
-}
-
-pub(super) fn resume(options: RecoveryOptions) -> Result<(), CliError> {
-    let paths = rollout_paths_from_defaults()?;
-    let _lock = rollout::lock_rollout_coordinator(&paths)?;
-    let mut plan = rollout::load_rollout_coordinator_plan(&paths, options.id.as_deref())?;
-    if plan.cancelled {
-        return Err(CliError::ClusterReadOnly {
-            detail: "this rollout plan was cancelled; start a new plan".into(),
-        });
-    }
-    let mut unavailable = UnavailableRolloutTargets::default();
-    run(&paths, &mut plan, &mut unavailable)?;
-    unavailable.require_all()
+    intent::checkpoint_inventory(paths, plan, unavailable)?;
+    Ok(())
 }
 
 pub(super) fn cancel(options: RecoveryOptions) -> Result<(), CliError> {
     let paths = rollout_paths_from_defaults()?;
     let _lock = rollout::lock_rollout_coordinator(&paths)?;
-    let mut plan = rollout::load_rollout_coordinator_plan(&paths, options.id.as_deref())?;
+    let active = rollout::unfinished_rollout_coordinator_plan_ids(&paths)?;
+    let id = match (options.id.as_deref(), active.as_slice()) {
+        (Some(id), _) => Some(id),
+        (None, [id]) => Some(id.as_str()),
+        (None, []) => {
+            println!("No active rollouts.");
+            return Ok(());
+        }
+        (None, _) => {
+            return Err(CliError::Parse {
+                detail: "multiple active rollouts; select the rollout to cancel with --id".into(),
+            });
+        }
+    };
+    let mut plan = rollout::load_rollout_coordinator_plan(&paths, id)?;
+    if plan.selection.as_ref().is_some_and(|s| {
+        s.members
+            .iter()
+            .any(|m| m.progress == rollout::MemberProgress::Applying)
+    }) {
+        return Err(CliError::ClusterReadOnly {
+            detail: "component application needs reconciliation before cancellation".into(),
+        });
+    }
     let state = cluster::read_cluster_state_without_kv(&cluster_paths_from_defaults()?)?;
     if state.cluster_id != plan.cluster_id {
         return Err(CliError::ClusterReadOnly {
@@ -266,8 +220,39 @@ fn verify_target(
     saved: &RolloutCoordinatorTarget,
 ) -> Result<(), CliError> {
     let target = target(saved);
-    let status = read_rollout_target_status(&target)?;
+    let deadline = Instant::now() + ROLLOUT_AUTHORITY_READINESS_TIMEOUT;
+    let status = read_during_rejoin(deadline, |timeout| {
+        read_rollout_target_status_with_timeout(&target, timeout)
+    })?;
     verify_target_with_status(plan, saved, &target, status)
+}
+
+/// Reconciliation after submission can span a daemon restart. Only observation
+/// RPCs use this window; an upload is never reissued by this retry.
+fn read_during_rejoin<T>(
+    deadline: Instant,
+    mut read: impl FnMut(Duration) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CliError::Network {
+                address: "rollout receiver".into(),
+                detail: "receipt observation deadline expired".into(),
+            });
+        }
+        match read(remaining.min(DAEMON_JOIN_TIMEOUT)) {
+            Err(error @ CliError::NetworkDelivery { .. }) => {
+                if deadline.saturating_duration_since(Instant::now())
+                    <= ROLLOUT_AUTHORITY_READINESS_POLL_INTERVAL
+                {
+                    return Err(error);
+                }
+                thread::sleep(ROLLOUT_AUTHORITY_READINESS_POLL_INTERVAL);
+            }
+            result => return result,
+        }
+    }
 }
 
 fn verify_target_with_status(
@@ -279,7 +264,6 @@ fn verify_target_with_status(
     let preflight = classify_rollout_target(target, status, saved.was_voter)?;
     if preflight.cluster_target.cluster_id != plan.cluster_id
         || preflight.cluster_target.node_id != saved.node_id
-        || !current_matches(saved, &preflight.status)
     {
         return Err(CliError::ClusterReadOnly {
             detail: format!(
@@ -294,22 +278,69 @@ fn verify_target_with_status(
     };
     rollout_authority_status_pid(&expected, &preflight.status)
         .map_err(|detail| CliError::ClusterReadOnly { detail })?;
-    let response = rollout_terminal_response(
-        preflight.status.rollout.as_ref().expect("checked rollout"),
-        &expectation(saved),
-    )
+    let response = if current_matches(saved, &preflight.status) {
+        rollout_terminal_response(
+            preflight.status.rollout.as_ref().expect("checked rollout"),
+            &expectation(saved),
+        )
+    } else if saved.verified
+        && plan.source_revision.is_some()
+        && plan
+            .selection
+            .as_ref()
+            .is_some_and(|s| matches!(s.input, rollout::CoordinatorInput::Repository))
+    {
+        // A later optional module handoff can own the current status. Recover
+        // the exact daemon receipt, then check the live runtime and voter proof.
+        let upload: rollout::RolloutUploadStatus = send_rollout_object_rpc_value(
+            target,
+            rollout::ROLLOUT_UPLOAD_STATUS_ROUTE,
+            rollout::ROLLOUT_RPC_CATEGORY,
+            &saved.manifest,
+            DAEMON_JOIN_TIMEOUT,
+        )?;
+        if upload.can_retire() {
+            upload.receipt.filter(|r| r.status == "accepted")
+        } else {
+            None
+        }
+    } else {
+        None
+    }
     .ok_or_else(|| CliError::ClusterReadOnly {
-        detail: format!("{} rollout has not finalized", saved.node_id),
+        detail: format!(
+            "{} has no finalized receipt for this rollout",
+            saved.node_id
+        ),
     })?;
+    let inputs = rollout_paths_from_defaults()?
+        .root
+        .join("coordinator/inputs")
+        .join(&plan.id);
+    let prepared = plan
+        .source_revision
+        .as_ref()
+        .map(|rev| inputs.join("prepared").join(rev));
+    let original = inputs.join("source");
+    let source = prepared
+        .as_deref()
+        .filter(|p| p.is_dir())
+        .or_else(|| original.is_dir().then_some(original.as_path()))
+        .unwrap_or(&plan.source_repo);
+    if let Some(revision) = plan.source_revision.as_deref() {
+        validate_rollout_runtime_source_identity(
+            target.label(),
+            RolloutRuntimeSourceIdentity {
+                repo: source,
+                revision,
+            },
+            &preflight.status,
+        )?;
+    }
     ensure_rollout_target_authority_ready_after_acceptance(
         target,
         preflight.authority_target.as_ref(),
-        plan.source_revision
-            .as_deref()
-            .map(|revision| RolloutRuntimeSourceIdentity {
-                repo: &plan.source_repo,
-                revision,
-            }),
+        None,
         saved.manifest.host_override.as_deref(),
         saved.manifest.port,
         &response,
@@ -331,7 +362,26 @@ fn verify_target_with_status(
     Ok(())
 }
 
-fn run(
+fn mark_binary_verified(plan: &mut RolloutCoordinatorPlan, index: usize) {
+    let saved = &mut plan.targets[index];
+    saved.verified = true;
+    if let Some(selection) = &mut plan.selection
+        && !matches!(selection.input, rollout::CoordinatorInput::Repository)
+    {
+        for m in selection
+            .members
+            .iter_mut()
+            .filter(|m| m.node_id.as_ref() == Some(&saved.node_id))
+        {
+            m.progress = rollout::MemberProgress::Verified;
+            m.last_verified_revision = Some(selection.revision.clone());
+            m.awaiting_reconnect = false;
+            m.detail = None;
+        }
+    }
+}
+
+pub(super) fn apply_prepared(
     paths: &SelfRolloutPaths,
     plan: &mut RolloutCoordinatorPlan,
     unavailable: &mut UnavailableRolloutTargets,
@@ -353,9 +403,12 @@ fn run(
             cluster_id: plan.cluster_id.clone(),
             node_id: saved.node_id.clone(),
         };
+        let observation_deadline = Instant::now() + ROLLOUT_AUTHORITY_READINESS_TIMEOUT;
         let status = if saved.submitted && !saved.verified {
             // An unavailable status cannot clear a prior activation claim.
-            read_rollout_target_status(&target)
+            read_during_rejoin(observation_deadline, |timeout| {
+                read_rollout_target_status_with_timeout(&target, timeout)
+            })
         } else {
             let Some(status) = unavailable.status(&target)? else {
                 continue;
@@ -375,17 +428,20 @@ fn run(
             if saved.submitted {
                 // Only this typed route proves that replay is protected by the
                 // receiver's durable activation claim. Old daemons fail closed.
-                let upload: rollout::RolloutUploadStatus = send_rollout_object_rpc_value(
-                    &target,
-                    rollout::ROLLOUT_UPLOAD_STATUS_ROUTE,
-                    rollout::ROLLOUT_RPC_CATEGORY,
-                    &saved.manifest,
-                    DAEMON_JOIN_TIMEOUT,
-                )?;
+                let upload: rollout::RolloutUploadStatus =
+                    read_during_rejoin(observation_deadline, |timeout| {
+                        send_rollout_object_rpc_value(
+                            &target,
+                            rollout::ROLLOUT_UPLOAD_STATUS_ROUTE,
+                            rollout::ROLLOUT_RPC_CATEGORY,
+                            &saved.manifest,
+                            timeout,
+                        )
+                    })?;
                 if upload.activation_started || upload.receipt.is_some() {
                     observe(&target, &saved, &expected)?;
                     verify_target(plan, &saved)?;
-                    plan.targets[index].verified = true;
+                    mark_binary_verified(plan, index);
                     rollout::save_rollout_coordinator_plan(paths, plan)?;
                     continue;
                 }
@@ -433,29 +489,10 @@ fn run(
             }
         }
         verify_target(plan, &saved)?;
-        plan.targets[index].verified = true;
+        mark_binary_verified(plan, index);
         rollout::save_rollout_coordinator_plan(paths, plan)?;
         println!("{}: verified", saved.node_id);
     }
-    if !plan.complete() {
-        let verified = plan.targets.iter().filter(|saved| saved.verified).count();
-        eprintln!(
-            "rollout {}: {verified} of {} targets verified; continue with `sinomo rollout resume --id {}`",
-            plan.id,
-            plan.targets.len(),
-            plan.id
-        );
-        if verified == 0 {
-            return unavailable.require_all();
-        }
-        return Ok(());
-    }
-    println!(
-        "rollout {}: all {} saved targets verified",
-        plan.id,
-        plan.targets.len()
-    );
-    rollout::prune_rollout_coordinator_artifacts(paths)?;
     Ok(())
 }
 
@@ -500,10 +537,34 @@ fn observe(
 pub(super) fn verify(options: RecoveryOptions) -> Result<(), CliError> {
     let paths = rollout_paths_from_defaults()?;
     if options.targets.is_empty() {
-        let plan = rollout::load_rollout_coordinator_plan(&paths, options.id.as_deref())?;
-        for saved in &plan.targets {
-            verify_target(&plan, saved)?;
-            println!("{}: verified", saved.node_id);
+        let mut ids = match options.id {
+            Some(id) => vec![id],
+            None => rollout::unfinished_rollout_coordinator_plan_ids(&paths)?,
+        };
+        if ids.is_empty() {
+            ids.push(rollout::load_rollout_coordinator_plan(&paths, None)?.id);
+        }
+        let mut pending = Vec::new();
+        for id in ids {
+            let plan = rollout::load_rollout_coordinator_plan(&paths, Some(&id))?;
+            if plan.cancelled {
+                return Err(CliError::ClusterReadOnly {
+                    detail: format!("{id} was cancelled"),
+                });
+            }
+            for saved in &plan.targets {
+                verify_target(&plan, saved)?;
+                println!("{}: verified", saved.node_id);
+            }
+            repository::verify_components(&plan)?;
+            if !plan.complete() {
+                pending.push(id);
+            }
+        }
+        if !pending.is_empty() {
+            return Err(CliError::ClusterReadOnly {
+                detail: format!("rollouts awaiting verification: {}", pending.join(", ")),
+            });
         }
     } else {
         let repo = options.repo.unwrap_or(paths.source_repo);

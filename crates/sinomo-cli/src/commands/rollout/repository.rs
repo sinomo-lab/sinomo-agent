@@ -3,6 +3,7 @@
 use super::*;
 use sinomo_runtime::build::{self, ManagedFastForward};
 use sinomo_runtime::module::{ModuleId, ModuleObservationsResponse};
+use sinomo_runtime::rollout::{AppliedComponent, RolloutCoordinatorPlan};
 use sinomo_runtime::rollout_host::cli::DesktopOptions;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +13,7 @@ fn invalid(message: impl ToString) -> CliError {
     }
 }
 
-struct Target {
+pub(super) struct Target {
     address: RolloutTarget,
     id: String,
     status: DaemonStatus,
@@ -24,9 +25,12 @@ impl Target {
     }
 }
 
-fn targets(unavailable: &mut UnavailableRolloutTargets) -> Result<Vec<Target>, CliError> {
+fn targets(
+    requested: &[RolloutTarget],
+    unavailable: &mut UnavailableRolloutTargets,
+) -> Result<Vec<Target>, CliError> {
     let mut result = Vec::new();
-    for address in rollout_cluster_targets(&RolloutOptions::default())? {
+    for address in requested.iter().cloned() {
         let Some(status) = unavailable.status(&address)? else {
             continue;
         };
@@ -42,8 +46,9 @@ fn targets(unavailable: &mut UnavailableRolloutTargets) -> Result<Vec<Target>, C
         });
     }
     if result.is_empty() {
-        unavailable.require_all()?;
-        return Err(invalid("No installed rollout targets were discovered."));
+        if unavailable.labels.is_empty() {
+            return Err(invalid("No installed rollout targets were discovered."));
+        }
     }
     Ok(result)
 }
@@ -147,6 +152,9 @@ pub(super) fn deliver_if_cached(
             Ok(false)
         }
         InstalledNative::Cached(expected) => {
+            if expected == &hash {
+                return Ok(true);
+            }
             let update = sinomo_runtime::rollout::CachedModuleUpdate {
                 artifact: request.artifact.clone(),
                 expected_hash: expected.clone(),
@@ -167,12 +175,287 @@ pub(super) fn deliver_if_cached(
     }
 }
 
+pub(super) fn record_component_dispatch(
+    plan: &mut RolloutCoordinatorPlan,
+    node: &NodeId,
+) -> Result<(), CliError> {
+    let member = plan
+        .selection
+        .as_mut()
+        .and_then(|s| {
+            s.members
+                .iter_mut()
+                .find(|m| m.node_id.as_ref() == Some(node))
+        })
+        .ok_or_else(|| invalid("component outside saved selection"))?;
+    if member.progress != sinomo_runtime::rollout::MemberProgress::Applying {
+        member.progress = sinomo_runtime::rollout::MemberProgress::Applying;
+        sinomo_runtime::rollout::save_rollout_coordinator_plan(
+            &rollout_paths_from_defaults()?,
+            plan,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn record_component(
+    plan: &mut RolloutCoordinatorPlan,
+    node: &NodeId,
+    key: String,
+    value: AppliedComponent,
+) -> Result<(), CliError> {
+    let member = plan
+        .selection
+        .as_mut()
+        .and_then(|s| {
+            s.members
+                .iter_mut()
+                .find(|m| m.node_id.as_ref() == Some(node))
+        })
+        .ok_or_else(|| invalid("component outside saved selection"))?;
+    member.components.insert(key, value);
+    sinomo_runtime::rollout::save_rollout_coordinator_plan(&rollout_paths_from_defaults()?, plan)?;
+    Ok(())
+}
+
+pub(super) fn verify_components(plan: &RolloutCoordinatorPlan) -> Result<(), CliError> {
+    use sinomo_runtime::api::app::update::{
+        APP_UPDATE_STATUS_ROUTE, AppUpdateStatus, AppUpdateStatusRequest,
+    };
+    let Some(selection) = &plan.selection else {
+        return Ok(());
+    };
+    if matches!(
+        selection.input,
+        sinomo_runtime::rollout::CoordinatorInput::Repository
+    ) && let Some(commit) = &plan.source_revision
+    {
+        let unchanged: Vec<_> = selection
+            .members
+            .iter()
+            .filter(|m| {
+                m.progress == sinomo_runtime::rollout::MemberProgress::Verified
+                    && !plan
+                        .targets
+                        .iter()
+                        .any(|t| Some(&t.node_id) == m.node_id.as_ref())
+            })
+            .map(intent::route)
+            .collect();
+        let mut unavailable = UnavailableRolloutTargets::default();
+        recovery::verify_revision(&unchanged, &plan.source_repo, commit, &mut unavailable)?;
+        unavailable.require_all()?;
+    }
+    for m in selection
+        .members
+        .iter()
+        .filter(|m| !m.components.is_empty())
+    {
+        let address = intent::route(m);
+        let status = read_rollout_target_status(&address)?;
+        let cluster = status
+            .cluster
+            .as_ref()
+            .ok_or_else(|| invalid("missing verification identity"))?;
+        if Some(&cluster.node_id) != m.node_id.as_ref()
+            || cluster.cluster_id != plan.cluster_id
+            || cluster.process != DAEMON_MAIN_CLUSTER_ROLE
+        {
+            return Err(invalid("component verification reached a different target"));
+        }
+        let target = Target {
+            address,
+            status,
+            id: m.node_id.as_ref().unwrap().to_string(),
+        };
+        let modules = native_installations(observations(&target)?)?;
+        let inventory = installation(&target)?;
+        for (name, receipt) in &m.components {
+            let id = ModuleId::new(name).ok();
+            let actual = id.as_ref().and_then(|id| modules.get(id));
+            let matches = match receipt {
+                AppliedComponent::ActiveNative(hash) => {
+                    matches!(actual,Some(InstalledNative::Active(found)) if found==hash)
+                }
+                AppliedComponent::CachedNative(hash) => {
+                    matches!(actual,Some(InstalledNative::Cached(found)) if found==hash)
+                }
+                AppliedComponent::Declarative(payload) => id.as_ref().is_some_and(|id| {
+                    inventory.declarative.get(id) == Some(payload)
+                        && inventory.deployed.get(id) == Some(&selection.revision)
+                }),
+                AppliedComponent::DesktopRelease(id) => {
+                    let desktop: AppUpdateStatus = send_rollout_object_rpc_value(
+                        &target.address,
+                        APP_UPDATE_STATUS_ROUTE,
+                        "rollout",
+                        &AppUpdateStatusRequest {
+                            after_revision: None,
+                            wait_ms: 0,
+                        },
+                        DAEMON_JOIN_TIMEOUT,
+                    )?;
+                    desktop.candidate_release.as_ref() == Some(id)
+                        || desktop.active_release.as_ref() == Some(id)
+                }
+            };
+            if !matches {
+                return Err(invalid(format!(
+                    "{}: installed {name} differs from the saved rollout receipt",
+                    target.id
+                )));
+            }
+        }
+        println!(
+            "{}: verified {} component receipts",
+            target.id,
+            m.components.len()
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn record_native_request(
+    plan: &mut RolloutCoordinatorPlan,
+    preflight: &RolloutClusterActivationPreflight,
+    request: &ClusterRolloutNativeDylibModuleRequest,
+) -> Result<(), CliError> {
+    record_native_activation(
+        plan,
+        &preflight.cluster_target.node_id,
+        Some(sinomo_runtime::rollout::NativeActivationReceipt {
+            module: request.artifact.module_id.clone(),
+            hash: build::build_content_hash(&request.artifact.library),
+            source: request.source.clone(),
+            requested_at: request.requested_at.clone(),
+            was_voter: preflight.authority_target.is_some(),
+        }),
+    )
+}
+
+pub(super) fn record_native_activation(
+    journal: &mut sinomo_runtime::rollout::RolloutCoordinatorPlan,
+    id: &NodeId,
+    receipt: Option<sinomo_runtime::rollout::NativeActivationReceipt>,
+) -> Result<(), CliError> {
+    let standalone = journal.selection.as_ref().is_some_and(|s| {
+        matches!(
+            s.input,
+            sinomo_runtime::rollout::CoordinatorInput::NativeModule(_)
+        )
+    });
+    let member = journal
+        .selection
+        .as_mut()
+        .and_then(|s| {
+            s.members
+                .iter_mut()
+                .find(|m| m.node_id.as_ref() == Some(id))
+        })
+        .ok_or_else(|| invalid("module outside saved selection"))?;
+    if receipt.is_some() {
+        member.progress = sinomo_runtime::rollout::MemberProgress::Applying;
+    }
+    member.native_activation = receipt;
+    if standalone && member.native_activation.is_none() {
+        member.progress = sinomo_runtime::rollout::MemberProgress::AwaitingInventory;
+    }
+    sinomo_runtime::rollout::save_rollout_coordinator_plan(
+        &rollout_paths_from_defaults()?,
+        journal,
+    )?;
+    Ok(())
+}
+
+pub(super) fn reconcile_native_activations(
+    paths: &SelfRolloutPaths,
+    journal: &mut sinomo_runtime::rollout::RolloutCoordinatorPlan,
+    nodes: &[Target],
+) -> Result<(), CliError> {
+    let selection = journal.selection.as_mut().expect("repository intent");
+    for member in &mut selection.members {
+        let Some(receipt) = &member.native_activation else {
+            continue;
+        };
+        let node = nodes
+            .iter()
+            .find(|node| {
+                member
+                    .node_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == node.id)
+            })
+            .ok_or_else(|| {
+                invalid("waiting for the receiver of an unresolved native activation")
+            })?;
+        let expected = RolloutProgressExpectation {
+            source: receipt.source.clone(),
+            requested_at: receipt.requested_at.clone(),
+            source_head: None,
+        };
+        let terminal = node
+            .status
+            .rollout
+            .as_ref()
+            .and_then(|s| rollout_terminal_response(s, &expected))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{}: waiting for receipt for module {}",
+                    node.id, receipt.module
+                ))
+            })?;
+        if terminal.status != "accepted" {
+            return Err(invalid(terminal.detail));
+        }
+        let preflight =
+            classify_rollout_target(&node.address, node.status.clone(), receipt.was_voter)?;
+        ensure_rollout_target_authority_ready_after_acceptance(
+            &node.address,
+            preflight.authority_target.as_ref(),
+            None,
+            None,
+            node.status.port,
+            &terminal,
+        )?;
+        let id = ModuleId::new(&receipt.module)
+            .or_else(|_| ModuleId::from_legacy_named(&receipt.module))
+            .map_err(invalid)?;
+        if !observations(node)?
+            .native_dylib
+            .map_err(invalid)?
+            .iter()
+            .any(|m| m.module_id == id && m.content_hash == receipt.hash)
+        {
+            return Err(invalid(
+                "native activation receipt and installed content disagree",
+            ));
+        }
+        member.components.insert(
+            id.to_string(),
+            AppliedComponent::ActiveNative(receipt.hash.clone()),
+        );
+        member.native_activation = None;
+        if matches!(
+            selection.input,
+            sinomo_runtime::rollout::CoordinatorInput::NativeModule(_)
+        ) {
+            member.progress = sinomo_runtime::rollout::MemberProgress::Verified;
+            member.last_verified_revision = Some(selection.revision.clone());
+            member.awaiting_reconnect = false;
+            member.detail = None;
+        }
+    }
+    sinomo_runtime::rollout::save_rollout_coordinator_plan(paths, journal)?;
+    Ok(())
+}
+
 type ModuleTargets = BTreeMap<ModuleId, BTreeMap<String, InstalledNative>>;
 
 fn ship_native(
     source: &Path,
     selected: ModuleTargets,
     unavailable: &mut UnavailableRolloutTargets,
+    journal: &mut sinomo_runtime::rollout::RolloutCoordinatorPlan,
 ) -> Result<(), CliError> {
     for (module, nodes) in selected {
         rollout_native_module_targets(
@@ -186,6 +469,7 @@ fn ship_native(
             },
             Some(&nodes),
             unavailable,
+            Some(journal),
         )?;
     }
     Ok(())
@@ -399,7 +683,6 @@ fn product_is_current(
     nodes: &[Target],
     unavailable: &mut UnavailableRolloutTargets,
 ) -> Result<bool, CliError> {
-    use sinomo_runtime::rollout::load_rollout_coordinator_plan;
     if !nodes.iter().all(|node| {
         node.status
             .commit
@@ -410,14 +693,19 @@ fn product_is_current(
     }) {
         return Ok(false);
     }
-    let Ok(plan) = load_rollout_coordinator_plan(paths, None) else {
-        return Ok(false);
-    };
-    if !plan.complete() || plan.cancelled || plan.source_revision.as_deref() != Some(commit) {
-        return Ok(false);
-    }
+    let history = sinomo_runtime::rollout::rollout_coordinator_plans(paths)?;
     for node in nodes {
-        let Some(saved) = plan.targets.iter().find(|s| s.node_id.as_str() == node.id) else {
+        let Some((plan, saved)) = history
+            .iter()
+            .rev()
+            .filter(|p| !p.cancelled && p.source_revision.as_deref() == Some(commit))
+            .find_map(|p| {
+                p.targets
+                    .iter()
+                    .find(|t| t.verified && t.node_id.as_str() == node.id)
+                    .map(|t| (p, t))
+            })
+        else {
             return Ok(false);
         };
         if node
@@ -468,6 +756,7 @@ fn desktops(
     scratch: &Path,
     inventory: &Inventory,
     unavailable: &mut UnavailableRolloutTargets,
+    journal: &mut RolloutCoordinatorPlan,
 ) -> Result<(), CliError> {
     let mut installed: BTreeMap<BuildTarget, Vec<&Target>> = BTreeMap::new();
     for t in targets {
@@ -488,6 +777,10 @@ fn desktops(
             },
             Some(directory.clone()),
         )?;
+        let release = sinomo_runtime::rollout::desktop::release_id(
+            &sinomo_runtime::rollout::desktop::read_manifest(&directory).map_err(invalid)?,
+        )
+        .map_err(invalid)?;
         let options = DesktopOptions {
             action: "stage".into(),
             directory: Some(directory),
@@ -502,11 +795,17 @@ fn desktops(
                 RolloutNodeDispatch::LocalMain(_) => vec![],
                 _ => vec![node.id.clone()],
             };
+            record_component_dispatch(journal, &NodeId::new(&node.id).map_err(invalid)?)?;
             match desktop::run(DesktopOptions {
                 targets,
                 ..options.clone()
             }) {
-                Ok(()) => {}
+                Ok(()) => record_component(
+                    journal,
+                    &NodeId::new(&node.id).map_err(invalid)?,
+                    "desktop".into(),
+                    AppliedComponent::DesktopRelease(release.clone()),
+                )?,
                 Err(error) if unavailable.unsent(&node.address, &error) => continue,
                 Err(error) => return Err(error),
             }
@@ -515,33 +814,54 @@ fn desktops(
     Ok(())
 }
 
-pub(super) fn run(path: &Path) -> Result<(), CliError> {
-    let source = build::rollout_repository_root(path).map_err(invalid)?;
+pub(super) fn inventory_members(
+    paths: &SelfRolloutPaths,
+    journal: &mut sinomo_runtime::rollout::RolloutCoordinatorPlan,
+    requested: &[RolloutTarget],
+    unavailable: &mut UnavailableRolloutTargets,
+) -> Result<Vec<Target>, CliError> {
+    let members = targets(requested, unavailable)?;
+    for node in &members {
+        let cluster = node
+            .status
+            .cluster
+            .as_ref()
+            .ok_or_else(|| invalid("missing rollout member identity"))?;
+        if cluster.cluster_id != journal.cluster_id || cluster.process != DAEMON_MAIN_CLUSTER_ROLE {
+            return Err(invalid("wrong rollout cluster or process"));
+        }
+        intent::bind_member(journal, &node.address, &cluster.node_id)?;
+    }
+    intent::checkpoint_inventory(paths, journal, unavailable)?;
+    Ok(members)
+}
+
+pub(super) fn apply_selection(
+    paths: &SelfRolloutPaths,
+    journal: &mut sinomo_runtime::rollout::RolloutCoordinatorPlan,
+    root: &Path,
+    requested: &[RolloutTarget],
+    unavailable: &mut UnavailableRolloutTargets,
+) -> Result<(), CliError> {
+    let source = root.join("source");
+    let revision = journal
+        .selection
+        .as_ref()
+        .expect("repository selection")
+        .revision
+        .clone();
+    intent::check_source(root, &revision)?;
     let data = SinomoDataDir::from_env_or_home()?;
-    let paths = SelfRolloutPaths::new(&data.root());
-    let repository_sources = paths.root.join("repository-sources");
+    let repository_sources = root.join("prepared");
     fs::create_dir_all(&repository_sources).map_err(invalid)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths.root.join("repository.lock"))
-        .map_err(invalid)?;
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .map_err(|e| invalid(format!("Could not lock repository rollout: {e}")))?;
-    // Publish the prepared checkout by renaming it within the same filesystem.
-    let scratch = tempfile::Builder::new()
-        .prefix(".tmp-")
-        .tempdir_in(&repository_sources)
-        .map_err(invalid)?;
-    let revision = build::repository_input_revision(&source, &scratch.path().join("input"))
-        .map_err(invalid)?;
+    let scratch = tempfile::tempdir_in(root).map_err(invalid)?;
     let plan = |managed: &Path, dir: &str| {
         ManagedFastForward::plan(managed, &source, &revision, &scratch.path().join(dir))
             .map_err(invalid)
     };
     let core = plan(&paths.source_repo, "core")?;
     let mut modules = Vec::new();
-    recover_local_package_sources(&data, &source, &revision, scratch.path())?;
+    recover_local_package_sources(&data, &journal.source_repo, &revision, scratch.path())?;
     for (id, managed) in build::BuildPaths::new(data.root())
         .known_module_repositories()
         .map_err(invalid)?
@@ -550,9 +870,12 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
             modules.push((id, p));
         }
     }
-    let mut unavailable = UnavailableRolloutTargets::default();
-    let mut members = targets(&mut unavailable)?;
+    let mut members = inventory_members(paths, journal, requested, unavailable)?;
     println!("Repository {} at {revision}", source.display());
+    reconcile_native_activations(paths, journal, &members)?;
+    if members.is_empty() {
+        return Ok(());
+    }
     let product_source = if let Some(core) = core {
         let prepared = prepare(
             &source,
@@ -563,28 +886,39 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
         )?;
         core.apply(&prepared).map_err(invalid)?;
         let commit = build::build_source_head(&prepared).map_err(invalid)?;
-        let current = product_is_current(&paths, &prepared, &commit, &members, &mut unavailable)?;
-        members.retain(|node| !unavailable.contains(&node.address));
-        if members.is_empty() {
-            return unavailable.require_all();
+        if journal
+            .source_revision
+            .as_ref()
+            .is_some_and(|old| old != &commit)
+        {
+            return Err(invalid("prepared source revision changed on resume"));
         }
-        if current {
-            recovery::verify_revision(
-                members.iter().map(|t| &t.address),
-                &prepared,
-                &commit,
-                &mut unavailable,
-            )?;
+        journal.source_revision = Some(commit.clone());
+        let new: Vec<_> = members
+            .iter()
+            .filter(|node| {
+                !journal
+                    .targets
+                    .iter()
+                    .any(|t| t.node_id.as_str() == node.id)
+            })
+            .map(|n| n.address.clone())
+            .collect();
+        if !new.is_empty() && product_is_current(paths, &prepared, &commit, &members, unavailable)?
+        {
+            recovery::verify_revision(new.iter(), &prepared, &commit, unavailable)?;
         } else {
-            rollout_cluster_via_build_service(
-                RolloutOptions {
+            prepare_source_targets(
+                &RolloutOptions {
                     repo: Some(prepared.clone()),
-                    targets: members.iter().map(|t| t.id.clone()).collect(),
                     ..Default::default()
                 },
-                &mut unavailable,
+                new,
+                journal,
+                unavailable,
             )?;
         }
+        recovery::apply_prepared(paths, journal, unavailable)?;
         Some(prepared)
     } else {
         None
@@ -595,7 +929,7 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
         let mut origins = BTreeMap::new();
         let mut hashes = BTreeSet::new();
         for node in &members {
-            if unavailable.labels.contains(&node.id) || unavailable.contains(&node.address) {
+            if unavailable.labels.contains_key(&node.id) || unavailable.contains(&node.address) {
                 continue;
             }
             let Some(observed) = unavailable.read(&node.address, observations(node))? else {
@@ -694,35 +1028,79 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
             )));
         }
     }
-    if let Some(prepared) = &product_source {
-        ship_native(
-            prepared,
-            optional_product_modules(prepared, &members, &inventories)?,
-            &mut unavailable,
-        )?;
+    // Commit each member's component result before touching the next member.
+    for node in &members {
+        let single = std::slice::from_ref(node);
+        let (native, installation) = &inventories[&node.id];
+        let applicable = product_source.is_some()
+            || modules.iter().any(|(id, _)| {
+                native.contains_key(id) || installation.declarative.contains_key(id)
+            });
+        let index = journal
+            .selection
+            .as_ref()
+            .unwrap()
+            .members
+            .iter()
+            .position(|m| m.node_id.as_ref().is_some_and(|id| id.as_str() == node.id))
+            .ok_or_else(|| invalid("member outside rollout selection"))?;
+        if applicable {
+            if let Some(prepared) = &product_source {
+                ship_native(
+                    prepared,
+                    optional_product_modules(prepared, single, &inventories)?,
+                    unavailable,
+                    journal,
+                )?;
+            }
+            if !modules.is_empty() {
+                let node_scratch = tempfile::tempdir_in(scratch.path()).map_err(invalid)?;
+                update_modules(
+                    &source,
+                    &revision,
+                    &modules,
+                    single,
+                    &inventories,
+                    product_source.as_deref(),
+                    node_scratch.path(),
+                    &repository_sources,
+                    unavailable,
+                    journal,
+                )?;
+            }
+            if let Some(prepared) = &product_source {
+                desktops(
+                    single,
+                    prepared,
+                    scratch.path(),
+                    &inventories,
+                    unavailable,
+                    journal,
+                )?;
+            }
+        }
+        let m = &mut journal.selection.as_mut().unwrap().members[index];
+        if unavailable.contains(&node.address) || unavailable.labels.contains_key(&node.id) {
+            m.awaiting_reconnect = true;
+            m.detail = Some("waiting for component inventory on reconnect".into());
+            if m.native_activation.is_none() {
+                m.progress = sinomo_runtime::rollout::MemberProgress::AwaitingInventory;
+            }
+        } else {
+            m.progress = if applicable {
+                sinomo_runtime::rollout::MemberProgress::Verified
+            } else {
+                sinomo_runtime::rollout::MemberProgress::NoInstallation
+            };
+            if applicable {
+                m.last_verified_revision = Some(revision.clone());
+            }
+            m.detail = None;
+            m.awaiting_reconnect = false;
+        }
+        sinomo_runtime::rollout::save_rollout_coordinator_plan(paths, journal)?;
     }
-    if !modules.is_empty() {
-        update_modules(
-            &source,
-            &revision,
-            modules,
-            &members,
-            &inventories,
-            product_source.as_deref(),
-            scratch.path(),
-            &repository_sources,
-            &mut unavailable,
-        )?;
-    }
-    if let Some(prepared) = product_source {
-        desktops(
-            &members,
-            &prepared,
-            scratch.path(),
-            &inventories,
-            &mut unavailable,
-        )?;
-    }
+
     Ok(())
 }
 
@@ -737,17 +1115,18 @@ type Inventory = BTreeMap<
 fn update_modules(
     source: &Path,
     revision: &str,
-    modules: Vec<(ModuleId, ManagedFastForward)>,
+    modules: &[(ModuleId, ManagedFastForward)],
     members: &[Target],
     inventories: &Inventory,
     product_source: Option<&Path>,
     scratch: &Path,
     repository_sources: &Path,
     unavailable: &mut UnavailableRolloutTargets,
+    journal: &mut sinomo_runtime::rollout::RolloutCoordinatorPlan,
 ) -> Result<(), CliError> {
     let mut native = ModuleTargets::new();
-    let mut packages = BTreeMap::<ModuleId, (Vec<u8>, Vec<(&Target, String)>)>::new();
-    for (id, plan) in &modules {
+    let mut packages = BTreeMap::<ModuleId, (Vec<u8>, String, Vec<(&Target, String)>)>::new();
+    for (id, plan) in modules {
         if let Some(relative) = build::managed_package_path(plan.managed()).map_err(invalid)? {
             let file = scratch.join(format!("{id}.zip"));
             build::write_repository_package(source, revision, &relative, &file).map_err(invalid)?;
@@ -756,24 +1135,29 @@ fn update_modules(
             {
                 return Err(invalid("module archive exceeds rollout limit"));
             }
-            if build_package_id(&file)? != *id {
+            let (actual, payload) =
+                sinomo_runtime::module::declarative_package_payload(&file).map_err(invalid)?;
+            if actual != *id {
                 return Err(invalid(format!(
                     "Package in {revision} no longer declares module {id}"
                 )));
             }
-            packages.insert(id.clone(), (fs::read(file).map_err(invalid)?, Vec::new()));
+            packages.insert(
+                id.clone(),
+                (fs::read(file).map_err(invalid)?, payload, Vec::new()),
+            );
         }
     }
     for target in members {
         let (installed, inventory) = &inventories[&target.id];
         if !packages.is_empty() {
             for (id, payload) in &inventory.declarative {
-                if let Some((_, destinations)) = packages.get_mut(id) {
+                if let Some((_, _, destinations)) = packages.get_mut(id) {
                     destinations.push((target, payload.clone()));
                 }
             }
         }
-        for (id, _) in &modules {
+        for (id, _) in modules {
             if !packages.contains_key(id)
                 && let Some(mode) = installed.get(id)
             {
@@ -784,11 +1168,9 @@ fn update_modules(
             }
         }
     }
-    packages.retain(|_, (_, targets)| !targets.is_empty());
+    packages.retain(|_, (_, _, targets)| !targets.is_empty());
     if product_source.is_none() && native.is_empty() && packages.is_empty() {
-        return Err(invalid(
-            "No cluster member has a module from this repository installed.",
-        ));
+        return Ok(());
     }
     let prepared = if let Some(product) = product_source {
         Some(product.to_path_buf())
@@ -805,22 +1187,42 @@ fn update_modules(
             repository_sources,
         )?)
     };
-    for (id, plan) in &modules {
+    for (id, plan) in modules {
         if packages.contains_key(id) || native.contains_key(id) {
-            plan.apply(source).map_err(invalid)?;
+            if build::build_source_head(plan.managed()).map_err(invalid)? == revision {
+                build::ensure_clean_git_worktree(plan.managed()).map_err(invalid)?;
+            } else {
+                plan.apply(source).map_err(invalid)?;
+            }
         }
     }
     if let Some(prepared) = prepared {
-        ship_native(&prepared, native, unavailable)?;
+        ship_native(&prepared, native, unavailable, journal)?;
     }
-    for (module, (archive, destinations)) in packages {
+    for (module, (archive, desired_payload, destinations)) in packages {
         for (target, expected_payload) in destinations {
+            if expected_payload == desired_payload
+                && inventories[&target.id]
+                    .1
+                    .deployed
+                    .get(&module)
+                    .is_some_and(|r| r == revision)
+            {
+                record_component(
+                    journal,
+                    &NodeId::new(&target.id).map_err(invalid)?,
+                    module.to_string(),
+                    AppliedComponent::Declarative(expected_payload),
+                )?;
+                continue;
+            }
             let request = sinomo_runtime::rollout::DeclarativeRolloutRequest {
                 module: module.clone(),
                 expected_payload,
                 revision: revision.to_owned(),
                 archive: archive.clone(),
             };
+            record_component_dispatch(journal, &NodeId::new(&target.id).map_err(invalid)?)?;
             let payload = match send_module_update(
                 &target.address,
                 sinomo_runtime::rollout::ROLLOUT_DECLARATIVE_ROUTE,
@@ -830,14 +1232,20 @@ fn update_modules(
                 Err(error) if unavailable.unsent(&target.address, &error) => continue,
                 Err(error) => return Err(error),
             };
+            if payload != desired_payload {
+                return Err(invalid(format!(
+                    "{}: module {module} receipt differs from the pinned archive",
+                    target.id
+                )));
+            }
             println!("{}: updated module {module} to {payload}", target.id);
+            record_component(
+                journal,
+                &NodeId::new(&target.id).map_err(invalid)?,
+                module.to_string(),
+                AppliedComponent::Declarative(payload),
+            )?;
         }
     }
     Ok(())
-}
-
-fn build_package_id(path: &Path) -> Result<ModuleId, CliError> {
-    sinomo_runtime::module::declarative_package_identity(path)
-        .map(|(id, _)| id)
-        .map_err(invalid)
 }

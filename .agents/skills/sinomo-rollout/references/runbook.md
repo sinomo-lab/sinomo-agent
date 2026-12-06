@@ -209,11 +209,12 @@ accepted/shadow-finalized with no pending main/shadow replacement, and check the
 actual new main process. Do not re-upload merely to obtain a zero client exit.
 
 Source and prebuilt cluster rollouts persist a coordinator plan before upload.
-After a client interruption, use the printed ID (or the latest saved plan):
+After a client interruption, inspect active rollouts and reconcile eligible work on their coordinator:
 
 ```bash
-sinomo rollout verify
+sinomo rollout status
 sinomo rollout resume
+sinomo rollout verify
 ```
 
 `--id ID` selects a specific saved plan. Resume verifies completed targets,
@@ -236,8 +237,7 @@ sinomo rollout verify --target "$SINOMO_ROLLOUT_TARGET" \
 Verification requires the actual main identity and finalized rollout, the
 expected source commit when available, and current-term quorum-backed Raft
 readiness for the production stable window (five seconds). Do not substitute a
-cached KV file or a generic health row. New cluster plans remain blocked while
-an earlier saved plan is unfinished. Local `apply` and explicit target-local
+cached KV file or a generic health row. An unresolved activation must reconcile its original receipt before another voter advances. Local `apply` and explicit target-local
 source recovery keep their existing handoff paths.
 
 To deliberately retire settled work, use `rollout cancel --id ID`. The command

@@ -1,0 +1,4 @@
+# Repository rollout exercises Git-backed source capture on each disposable node.
+FROM sinomo-dev-runtime
+RUN apt-get update && apt-get install -y --no-install-recommends git python3 \
+    && rm -rf /var/lib/apt/lists/*

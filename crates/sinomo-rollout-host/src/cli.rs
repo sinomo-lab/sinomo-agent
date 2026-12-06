@@ -30,7 +30,11 @@ pub enum RolloutCliCommand {
     TelemetryGatesSet(RolloutTelemetryGateSetOptions),
     Diagnostics(RolloutOptions),
     ClearStatus(RolloutOptions),
-    Status,
+    Status {
+        id: Option<String>,
+        json: bool,
+    },
+    Preview(RolloutOptions),
     Desktop(DesktopOptions),
 }
 
@@ -219,7 +223,7 @@ fn rollout_cli_spec() -> CliCommandSpec {
                 "verify runtime identity and stable Raft readiness",
             )
             .with_options([
-                option("--id", "saved rollout ID (defaults to latest)", "id"),
+                option("--id", "select one saved rollout", "id"),
                 option(
                     "--target",
                     "target to verify without a saved plan",
@@ -233,21 +237,13 @@ fn rollout_cli_spec() -> CliCommandSpec {
                     "path",
                 ),
             ]),
-            CliCommandSpec::new("resume", "reconcile and resume the original saved rollout")
-                .with_options([option(
-                    "--id",
-                    "saved rollout ID (defaults to latest)",
-                    "id",
-                )]),
+            CliCommandSpec::new("resume", "resume eligible active rollouts")
+                .with_options([option("--id", "select one saved rollout", "id")]),
             CliCommandSpec::new(
                 "cancel",
                 "retire a settled plan after proving node readiness",
             )
-            .with_options([option(
-                "--id",
-                "saved rollout ID (defaults to latest)",
-                "id",
-            )]),
+            .with_options([option("--id", "select one saved rollout", "id")]),
             CliCommandSpec::new(
                 "build-log",
                 "read or follow one build job's compiler output",
@@ -320,7 +316,21 @@ fn rollout_cli_spec() -> CliCommandSpec {
             CliCommandSpec::new("clear-status", "clear stale rollout status")
                 .with_aliases(["clear-state"])
                 .with_options([option("--target", "rollout target", "host:port").repeatable()]),
-            CliCommandSpec::new("status", "show rollout paths and state"),
+            CliCommandSpec::new("status", "show active rollouts and member progress").with_options(
+                [
+                    option("--id", "show one active or settled rollout", "id"),
+                    CliOptionSpec::flag("--json", "structured rollout reports"),
+                ],
+            ),
+            CliCommandSpec::new(
+                "preview",
+                "inspect intended targets and voter restart availability",
+            )
+            .with_options([
+                option("--target", "select a node or endpoint", "target").repeatable(),
+                CliOptionSpec::flag("--skip-local", "omit the coordinator from discovery"),
+                CliOptionSpec::flag("--json", "structured preview"),
+            ]),
         ])
 }
 
@@ -474,7 +484,13 @@ fn parse_rollout_matches(matches: &CliCommandMatches) -> Result<RolloutCliComman
         ["rollout", "clear-status"] => {
             rollout_options_from_matches(matches).map(RolloutCliCommand::ClearStatus)
         }
-        ["rollout", "status"] => Ok(RolloutCliCommand::Status),
+        ["rollout", "status"] => Ok(RolloutCliCommand::Status {
+            id: matches.value("--id").map(str::to_owned),
+            json: matches.contains("--json"),
+        }),
+        ["rollout", "preview"] => {
+            rollout_options_from_matches(matches).map(RolloutCliCommand::Preview)
+        }
         _ => Err(CliParseError::Parse {
             detail: "rollout requires a subcommand".to_string(),
         }),

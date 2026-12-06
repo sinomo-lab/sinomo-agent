@@ -200,8 +200,10 @@ fn execute_prepared_local_build(
         path: paths.local_log.display().to_string(),
         detail: source.to_string(),
     })?;
-    let _ = fs::remove_dir_all(paths.job_work_dir(&job_id));
-    let _ = fs::remove_dir_all(job_dir);
+    drop(_job_lease);
+    drop(_work_cleanup);
+    drop(_job_cleanup);
+    crate::retention::maintain(paths);
     Ok(ManagedBuildResult {
         artifact_root: paths.cache_artifacts_dir(&plan.key),
         build_log: paths.local_log.clone(),
@@ -292,6 +294,12 @@ pub(crate) fn execute_and_cache_build(
 
     let target_dir = paths.incremental_target_dir(plan);
     let _incremental_lock = BuildPathLock::acquire(&target_dir.join(".sinomo-build.lock"))?;
+    crate::retention::invalidate_incremental_size(&target_dir).map_err(|source| {
+        BuildError::Io {
+            path: target_dir.display().to_string(),
+            detail: source.to_string(),
+        }
+    })?;
     let artifact_root = work_dir.join("artifact-set");
     let result = executor.execute_with_target_dir_and_log(
         &source_repo,

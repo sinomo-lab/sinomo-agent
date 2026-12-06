@@ -154,10 +154,13 @@ build:desktop-linux-x86_64:
     - cargo build --locked -p sinomo-evolution --example installer_candidate
     - git clone --config core.autocrlf=false --config core.longpaths=true --no-hardlinks . target/installer-evolution-builder
     - python3 scripts/ci/test-installer-rollout.py --cli target/ci/installer-stage/x86_64-unknown-linux-gnu/sinomo --candidate-driver target/ci/debug/examples/installer_candidate --builder target/installer-evolution-builder --target x86_64-unknown-linux-gnu --profile release --output target/installer-rollout-acceptance
+    - python3 scripts/ci/test-rollout-intent.py --cli target/ci/installer-stage/x86_64-unknown-linux-gnu/sinomo --output target/rollout-intent-acceptance
   artifacts:
     name: "sinomo-desktop-$CI_COMMIT_REF_SLUG-$CI_COMMIT_SHORT_SHA"
     when: always
     paths:
+      - target/rollout-intent-acceptance/acceptance.json
+      - target/rollout-intent-acceptance/*.log
       - dist/*.tar.gz
       - dist/SHA256SUMS
       - dist/installers/*/*.AppImage

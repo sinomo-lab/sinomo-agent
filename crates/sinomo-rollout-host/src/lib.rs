@@ -137,6 +137,15 @@ impl ComponentFactory for RolloutHostComponentFactory {
                 .ok_or_else(|| ComponentError::RuntimeUnavailable {
                     component_id: sinomo_rollout::SINOMO_ROLLOUT_MODULE_LEGACY_ID.to_string(),
                 })?;
+            if self.host_role == ComponentHostRole::Main {
+                scope.own_task(
+                    "rollout reconnect recovery",
+                    runtime.spawn(desired::resume_on_reconnect(
+                        context.data_dir().clone(),
+                        scope.shutdown_receiver(),
+                    )),
+                );
+            }
             let data_dir = context.data_dir_root();
             let shutdown = scope.shutdown_receiver();
             scope.own_task(

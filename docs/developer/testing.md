@@ -429,6 +429,13 @@ docker/test-pjdfstest.sh --smoke --report
 docker/measure-final.sh 60 90
 ```
 
+The release CLI runs `scripts/ci/test-rollout-intent.py` against fresh node
+identities and private data roots. `docker/test-rollout-intent.sh` also covers
+multi-repository supersession, the voter restart preview, and cleanup. Build
+`sinomo` first or set `SINOMO_TEST_BINARY` to a compatible Linux executable.
+Both fixtures verify the installed bytes and the generation of an already
+verified peer after recovery.
+
 `docker/test-rollout-recovery.sh` additionally needs compatible baseline and
 candidate Linux binaries; see the Docker guide for its inputs.
 
@@ -519,7 +526,7 @@ architecture requires.
 | Network routing or transport | Network tests, routed multi-node scenario, relevant Quint refinement |
 | DFS metadata/content | DFS integration, DFS/KV boundary lint, restart/repair scenario, relevant formal slice |
 | Windows Cloud Files | API and platform-neutral state-machine tests, Windows target `--no-run`, and focused Windows execution for CFAPI, Explorer, notification, idle-I/O, or power behavior |
-| Daemon lifecycle or rollout | Daemon/rollout tests and process-level activation/recovery scenario (`docker/test-rollout-recovery.sh`) |
+| Daemon lifecycle or rollout | Daemon/rollout tests and process-level activation/recovery scenarios (`docker/test-rollout-intent.sh`, `docker/test-rollout-recovery.sh`) |
 | Sandbox/toolchain | Actual backend build and matching verifier |
 | Provider or agent protocol | Scripted-provider tests or scenarios; opt-in live smoke only when required |
 | Credential custody, delegated use or recovery | [Vault qualification](#credential-vault-qualification) for the affected authority, privacy and platform boundaries |

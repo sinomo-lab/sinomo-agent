@@ -4055,6 +4055,22 @@ pub fn install_declarative_module_package(
 pub fn declarative_package_identity(
     path: &Path,
 ) -> Result<(ModuleId, String), DeclarativeModuleInstallError> {
+    let (id, _, hash) = declarative_archive_identity(path)?;
+    Ok((id, hash))
+}
+
+/// Exact payload reference a receiver must report for the reviewed archive.
+pub fn declarative_package_payload(
+    path: &Path,
+) -> Result<(ModuleId, String), DeclarativeModuleInstallError> {
+    let (id, version, hash) = declarative_archive_identity(path)?;
+    let payload = declarative_module_payload_ref(&id, &version, &hash);
+    Ok((id, payload))
+}
+
+fn declarative_archive_identity(
+    path: &Path,
+) -> Result<(ModuleId, String, String), DeclarativeModuleInstallError> {
     let file = fs::File::open(path).map_err(|e| DeclarativeModuleInstallError::Io {
         path: path.display().to_string(),
         detail: e.to_string(),
@@ -4062,6 +4078,7 @@ pub fn declarative_package_identity(
     let package = collect_declarative_zip(file, path, Some(MAX_DECLARATIVE_ROLLOUT_BYTES))?;
     Ok((
         parse_declarative_module_id(&package.manifest.module_id)?,
+        package.manifest.version,
         declarative_module_content_hash(&package.files),
     ))
 }

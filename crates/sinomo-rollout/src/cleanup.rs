@@ -1,6 +1,6 @@
 //! Rollout-owned retention at operation boundaries. Replay fences are durable;
 //! large replay payloads and process logs have explicit owners and retention.
-use crate::{RolloutError, SelfRolloutPaths, read_object};
+use crate::{RolloutError, SelfRolloutPaths};
 use sinomo_core::storage::scratch::{remove_inactive_scratch_directory, remove_owned_scratch_path};
 use std::{
     collections::BTreeSet,
@@ -9,7 +9,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub const ROLLOUT_ARTIFACT_GENERATIONS: usize = 4;
 pub const ROLLOUT_LOG_GENERATIONS: usize = 16;
 const TRANSFER_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -40,59 +39,58 @@ fn io_error(path: &Path, error: std::io::Error) -> RolloutError {
     }
 }
 
-/// Caller holds the coordinator lock. Keep all unfinished intents, the newest
-/// four settled plans, and the latest pointer even when it names an older plan.
+/// The coordinator lock fences both publication and reclamation. Read every
+/// active owner before unlinking anything. Completed receipts are independent
+/// of the files they used to own.
 pub fn prune_rollout_coordinator_artifacts(paths: &SelfRolloutPaths) -> Result<(), RolloutError> {
-    let mut settled = Vec::new();
-    let mut keep = Vec::new();
-    let latest_path = paths.root.join("coordinator/latest.sobj");
-    let latest: Option<String> = if latest_path.exists() {
-        Some(read_object(&latest_path)?)
-    } else {
-        None
-    };
-    if let Some(id) = &latest {
-        crate::load_rollout_coordinator_plan(paths, Some(id))?;
+    let plans = crate::rollout_coordinator_plans(paths)?;
+    let mut active = BTreeSet::new();
+    let mut protected = BTreeSet::new();
+    for plan in plans.iter().filter(|p| !p.cancelled && !p.complete()) {
+        active.insert(plan.id.as_str());
+        let template = plan
+            .selection
+            .as_ref()
+            .and_then(|selection| match &selection.input {
+                crate::CoordinatorInput::Binary(manifest) => Some(manifest),
+                _ => None,
+            });
+        for spec in plan
+            .targets
+            .iter()
+            .map(|t| &t.manifest)
+            .chain(template)
+            .flat_map(|m| m.artifacts())
+        {
+            protected.insert(
+                spec.blake3
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            );
+        }
     }
-    for entry in entries(&paths.root.join("coordinator"))? {
+    // Only remove a plan-owned directory after a validated terminal receipt.
+    for entry in entries(&paths.root.join("coordinator/inputs"))? {
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else { continue };
         if !entry
             .file_type()
             .map_err(|e| io_error(&entry.path(), e))?
-            .is_file()
+            .is_dir()
+            || active.contains(id)
         {
             continue;
         }
-        let path = entry.path();
-        if path.extension().is_some_and(|s| s == "sobj")
-            && path.file_name().is_some_and(|s| s != "latest.sobj")
-        {
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let plan = crate::load_rollout_coordinator_plan(paths, Some(id))?;
-            if latest.as_deref() == Some(id) {
-                keep.push(plan.clone());
-            }
-            if !plan.complete() && !plan.cancelled {
-                keep.push(plan);
-            } else {
-                settled.push(plan);
-            }
+        if sinomo_core::Id::new(id).is_err() {
+            continue;
         }
+        // The lock excludes in-progress captures. An unreferenced input
+        // directory is either settled or abandoned before publication.
+        remove_owned_scratch_path(&entry.path()).map_err(|e| io_error(&entry.path(), e))?;
     }
-    settled.sort_by(|a, b| b.id.cmp(&a.id));
-    keep.extend(settled.into_iter().take(ROLLOUT_ARTIFACT_GENERATIONS));
-    let protected = keep
-        .iter()
-        .flat_map(|p| &p.targets)
-        .flat_map(|t| t.manifest.artifacts())
-        .map(|a| {
-            a.blake3
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        })
-        .collect::<BTreeSet<_>>();
+    reclaim_settled_legacy_sources(paths, &plans)?;
+
     for entry in entries(&paths.root.join("coordinator/artifacts"))? {
         if !entry
             .file_type()
@@ -130,6 +128,69 @@ pub fn prune_rollout_coordinator_artifacts(paths: &SelfRolloutPaths) -> Result<(
             && old(&entry.path(), TRANSFER_GRACE)
         {
             remove_owned_scratch_path(&entry.path()).map_err(|e| io_error(&entry.path(), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Older repository rollouts retained a commit-named checkout. A matching
+/// terminal journal, clean generated checkout and the old source lock identify
+/// its owner. Operator repositories and unrecognized files stay untouched.
+fn reclaim_settled_legacy_sources(
+    paths: &SelfRolloutPaths,
+    plans: &[crate::RolloutCoordinatorPlan],
+) -> Result<(), RolloutError> {
+    let directory = paths.root.join("repository-sources");
+    if !fs::symlink_metadata(&directory).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
+    let lock = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(paths.root.join("repository.lock"))
+    {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_error(&directory, e)),
+    };
+    if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+        return Ok(());
+    }
+    for entry in entries(&directory)? {
+        if !entry
+            .file_type()
+            .map_err(|e| io_error(&entry.path(), e))?
+            .is_dir()
+        {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(rev) = name.to_str() else {
+            continue;
+        };
+        if !matches!(rev.len(), 40 | 64) || !rev.bytes().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let repo = entry
+            .path()
+            .canonicalize()
+            .map_err(|e| io_error(&entry.path(), e))?;
+        if !plans.iter().any(|p| {
+            p.selection.is_none()
+                && p.source_repo == repo
+                && p.source_revision.as_deref() == Some(rev)
+                && (p.complete() || p.cancelled)
+        }) || plans
+            .iter()
+            .any(|p| p.source_repo == repo && !p.cancelled && !p.complete())
+        {
+            continue;
+        }
+        if repo.join("deployment-source.json").is_file()
+            && sinomo_build::build_source_head(&repo).is_ok_and(|head| head == rev)
+            && sinomo_build::ensure_clean_git_worktree(&repo).is_ok()
+        {
+            remove_owned_scratch_path(&repo).map_err(|e| io_error(&repo, e))?;
         }
     }
     Ok(())
@@ -222,7 +283,7 @@ pub fn prune_rollout_process_logs(
         if !path.exists() {
             return Ok(());
         }
-        let record: ProcessLogs = read_object(&path)?;
+        let record: ProcessLogs = crate::read_object(&path)?;
         for name in record.paths {
             if Path::new(&name).file_name().and_then(|s| s.to_str()) != Some(name.as_str()) {
                 return Err(RolloutError::InvalidArtifact {
@@ -320,8 +381,9 @@ mod tests {
             crate::cache_rollout_coordinator_artifact(paths, &binary, &manifest.binary).unwrap();
         crate::RolloutCoordinatorPlan {
             schema_version: 1,
+            selection: None,
             cancelled: false,
-            id: format!("rollout-{generation:04}"),
+            id: sinomo_core::Id::generate().to_string(),
             cluster_id: sinomo_core::Id::generate(),
             source_repo: root.into(),
             source_revision: None,
@@ -331,6 +393,7 @@ mod tests {
                 endpoint: None,
                 restart_endpoints: vec![],
                 was_voter: false,
+                platform: None,
                 artifacts: vec![crate::RolloutArtifactSource {
                     artifact_id: "binary".into(),
                     path: artifact,
@@ -350,16 +413,24 @@ mod tests {
         let _lock = crate::lock_rollout_coordinator(&paths).unwrap();
         let unfinished = plan(&paths, &root, 0, false);
         crate::save_rollout_coordinator_plan(&paths, &unfinished).unwrap();
+        let mut shared = unfinished.clone();
+        shared.id = sinomo_core::Id::generate().to_string();
+        shared.targets[0].verified = true;
+        crate::save_rollout_coordinator_plan(&paths, &shared).unwrap();
+        assert!(
+            shared.targets[0].artifacts[0].path.exists(),
+            "unfinished plan owns the shared digest"
+        );
         for generation in 1..=12 {
             let settled = plan(&paths, &root, generation, true);
             crate::save_rollout_coordinator_plan(&paths, &settled).unwrap();
             assert!(unfinished.targets[0].artifacts[0].path.exists());
-            assert!(settled.targets[0].artifacts[0].path.exists());
+            assert!(!settled.targets[0].artifacts[0].path.exists());
             assert!(
                 entries(&paths.root.join("coordinator/artifacts"))
                     .unwrap()
                     .len()
-                    <= ROLLOUT_ARTIFACT_GENERATIONS + 1
+                    == 1
             );
         }
         assert_eq!(
@@ -369,9 +440,98 @@ mod tests {
                 .manifest,
             unfinished.targets[0].manifest
         );
-        // An explicit older latest pointer is also a retained replay input.
+        // Simulate a process exit after terminal receipt publication but before unlink.
+        let settled = plan(&paths, &root, 13, true);
+        let scratch = paths.root.join("coordinator/inputs").join(&settled.id);
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("source-bundle"), vec![42; 1 << 20]).unwrap();
+        crate::write_object(
+            &crate::rollout_coordinator_plan_path(&paths, &settled.id).unwrap(),
+            &settled,
+        )
+        .unwrap();
+        prune_rollout_coordinator_artifacts(&paths).unwrap();
+        assert!(!scratch.exists());
+        let retained: u64 = entries(&paths.root.join("coordinator/artifacts"))
+            .unwrap()
+            .iter()
+            .map(|entry| entry.metadata().unwrap().len())
+            .sum();
+        assert_eq!(retained, unfinished.targets[0].manifest.binary.total_bytes);
+        assert!(
+            crate::load_rollout_coordinator_plan(&paths, Some(&settled.id))
+                .unwrap()
+                .complete()
+        );
         crate::save_rollout_coordinator_plan(&paths, &unfinished).unwrap();
         assert!(unfinished.targets[0].artifacts[0].path.exists());
+        let mut retired = unfinished;
+        retired.cancelled = true;
+        crate::save_rollout_coordinator_plan(&paths, &retired).unwrap();
+        assert!(
+            entries(&paths.root.join("coordinator/artifacts"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn legacy_source_requires_a_clean_receipted_checkout_and_no_active_owner() {
+        let root = sinomo_testdir::TestDir::new("legacy-rollout-source-cleanup");
+        let paths = SelfRolloutPaths::new(&root);
+        crate::ensure_rollout_layout(&paths).unwrap();
+        let _lock = crate::lock_rollout_coordinator(&paths).unwrap();
+        fs::write(paths.root.join("repository.lock"), []).unwrap();
+        let dir = paths.root.join("repository-sources");
+        let repo = dir.join("scratch");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        fs::write(repo.join("deployment-source.json"), "{}").unwrap();
+        git(&["add", "deployment-source.json"]);
+        git(&[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "prepared",
+        ]);
+        let revision = sinomo_build::build_source_head(&repo).unwrap();
+        let capture = dir.join(&revision);
+        fs::rename(&repo, &capture).unwrap();
+        let mut active = plan(&paths, &root, 5, false);
+        active.source_repo = capture.canonicalize().unwrap();
+        active.source_revision = Some(revision);
+        crate::save_rollout_coordinator_plan(&paths, &active).unwrap();
+        let mut settled = active.clone();
+        settled.id = sinomo_core::Id::generate().to_string();
+        settled.targets[0].verified = true;
+        crate::save_rollout_coordinator_plan(&paths, &settled).unwrap();
+        assert!(capture.exists());
+        fs::write(capture.join("operator-edit"), "keep").unwrap();
+        active.cancelled = true;
+        crate::save_rollout_coordinator_plan(&paths, &active).unwrap();
+        assert!(capture.exists());
+        fs::remove_file(capture.join("operator-edit")).unwrap();
+        prune_rollout_coordinator_artifacts(&paths).unwrap();
+        assert!(!capture.exists());
+        assert!(crate::load_rollout_coordinator_plan(&paths, Some(&settled.id)).is_ok());
     }
 
     #[test]

@@ -79,7 +79,7 @@ fn repeated_desktop_staging_and_activation_reclaim_releases_and_workspace_backup
             fs::read_dir(releases.root.join("releases"))
                 .unwrap()
                 .count()
-                <= crate::ROLLOUT_ARTIFACT_GENERATIONS + 3
+                <= 3
         );
     }
     assert!(!releases.release_dir(&first).unwrap().exists());

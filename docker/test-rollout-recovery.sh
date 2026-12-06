@@ -187,8 +187,9 @@ PY
 run node2 rollout verify > "$ARTIFACTS/verify.log" 2>&1
 run node2 rollout verify --target "$NODE1" --commit "$SINOMO_ROLLOUT_CANDIDATE_COMMIT" \
   > "$ARTIFACTS/verify-without-source.log" 2>&1
-run node2 rollout cancel > "$ARTIFACTS/cancel.log" 2>&1
-if run node2 rollout resume > "$ARTIFACTS/cancelled-resume.log" 2>&1; then
+plan_id=$(sed -n 's/^rollout \([^ ]*\) saved;.*/\1/p' "$ARTIFACTS/interrupted-coordinator.log")
+run node2 rollout cancel --id "$plan_id" > "$ARTIFACTS/cancel.log" 2>&1
+if run node2 rollout resume --id "$plan_id" > "$ARTIFACTS/cancelled-resume.log" 2>&1; then
   echo 'cancelled plan unexpectedly resumed' >&2
   exit 1
 fi

@@ -204,13 +204,20 @@ authorized remote members discoverable from cluster state. Treat it as a
 cluster-wide operation. Use explicit `--target` values and `--skip-local` when
 the change should reach only selected nodes.
 
-Repository and cluster rollouts report members that cannot answer preflight
-and continue with reachable targets. Automatic discovery can succeed with
-skipped members. An explicit target list returns a partial failure after
-processing the reachable members. A rollout with no reachable targets fails.
-Run the rollout again when a member skipped before plan creation returns.
-If it already has a saved upload manifest, use the printed rollout ID with
-`sinomo rollout resume`. Activation and Raft readiness checks still apply.
+Repository, cluster build, prebuilt binary, and native module rollouts capture
+their selected members and pinned inputs before requesting member inventory.
+An offline member remains in the same rollout, including when its platform or
+installed components are still unknown. The coordinator proceeds with reachable
+members. An explicitly selected unavailable target gives a partial failure
+after eligible work finishes. Automatic discovery can succeed with members
+waiting for reconnect. A rollout that reaches no member reports an error.
+
+Use `sinomo rollout preview` before scheduling restarts. It reads the committed
+voter set and probes current main daemons. For each selected node it shows how
+many reachable voters would remain during its restart and whether cluster
+writes could lose quorum. `--target`, `--skip-local`, and `--json` are supported.
+The preview is observational. Activation checks the current identity and
+authority again, and advances past a restarted voter only after stable rejoin.
 
 Import the reviewed checkout into managed source, then request cluster build
 resolution and rollout:
@@ -397,32 +404,41 @@ that entrypoint; a binary-only rollout does not update image scripts.
 
 ## Verify a Rollout
 
-Cluster source and binary rollouts save their exact targets, upload manifests,
-artifact paths, and progress under `$SINOMO_DATA_DIR/rollout/coordinator/` before
-uploading. The printed rollout ID identifies that plan. The local coordinator
-stays last even when targets use different platforms.
+The coordinator keeps the rollout selection, pinned source revision or binary
+digest, and per-member progress under `$SINOMO_DATA_DIR/rollout/coordinator/`.
+Run these commands on the coordinating installation:
 
 ```sh
-sinomo rollout verify                 # inspect every target in the latest plan
-sinomo rollout resume                 # reconcile and continue that same plan
-sinomo rollout resume --id ROLLOUT_ID
+sinomo rollout status             # all active rollouts and per-member reasons
+sinomo rollout status --json      # structured revisions, phases and verification
+sinomo rollout resume             # reconcile eligible work across active rollouts
+sinomo rollout verify             # check active plans, or the latest settled plan
+sinomo rollout status --id ID     # inspect one rollout, including a settled report
 ```
 
-Resume checks completed targets again, observes an activation already in
-progress, and reuses the original upload identity when transfer must continue.
-Receiver-side activation claims and receipts prevent duplicate activation. An
-unknown outcome on an older daemon without upload-status support fails closed;
-it is never treated as proof that the request was not sent. Another voter cannot
-advance until the preceding voter has regained current-term quorum-backed KV
-readiness for five seconds. A failed or ambiguous activation leaves the plan
-unfinished and blocks starting a replacement cluster plan.
+A returning member is inventoried under the original ID. The coordinator's main
+daemon listens for route availability and resumes locally owned pending work
+using the same coordinator lock as a manual resume. While a member is deferred,
+bounded status probes can also detect a returning main daemon whose advertised
+route stayed reachable. A pinned copy of the source
+or binary allows the operator to change checkout or rebuild locally in the
+meantime. Source deployments reuse verified artifacts for a matching platform.
+A newer release of the same scope can supersede a member still waiting for
+dispatch. Work with an unresolved activation must first reconcile its original
+receiver claim. Independent repositories can have active releases at the same
+time. The local coordinator stays last during daemon activation.
+
+Receiver claims and receipts protect interrupted uploads. After an ambiguous
+activation, the coordinator inspects the original operation and waits for its
+outcome. A voter must regain current-term quorum-backed KV readiness for five
+seconds before another activation. A missing receipt or an older receiver
+without the required proof leaves the operation pending.
 
 Use `sinomo rollout cancel --id ROLLOUT_ID` when deliberately abandoning a settled
 plan. Cancellation requires terminal receipts, explicit proof that no replacements
 are pending, and stable readiness of the affected nodes. It retires the local plan;
 it does not stop an active deployment or undo completed updates. Missing evidence,
-including an older daemon that cannot report pending state, fails closed. A new
-plan can begin once the old one is complete or safely cancelled.
+including an older daemon that cannot report pending state, fails closed. When multiple plans are active, cancellation requires an explicit selection.
 
 For a deployment made before saved plans were available, verification can use
 explicit targets and an expected source commit:
@@ -489,12 +505,15 @@ workspaces.
 
 | Owner | Retained data | Cleanup boundary |
 |---|---|---|
-| Rollout coordinator | Artifacts for every unfinished plan, the latest plan, and four recent settled plans | Starting a new coordinator, completing or cancelling a plan |
-| Daemon rollout | Canonical rollback binaries and four numbered recovery generations | Successful main/shadow finalization |
+| Rollout coordinator | Pinned inputs and referenced artifacts of active plans; compact reports and receipts for settled plans | Plan settlement, cancellation, main-daemon startup, and subsequent coordinator work |
+| Daemon rollout | Installed binaries and their canonical rollback copies | Successful main/shadow finalization |
 | Rollout logs | Sixteen recent process generations, plus logs owned by either live daemon | Successful main/shadow finalization |
-| Build service | Four recently used artifact sets per target, profile, and output selection; active jobs and a 24-hour transfer grace period can retain more | Startup, cache hits, and completed builds |
+| Build service | Recently used verified artifact sets within a shared byte budget and per-group generation limit; active jobs, leases and the transfer grace protect readers | Startup, cache hits, and completed builds |
 | Build job records | Sixty-four recent terminal jobs, plus the transfer grace period and all active jobs | Build-service maintenance |
-| Desktop rollout | Four recent bundles, plus the active, previous, and pending releases | Staging, readiness acknowledgement, or rollback |
+| Desktop rollout | Active, previous, and pending desktop releases | Staging, readiness acknowledgement, or rollback |
+
+Clean commit-named checkouts from older repository rollouts can be reclaimed
+when a settled plan identifies the exact checkout and no active plan uses it.
 
 Coordinator artifacts are independent of temporary downloads, so interruption
 still preserves the exact inputs required by `rollout resume`. Upload receipts
@@ -505,8 +524,16 @@ eligible for removal after 24 hours when no receiver or activation owns them.
 
 Desktop uploads discard their duplicate payloads after publication while keeping
 the publication receipt. Workspace restoration backups remain until readiness
-or rollback commits. Reusable incremental build directories, toolchains, module
-loader state, and unrelated files are outside rollout scratch cleanup.
+or rollback commits.
+
+The build service discards each job workspace after publication. It budgets
+reusable artifact sets with `SINOMO_BUILD_ARTIFACT_CACHE_BYTES` (8 GiB by
+default) and incremental compiler output with `SINOMO_BUILD_INCREMENTAL_CACHE_BYTES`
+(16 GiB by default). Both settings accept nonnegative byte counts. Eviction
+prefers recently used eligible data. Active compiler locks, active jobs and
+the artifact transfer grace can temporarily put total usage above the
+retention budget. Toolchains and installed module state belong to their
+respective owners.
 
 ## Recover a Failed Rollout
 

@@ -12580,8 +12580,24 @@ fn daemon_cluster_raft_append_replicates_leader_kv_to_peer() {
 #[test]
 fn rollout_parser_accepts_apply_status_and_init_source() {
     assert_eq!(
+        parse_rollout_schema_for_test(&[
+            "status".into(),
+            "--json".into(),
+            "--id".into(),
+            "selected".into(),
+        ])
+        .unwrap(),
+        RolloutCliCommand::Status {
+            id: Some("selected".into()),
+            json: true,
+        },
+    );
+    assert_eq!(
         parse_rollout_schema_for_test(&["status".to_string()]).expect("status"),
-        RolloutCliCommand::Status
+        RolloutCliCommand::Status {
+            id: None,
+            json: false,
+        }
     );
     assert_eq!(
         parse_rollout_schema_for_test(&["apply".to_string()]).expect("apply"),
