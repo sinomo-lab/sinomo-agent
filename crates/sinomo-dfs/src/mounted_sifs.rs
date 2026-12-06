@@ -124,6 +124,15 @@ impl<T> MountedSifsLock<T> {
         }
     }
 
+    /// A private browser caller can proceed during a checkout, but a poisoned
+    /// resident service still fails admission.
+    pub(crate) fn check_poison(&self) -> std::io::Result<()> {
+        if self.state.lock().map_err(|_| Self::poisoned())?.poisoned {
+            return Err(Self::poisoned());
+        }
+        Ok(())
+    }
+
     /// Wait for the lock, however long its holder keeps it.
     pub fn lock(&self) -> std::io::Result<MountedSifsLockGuard<'_, T>> {
         self.lock_until(None)
@@ -899,6 +908,7 @@ mod tests {
                 .join()
         });
         assert!(panicked.is_err());
+        assert!(lock.check_poison().is_err());
         assert!(lock.lock().is_err());
         assert!(lock.try_lock().is_err());
         assert!(

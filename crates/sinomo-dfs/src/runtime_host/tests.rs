@@ -10651,6 +10651,29 @@ fn lagging_shard_routing_accepts_the_first_read_that_covers_its_floor() {
             })
             .await;
         assert!(matches!(result, Err(KvError::AuthorityUnavailable { .. })));
+
+        // A covered deletion is a definitive answer even when a longer key
+        // shares the requested prefix. Neither local result starts ReadIndex.
+        publish(4);
+        let present = client
+            .shard_entry_at_least(&authority, &key, KvRevision(4))
+            .await
+            .unwrap();
+        assert_eq!(present.unwrap().value, vec![4]);
+        authority.install_authoritative_projection(test_dfs_authoritative_prefix_projection(
+            &default_dfs_reactor_test_snapshot(5, vec![(format!("{key}-other"), vec![5])]),
+        ));
+        assert!(
+            client
+                .shard_entry_at_least(&authority, &key, KvRevision(5))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            client.authoritative_exact_set_calls.load(Ordering::SeqCst),
+            0
+        );
     });
 }
 

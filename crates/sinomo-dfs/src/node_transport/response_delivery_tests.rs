@@ -147,6 +147,35 @@ fn response_transport_clone_and_every_worker_fork_leave_original_custody_intact(
 }
 
 #[test]
+fn browser_write_callers_snapshot_refreshed_peers_and_own_separate_inboxes() {
+    let (_, transport) = fixture();
+    let root = sinomo_testdir::TestDir::new("browser-write-caller-peers");
+    let mut service = NetworkedDfsService::new(
+        transport.with_registered_main_namespace_dispatch(),
+        crate::LocalContentStore::new(root.path()).unwrap(),
+    );
+    let caller = DfsBrowserWriteCaller::for_service(&mut service).unwrap();
+    let fork = || caller.fork(Box::new(sinomo_core::kv::InProcessKvStore::new()));
+    let before = fork();
+    let added = NodeId::from_legacy_named("browser-new-peer").unwrap();
+    service.refresh_peer_targets(vec![added.clone()]);
+    let after = fork();
+    assert!(!before.transport.known_remote_nodes.contains(&added));
+    assert_eq!(*after.transport.known_remote_nodes, BTreeSet::from([added]));
+    assert!(Arc::ptr_eq(&before.next_frame_id, &after.next_frame_id));
+    assert!(Arc::ptr_eq(&service.next_message_id, &after.next_message_id));
+    let inbox = |caller: &crate::MountedSifsService| {
+        caller
+            .transport
+            .response_inbox
+            .as_ref()
+            .unwrap()
+            .inbox_identity_for_test()
+    };
+    assert_ne!(inbox(&before), inbox(&after));
+}
+
+#[test]
 fn response_transport_registration_rollback_removes_only_new_aliases() {
     let (delivery, mut transport) = fixture();
     transport

@@ -323,16 +323,57 @@ impl DaemonDfsControlPlaneKvClient {
         minimum: KvRevision,
         read: impl std::future::Future<Output = Result<Vec<KvEntry>, KvError>> + Send,
     ) -> Result<Vec<KvEntry>, KvError> {
+        self.shard_read_at_least(
+            authority,
+            minimum,
+            |snapshot| snapshot.entries(prefix).map(|entries| entries.to_vec()),
+            read,
+        )
+        .await
+    }
+
+    #[tracing::instrument(level = "trace", target = "sinomo.perf", name = "dfs.control_plane.shard_exact",
+        skip_all, fields(stage = "dfs.control_plane.shard_exact", key, minimum = minimum.0,
+                         source = tracing::field::Empty))]
+    pub(super) async fn shard_entry_at_least(
+        &self,
+        authority: &Arc<DaemonDfsMetadataAuthorityGeneration>,
+        key: &str,
+        minimum: KvRevision,
+    ) -> Result<Option<KvEntry>, KvError> {
+        let read = async {
+            let keys = [key.to_owned()];
+            let read = self.fetch_authoritative_entries_async(keys.to_vec()).await?;
+            Ok(Self::checked_exact_set(&keys, read)?.pop().flatten())
+        };
+        self.shard_read_at_least(
+            authority,
+            minimum,
+            |snapshot| snapshot.entry(key).map(|entry| entry.cloned()),
+            read,
+        )
+        .await
+    }
+
+    /// A publication must still cover the client's floor when selected. An
+    /// uncovered scope or a failed publication leaves the same ReadIndex in flight.
+    async fn shard_read_at_least<T>(
+        &self,
+        authority: &Arc<DaemonDfsMetadataAuthorityGeneration>,
+        minimum: KvRevision,
+        project: impl FnOnce(&sinomo_dfs::DfsConfigurationSnapshot) -> Option<T>,
+        read: impl std::future::Future<Output = Result<T, KvError>>,
+    ) -> Result<T, KvError> {
         tokio::pin!(read);
         let publication = authority.ready_configuration_snapshot_at_least_async(minimum);
         tokio::select! {
             biased;
             Ok(snapshot) = publication => {
                 if snapshot.revision().is_some_and(|r| r >= self.observed_revision())
-                    && let Some(entries) = snapshot.entries(prefix)
+                    && let Some(value) = project(&snapshot)
                 {
                     tracing::Span::current().record("source", "publication");
-                    return Ok(entries.to_vec());
+                    return Ok(value);
                 }
             }
             result = &mut read => {
@@ -948,16 +989,29 @@ impl sinomo_dfs::DfsControlPlaneKvClient for DaemonDfsControlPlaneKvClient {
     }
 
     fn get(&self, key: &str) -> Result<Option<KvEntry>, KvError> {
-        let keys = [key.to_string()];
-        let value = match self.covering_snapshot(key)? {
-            Some(snapshot) => Self::published_entries(&snapshot, &keys),
-            None => Self::checked_exact_set(&keys, self.fetch_authoritative_entries(&keys)?)?,
+        let value = match (
+            self.covering_snapshot(key)?,
+            &self.retained_metadata_authority,
+        ) {
+            (Some(snapshot), _) => snapshot.entry(key).flatten().cloned(),
+            (None, Some(authority)) if crate::dfs_metadata_shard_config_key_is_exact(key) => {
+                let minimum = self.observed_revision();
+                block_on_dfs_cluster_future(&self.runtime, async {
+                    Ok(self.shard_entry_at_least(authority, key, minimum).await)
+                })??
+            }
+            (None, _) => {
+                let keys = [key.to_owned()];
+                Self::checked_exact_set(&keys, self.fetch_authoritative_entries(&keys)?)?
+                    .pop()
+                    .flatten()
+            }
         };
         #[cfg(any(test, feature = "test-support"))]
         if let Some(error) = self.injected_operation_floor_read_error(key) {
             return Err(error);
         }
-        Ok(value.into_iter().next().flatten())
+        Ok(value)
     }
 
     fn get_consistent(&self, keys: &[String]) -> Result<Vec<Option<KvEntry>>, KvError> {
