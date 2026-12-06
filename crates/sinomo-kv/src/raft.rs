@@ -5073,6 +5073,10 @@ pub trait ClusterKvRaftQuorumCommitHost: ClusterKvRaftCommandStorage {
         state: &ClusterBootstrapState,
     ) -> Result<Vec<Self::Target>, Self::Error>;
 
+    /// Report the voters that covered this entry after durable apply and release
+    /// of the commit sequence. The observation can wake work awaiting progress.
+    fn observe_voter_commit(&self, _term: u64, _index: u64, _voters: &BTreeSet<NodeId>) {}
+
     fn target_node_id<'a>(&self, target: &'a Self::Target) -> &'a NodeId;
 
     fn target_description(&self, target: &Self::Target) -> String {
@@ -5323,6 +5327,10 @@ pub trait ClusterKvRaftQuorumCommitAsyncHost: Send {
         &'a mut self,
         state: &'a ClusterBootstrapState,
     ) -> ClusterKvRaftQuorumFuture<'a, Vec<Self::Target>, Self::Error>;
+
+    /// Report the voters that covered this entry after durable apply and release
+    /// of the commit sequence. The observation can wake work awaiting progress.
+    fn observe_voter_commit(&self, _term: u64, _index: u64, _voters: &BTreeSet<NodeId>) {}
 
     fn target_node_id<'a>(&self, target: &'a Self::Target) -> &'a NodeId;
 
@@ -6025,6 +6033,7 @@ where
     // the resident node, operation guard, or global proposal queue locked
     // across fanout transport work.
     drop(commit_sequence_lock.take());
+    host.observe_voter_commit(entry.term, entry.index, &voter_acks.node_ids);
     let publication_failure =
         match host.publish_cluster_raft_post_commit_observations(Some(&commit)) {
             Ok(()) => None,
@@ -6812,6 +6821,7 @@ where
     // of the resident operation guard, and must not cause head-of-line
     // blocking for the next proposal.
     drop(commit_sequence_lock.take());
+    host.observe_voter_commit(entry.term, entry.index, &voter_acks.node_ids);
     let publication_failure = match host
         .publish_cluster_raft_post_commit_observations_async(Some(&commit))
         .await

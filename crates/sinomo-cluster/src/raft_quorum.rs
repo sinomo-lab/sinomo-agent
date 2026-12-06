@@ -3123,6 +3123,12 @@ where
         remote_voter_node_targets(self.paths, state)
     }
 
+    fn observe_voter_commit(&self, term: u64, index: u64, voters: &BTreeSet<NodeId>) {
+        if voters.len() > 1 {
+            cluster_kv_node_lifecycle(self.paths).voters_committed(term, index, voters);
+        }
+    }
+
     fn target_node_id<'a>(&self, target: &'a Self::Target) -> &'a NodeId {
         target
     }
@@ -4131,6 +4137,12 @@ where
         })
     }
 
+    fn observe_voter_commit(&self, term: u64, index: u64, voters: &BTreeSet<NodeId>) {
+        if voters.len() > 1 {
+            cluster_kv_node_lifecycle(self.paths).voters_committed(term, index, voters);
+        }
+    }
+
     fn target_node_id<'a>(&self, target: &'a Self::Target) -> &'a NodeId {
         target
     }
@@ -4740,6 +4752,7 @@ struct ClusterKvNodeLifecycle {
     notify: tokio::sync::Notify,
     peer_progress: std::sync::atomic::AtomicU64,
     progressed: tokio::sync::Notify,
+    voter_appends: OnceLock<tokio::sync::broadcast::Sender<Arc<VoterCommit>>>,
     #[cfg(any(test, feature = "test-support"))]
     resend_fallback_held: std::sync::atomic::AtomicBool,
 }
@@ -4804,6 +4817,86 @@ pub fn mark_cluster_kv_node_stopping(paths: &ClusterPaths) {
 /// wave it rejected can now be acknowledged, so every paced wait ends now.
 pub(crate) fn signal_cluster_raft_peer_progress(paths: &ClusterPaths) {
     cluster_kv_node_lifecycle(paths).advance_peer_progress();
+}
+
+/// A scheduling hint from ordinary replication. Only a new ReadIndex wave
+/// can count a voter's acknowledgement toward a read.
+#[derive(Clone, Debug)]
+struct VoterCommit {
+    voters: BTreeSet<NodeId>,
+    term: u64,
+    index: u64,
+    observed: Instant,
+}
+
+impl ClusterKvNodeLifecycle {
+    fn voters_committed(&self, term: u64, index: u64, voters: &BTreeSet<NodeId>) {
+        let Some(appends) = self.voter_appends.get() else {
+            return;
+        };
+        if appends.receiver_count() == 0 {
+            return;
+        }
+        // The synchronous wait checks the channel under the same mutex before
+        // sleeping. Async waiters register directly with the channel.
+        let _guard = self
+            .stopping
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = appends.send(Arc::new(VoterCommit {
+            voters: voters.clone(),
+            term,
+            index,
+            observed: Instant::now(),
+        }));
+        self.changed.notify_all();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DeclinedReadIndex {
+    term: u64,
+    index: u64,
+    since: Instant,
+    voters: Vec<NodeId>,
+}
+
+impl DeclinedReadIndex {
+    fn new(term: u64, index: u64) -> Self {
+        Self {
+            term,
+            index,
+            since: Instant::now(),
+            voters: Vec::new(),
+        }
+    }
+
+    fn observe(
+        &mut self,
+        target: &NodeId,
+        result: &ClusterRaftAppendResponse,
+        voters: &BTreeSet<NodeId>,
+        local: &NodeId,
+    ) {
+        if !result.accepted
+            && !result.append.success
+            && result.append.term == self.term
+            && target != local
+            && voters.contains(target)
+        {
+            self.voters.push(target.clone());
+        }
+    }
+
+    fn matches(&self, append: &VoterCommit) -> bool {
+        append.term == self.term
+            && append.index >= self.index
+            && append.observed >= self.since
+            && self
+                .voters
+                .iter()
+                .any(|voter| append.voters.contains(voter))
+    }
 }
 
 /// Holds every paced ReadIndex re-send of this node to its caller's deadline,
@@ -4885,11 +4978,18 @@ pub(crate) async fn until_cluster_kv_node_stops<T>(
 /// cancelled caller drops the wait with its future. It also ends early, to
 /// re-send at once, when a known-behind peer was caught up after the timer
 /// was created or last woke: that event, not the interval, is what lets a
-/// voter that rejected the wave acknowledge the next one.
+/// voter that rejected the wave acknowledge the next one. A successful
+/// ordinary append covering the anchor on a declining voter also wakes the
+/// wait. Each new wave captures its own term, membership and applied floor.
 pub(crate) struct ReadIndexResendTimer {
     next: Duration,
+    // A progress-triggered wave can run between two fallback ticks. If it
+    // is also refused, keep the tick that was already scheduled.
+    fallback: Option<Instant>,
     lifecycle: Arc<ClusterKvNodeLifecycle>,
     seen_peer_progress: u64,
+    appends: tokio::sync::broadcast::Receiver<Arc<VoterCommit>>,
+    declined: Option<DeclinedReadIndex>,
 }
 
 impl ReadIndexResendTimer {
@@ -4897,12 +4997,44 @@ impl ReadIndexResendTimer {
         let lifecycle = cluster_kv_node_lifecycle(paths);
         Self {
             next: READ_INDEX_RESEND_FIRST,
+            fallback: None,
+            // Only the most recent progress hints matter. Eviction can cost
+            // an early wake; the original timer always remains available.
+            appends: lifecycle
+                .voter_appends
+                .get_or_init(|| tokio::sync::broadcast::channel(32).0)
+                .subscribe(),
+            declined: None,
             seen_peer_progress: lifecycle.peer_progress(),
             lifecycle,
         }
     }
 
+    pub(crate) fn read_or_retry<T>(
+        &mut self,
+        attempt: ClusterRaftReadIndexAttempt<T>,
+    ) -> Result<Option<sinomo_kv::KvAuthoritativeRead<T>>, NetworkError> {
+        match attempt {
+            ClusterRaftReadIndexAttempt::Confirmed(read) => Ok(Some(read)),
+            ClusterRaftReadIndexAttempt::NeedsBarrier(fence) => {
+                self.declined = fence.declined;
+                Ok(None)
+            }
+            ClusterRaftReadIndexAttempt::NotLeader => Err(NetworkError::ClusterReadOnly {
+                detail: "local node lost verified Raft leadership before ReadIndex preparation"
+                    .into(),
+            }),
+            ClusterRaftReadIndexAttempt::ForwardOnly(reason) => Err(reason.into_error()),
+            ClusterRaftReadIndexAttempt::LocalAdmissionBusy => Err(NetworkError::ClusterReadOnly {
+                detail: "local Raft admission was busy before ReadIndex preparation".into(),
+            }),
+        }
+    }
+
     fn next_wake_before(&mut self, deadline: Instant) -> Instant {
+        if let Some(wake) = self.fallback.take() {
+            return wake.min(deadline);
+        }
         #[cfg(any(test, feature = "test-support"))]
         if self
             .lifecycle
@@ -4949,7 +5081,25 @@ impl ReadIndexResendTimer {
         if self.take_peer_progress() {
             return Ok(());
         }
+        let voter_progress = async {
+            use tokio::sync::broadcast::error::RecvError;
+            let Some(declined) = &self.declined else {
+                return std::future::pending::<()>().await;
+            };
+            loop {
+                match self.appends.recv().await {
+                    Ok(append) if declined.matches(&append) => return,
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return std::future::pending().await,
+                }
+            }
+        };
         tokio::select! {
+            () = voter_progress => {
+                self.fallback = (Instant::now() < wake).then_some(wake);
+                metrics::counter!("sinomo.kv.read_index.append_wakes").increment(1);
+                Ok(())
+            },
             () = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => Ok(()),
             () = stopping => Err(cluster_kv_node_stopping_error()),
             () = progressed => {
@@ -4975,6 +5125,20 @@ impl ReadIndexResendTimer {
             // the wait below cannot miss it.
             if self.take_peer_progress() {
                 return Ok(());
+            }
+            if let Some(declined) = &self.declined {
+                use tokio::sync::broadcast::error::TryRecvError;
+                loop {
+                    match self.appends.try_recv() {
+                        Ok(append) if declined.matches(&append) => {
+                            self.fallback = (Instant::now() < wake).then_some(wake);
+                            metrics::counter!("sinomo.kv.read_index.append_wakes").increment(1);
+                            return Ok(());
+                        }
+                        Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                        Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                    }
+                }
             }
             let remaining = wake.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -5045,7 +5209,7 @@ where
                 });
             }
             // Voters did not acknowledge this wave; re-send it on the timer.
-            ClusterRaftReadIndexAttempt::NeedsBarrier(_) => {}
+            ClusterRaftReadIndexAttempt::NeedsBarrier(fence) => resend.declined = fence.declined,
             ClusterRaftReadIndexAttempt::NotLeader => {
                 return Err(NetworkError::ClusterReadOnly {
                     detail: "local node lost Raft leadership while repairing a legacy full-view commit response"
@@ -6095,6 +6259,7 @@ where
             seal();
         }
         let network_budget = remaining_read_index_budget(deadline, "quorum probe")?;
+        let mut declined = DeclinedReadIndex::new(read_state.current_term, read_state.commit_index);
         let outcomes = tokio::time::timeout(
             network_budget,
             host.send_raft_appends_to_quorum_async(paths, state, attempts, required_remote_acks),
@@ -6134,6 +6299,12 @@ where
                     );
                 }
                 Ok(response) => {
+                    declined.observe(
+                        &target,
+                        &response,
+                        &fence.confirmed_voters,
+                        &state.local_node_id,
+                    );
                     if response.append.term > read_state.current_term {
                         higher_term = Some(
                             higher_term
@@ -6175,10 +6346,11 @@ where
         if observe_cluster_raft_read_index_probe_gaps(paths, &probe_gaps) {
             host.catch_up_cluster_raft_peers(paths, state, probe_gaps);
         }
-    }
-
-    if voter_acks < quorum_size {
-        return Ok(ReadIndexQuorumOutcome::NeedsBarrier(fence.clone()));
+        if voter_acks < quorum_size {
+            let mut fence = fence.clone();
+            fence.declined = (!declined.voters.is_empty()).then_some(declined);
+            return Ok(ReadIndexQuorumOutcome::NeedsBarrier(fence));
+        }
     }
 
     // Single-voter reads have no remote dispatch edge. Close the wave before
@@ -6201,6 +6373,7 @@ where
 #[derive(Clone, Debug)]
 pub(crate) struct ClusterRaftReadIndexAuthorityFence {
     pub(crate) read_state: sinomo_kv::ClusterKvRaftReadIndexState,
+    declined: Option<DeclinedReadIndex>,
     pub(crate) config_fence: Option<sinomo_kv::KvEntry>,
     pub(crate) pending_current_term_barrier: Option<sinomo_kv::KvLogEntry>,
     pub(crate) confirmed_voters: BTreeSet<NodeId>,
@@ -6880,6 +7053,7 @@ fn prepare_cluster_raft_read_index_from_projection(
         };
     let mut fence = ClusterRaftReadIndexAuthorityFence {
         read_state,
+        declined: None,
         config_fence,
         pending_current_term_barrier: None,
         confirmed_voters,
@@ -7227,11 +7401,12 @@ where
         }
     };
     adopt_cluster_raft_read_index_state(state, &fence.confirmed_state, &fence)?;
-    let retry_fence = fence.clone();
+    let mut retry_fence = fence.clone();
     let ClusterRaftReadIndexAuthorityFence {
         read_state,
         config_fence,
         pending_current_term_barrier: _,
+        declined: _,
         confirmed_voters,
         confirmed_state,
         unresolved_local_node_id,
@@ -7248,9 +7423,13 @@ where
         .collect::<Vec<_>>();
     let remaining = remaining_read_index_budget(deadline, "synchronous quorum probe")?;
     let timeout = append_options.routed_node_append_attempt_timeout(remaining);
+    let mut declined = DeclinedReadIndex::new(read_state.current_term, read_state.commit_index);
     let outcomes = send_probe(state, targets, &request, timeout, required_remote_acks)?;
     let mut observed_gaps = Vec::new();
     for (target, outcome) in outcomes {
+        if let Ok(response) = &outcome {
+            declined.observe(&target, response, &confirmed_voters, &state.local_node_id);
+        }
         if let Ok(response) = &outcome
             && cluster_raft_read_index_probe_shows_gap(
                 response,
@@ -7302,6 +7481,7 @@ where
         probe_gaps.extend(observed_gaps);
     }
     if voter_acks < quorum_size {
+        retry_fence.declined = (!declined.voters.is_empty()).then_some(declined);
         return Ok(ClusterRaftReadIndexAttempt::NeedsBarrier(retry_fence));
     }
 
@@ -7618,6 +7798,7 @@ where
         read_state,
         config_fence,
         pending_current_term_barrier: _,
+        declined: _,
         confirmed_voters,
         confirmed_state,
         unresolved_local_node_id,
@@ -7710,7 +7891,7 @@ where
     T: Send + 'static,
     F: FnOnce(&mut dyn LocalClusterRaftReadProjection) -> Result<T, NetworkError> + Send + 'static,
 {
-    read_cluster_raft_with_read_index_async_with_projection_policy(
+    let attempt = read_cluster_raft_with_read_index_attempt_async_with_projection_policy(
         runtime,
         paths,
         state,
@@ -7720,47 +7901,8 @@ where
         read_value,
         host,
     )
-    .await
-}
-
-pub(crate) async fn read_cluster_raft_with_read_index_async_with_projection_policy<H, T, F>(
-    runtime: &tokio::runtime::Handle,
-    paths: &ClusterPaths,
-    state: &mut ClusterBootstrapState,
-    timeout: Duration,
-    append_options: ClusterRaftAppendReplicationOptions,
-    projection_policy: ClusterRaftReadProjectionPolicy,
-    read_value: F,
-    host: &mut H,
-) -> Result<Option<sinomo_kv::KvAuthoritativeRead<T>>, NetworkError>
-where
-    H: ClusterRaftQuorumAsyncHost,
-    T: Send + 'static,
-    F: FnOnce(&mut dyn LocalClusterRaftReadProjection) -> Result<T, NetworkError> + Send + 'static,
-{
-    match read_cluster_raft_with_read_index_attempt_async_with_projection_policy(
-        runtime,
-        paths,
-        state,
-        timeout,
-        append_options,
-        projection_policy,
-        read_value,
-        host,
-    )
-    .await?
-    {
-        ClusterRaftReadIndexAttempt::Confirmed(read) => Ok(Some(read)),
-        ClusterRaftReadIndexAttempt::NeedsBarrier(_) => Ok(None),
-        ClusterRaftReadIndexAttempt::NotLeader => Err(NetworkError::ClusterReadOnly {
-            detail: "local node lost verified Raft leadership before ReadIndex preparation"
-                .to_string(),
-        }),
-        ClusterRaftReadIndexAttempt::ForwardOnly(reason) => Err(reason.into_error()),
-        ClusterRaftReadIndexAttempt::LocalAdmissionBusy => Err(NetworkError::ClusterReadOnly {
-            detail: "local Raft admission was busy before ReadIndex preparation".to_string(),
-        }),
-    }
+    .await?;
+    ReadIndexResendTimer::new(paths).read_or_retry(attempt)
 }
 
 #[cfg(test)]
@@ -7908,6 +8050,53 @@ mod read_index_tests {
             .await
             .expect("a started node paces its re-send");
         assert!(started.elapsed() >= READ_INDEX_RESEND_FIRST);
+    }
+
+    #[tokio::test]
+    async fn read_index_resend_filters_append_hints_for_the_declined_wave() {
+        let (_root, paths) = resend_lifecycle_paths("read-index-voter-progress");
+        let voter = NodeId::from_legacy_named("declining-voter").unwrap();
+        let other = NodeId::from_legacy_named("different-voter").unwrap();
+        let mut timer = ReadIndexResendTimer::new(&paths);
+        hold_cluster_kv_read_index_resend_fallback_for_test(&paths, true);
+        let lifecycle = Arc::clone(&timer.lifecycle);
+        let voters = BTreeSet::from([voter.clone()]);
+        lifecycle.voters_committed(3, 10, &voters);
+        let mut declined = DeclinedReadIndex::new(3, 10);
+        declined.voters.push(voter.clone());
+        timer.declined = Some(declined);
+        lifecycle.voters_committed(3, 11, &BTreeSet::from([other]));
+        lifecycle.voters_committed(2, 11, &voters);
+        lifecycle.voters_committed(3, 9, &voters);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut blocking = ReadIndexResendTimer::new(&paths);
+        blocking.declined = timer.declined.clone();
+        {
+            let mut waiting = std::pin::pin!(timer.wait_before(deadline));
+            tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("unrelated or old progress woke the read"),
+                () = std::future::ready(()) => {}
+            }
+            lifecycle.voters_committed(3, 11, &voters);
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // Disabling the test hold exposes the normal timer. If the new wave
+        // is declined, both callers still have the original fallback tick.
+        hold_cluster_kv_read_index_resend_fallback_for_test(&paths, false);
+        assert_eq!(timer.next_wake_before(deadline), deadline);
+        // The blocking caller also consumes a matching ACK delivered before
+        // it starts sleeping.
+        let started = Instant::now();
+        blocking.wait_before_blocking(deadline).unwrap();
+        let original_tick = blocking
+            .fallback
+            .expect("matching commit retained the fallback");
+        assert!(original_tick >= started + READ_INDEX_RESEND_FIRST);
+        assert_eq!(blocking.next_wake_before(deadline), original_tick);
     }
 
     fn expired_supervised_test_timeout() -> NetworkError {

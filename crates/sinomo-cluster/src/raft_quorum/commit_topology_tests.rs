@@ -282,6 +282,7 @@ fn read_index_adoption_does_not_resurrect_removed_learner_from_bootstrap() {
     let read_state = storage.read_index_state().unwrap();
     confirmed.kv_revision = read_state.revision.0;
     let fence = ClusterRaftReadIndexAuthorityFence {
+        declined: None,
         read_state,
         config_fence: storage
             .read_index_entry(&sinomo_kv::cluster_kv_raft_config_key())
