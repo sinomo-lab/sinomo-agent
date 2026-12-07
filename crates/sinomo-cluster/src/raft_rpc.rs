@@ -400,7 +400,11 @@ fn handle_cluster_raft_read_index_probe_request(
     let outcome = paths
         .kv_paths()
         .raft_store()
-        .read_index_probe(&local_state.local_node_id, &request.append)
+        .read_index_probe_at_config(
+            &local_state.local_node_id,
+            &request.append,
+            request.read_index_config_revision,
+        )
         .map_err(kv_err)?;
     let resident_cold = matches!(outcome, ClusterKvRaftReadIndexProbeOutcome::Cold);
     let (metadata, append, detail, read_index_gap) = match outcome {
@@ -464,7 +468,12 @@ fn handle_cluster_raft_read_index_probe_request(
             )
         }
         ClusterKvRaftReadIndexProbeOutcome::Responded { response, metadata } => {
-            let detail = if response.success {
+            let deferred = response.success
+                && request.read_index_config_revision.is_some()
+                && response.match_index < request.append.prev_log_index;
+            let detail = if deferred {
+                "Raft ReadIndex acknowledged before ordinary commit apply"
+            } else if response.success {
                 "Raft ReadIndex probe acknowledged from resident state"
             } else {
                 "Raft ReadIndex probe rejected by resident state"
@@ -472,8 +481,12 @@ fn handle_cluster_raft_read_index_probe_request(
             // The idle resident recorded this leader for the probe's term and
             // its log does not hold the anchor. A lower-term probe is answered
             // with the higher term instead and names no gap.
-            let read_index_gap = (!response.success && response.term == request.append.term)
-                .then_some(ClusterRaftReadIndexProbeGap::LogGap);
+            let read_index_gap = if deferred {
+                Some(ClusterRaftReadIndexProbeGap::CommitBehind)
+            } else {
+                (!response.success && response.term == request.append.term)
+                    .then_some(ClusterRaftReadIndexProbeGap::LogGap)
+            };
             (metadata, response, detail, read_index_gap)
         }
     };
@@ -495,6 +508,16 @@ fn handle_cluster_raft_read_index_probe_request(
                 request.append.leader_id
             ),
         )));
+    }
+    if read_index_gap == Some(ClusterRaftReadIndexProbeGap::CommitBehind) {
+        if !sinomo_kv::cluster_kv_raft_node_is_voter(&projected_state, &local_state.local_node_id) {
+            return Ok(Some(marked_read_index_probe_rejection(
+                projected_state,
+                metadata.observed_term,
+                "local node is not a voter in the committed ReadIndex configuration",
+            )));
+        }
+        metrics::counter!("sinomo.kv.read_index.deferred_commit_acks").increment(1);
     }
     let mut response = marked_read_index_probe_response(projected_state, append, detail);
     response.read_index_gap = read_index_gap;

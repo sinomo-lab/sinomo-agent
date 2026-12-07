@@ -1582,6 +1582,11 @@ impl ClusterKvRaftResidentReadProjection<'_> {
                 leader_commit: commit_index,
             },
             read_index_probe: true,
+            read_index_config_revision: self
+                .node
+                .store
+                .get(&cluster_kv_raft_config_key())
+                .map(|entry| entry.modify_revision),
         })
     }
 
@@ -1783,6 +1788,7 @@ fn read_resident_raft_read_index_probe(
     paths: &KvWalPaths,
     node_id: &NodeId,
     request: &RaftAppendEntriesRequest,
+    config_revision: Option<KvRevision>,
 ) -> Result<ClusterKvRaftReadIndexProbeOutcome, KvError> {
     if request.writer_protocol == crate::RaftWriterProtocol::Legacy {
         paths
@@ -1862,7 +1868,10 @@ fn read_resident_raft_read_index_probe(
         }
         Err(error) => return Err(error),
     };
-    let Some(response) = resident.node.read_only_append_entries_response(request) else {
+    let Some(response) = resident.node.read_only_heartbeat_response(
+        request,
+        config_revision.filter(|_| resident.wal_synced_in_process),
+    ) else {
         return Ok(ClusterKvRaftReadIndexProbeOutcome::NeedsAppend);
     };
     let metadata = read_index_probe_metadata_from_node(&resident.node)?;
@@ -7949,6 +7958,10 @@ fn build_cluster_raft_read_index_heartbeat_from_open_node(
             leader_commit: commit_index,
         },
         read_index_probe: true,
+        read_index_config_revision: node
+            .store()
+            .get(&cluster_kv_raft_config_key())
+            .map(|entry| entry.modify_revision),
     })
 }
 
@@ -8426,7 +8439,23 @@ impl ClusterKvRaftStore {
         node_id: &NodeId,
         request: &RaftAppendEntriesRequest,
     ) -> Result<ClusterKvRaftReadIndexProbeOutcome, KvError> {
-        read_resident_raft_read_index_probe(&self.wal_paths(node_id), node_id, request)
+        self.read_index_probe_at_config(node_id, request, None)
+    }
+
+    /// Checks a fresh marked heartbeat against the resident Raft state.
+    /// Only peers agreeing on a committed configuration may defer data apply.
+    pub fn read_index_probe_at_config(
+        &self,
+        node_id: &NodeId,
+        request: &RaftAppendEntriesRequest,
+        config_revision: Option<KvRevision>,
+    ) -> Result<ClusterKvRaftReadIndexProbeOutcome, KvError> {
+        read_resident_raft_read_index_probe(
+            &self.wal_paths(node_id),
+            node_id,
+            request,
+            config_revision,
+        )
     }
 
     /// Compatibility guard: opening succeeds only without a pending suffix.
@@ -8536,6 +8565,7 @@ impl ClusterKvRaftStore {
             snapshot: request.snapshot,
             append: request.append,
             read_index_probe: false,
+            read_index_config_revision: None,
         })
     }
 
@@ -10898,6 +10928,7 @@ where
                 snapshot: request.snapshot,
                 append: request.append,
                 read_index_probe: false,
+                read_index_config_revision: None,
             })
         })();
         // The request owns its snapshot/tail bytes. No storage or resident-node
@@ -12586,6 +12617,10 @@ impl DurableRaftKvNode {
             self.apply_persisted_commit(entries, commit_index, "append_entries")?;
             metric.succeed();
         }
+        // An empty append does not sync the WAL. A cold-restored suffix
+        // becomes eligible for a read-only vote after a real WAL flush.
+        self.wal_synced_in_process |=
+            preparation.response.success && !preparation.appended_entries.is_empty();
         self.record_live_metrics();
         self.finish_resident_mutation(retain_resident);
         Ok(preparation.response)

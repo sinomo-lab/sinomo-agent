@@ -360,6 +360,7 @@ mod tests {
             },
             snapshot: None,
             read_index_probe: false,
+            read_index_config_revision: None,
         };
         (root, paths, target, request)
     }

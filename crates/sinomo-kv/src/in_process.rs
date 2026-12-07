@@ -2945,6 +2945,27 @@ impl KvTxnResponseIndex {
     }
 }
 
+fn read_index_can_defer_command(command: &KvCommand, config_key: &str) -> bool {
+    let data_op = |op: &KvOp| {
+        let (KvOp::Put { key, .. } | KvOp::Delete { key }) = op else {
+            return false;
+        };
+        key != config_key
+            && !key.starts_with("/cluster/members/")
+            && !key.starts_with("/cluster/endpoints/")
+            && !key.starts_with("/cluster/policy/")
+            && key != crate::VAULT_WRITER_FLOOR_KEY
+    };
+    match command {
+        KvCommand::Barrier => false,
+        KvCommand::Op(op) => data_op(op),
+        KvCommand::Txn(txn) => {
+            !crate::writer_protocol::requests_writer_floor(command)
+                && txn.success.iter().chain(&txn.failure).all(data_op)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ReplicatedKvNode {
     pub(crate) store: InProcessKvStore,
@@ -3045,6 +3066,14 @@ impl ReplicatedKvNode {
         &self,
         request: &RaftAppendEntriesRequest,
     ) -> Option<RaftAppendEntriesResponse> {
+        self.read_only_heartbeat_response(request, None)
+    }
+
+    pub(crate) fn read_only_heartbeat_response(
+        &self,
+        request: &RaftAppendEntriesRequest,
+        config_revision: Option<KvRevision>,
+    ) -> Option<RaftAppendEntriesResponse> {
         if self
             .hard_state
             .check_writer_protocol(request.writer_protocol)
@@ -3073,14 +3102,56 @@ impl ReplicatedKvNode {
             });
         }
 
-        if request.leader_commit > self.hard_state.commit_index {
-            return None;
-        }
+        let match_index = if request.leader_commit > self.hard_state.commit_index {
+            if !self.can_defer_read_index_apply(request, config_revision) {
+                return None;
+            }
+            // A deferred read vote confirms leadership without crediting the
+            // unapplied suffix as ordinary replication progress.
+            self.hard_state.commit_index
+        } else {
+            request.prev_log_index
+        };
 
         Some(RaftAppendEntriesResponse {
             term: self.hard_state.current_term,
             success: true,
-            match_index: request.prev_log_index,
+            match_index,
+        })
+    }
+
+    fn can_defer_read_index_apply(
+        &self,
+        request: &RaftAppendEntriesRequest,
+        config_revision: Option<KvRevision>,
+    ) -> bool {
+        let Some(revision) = config_revision else {
+            return false;
+        };
+        let config_key = cluster_kv_raft_config_key();
+        let gap = request.leader_commit.saturating_sub(self.applied_index);
+        if self.applied_index != self.hard_state.commit_index
+            || request.leader_commit != request.prev_log_index
+            || request.prev_log_term != request.term
+            || gap == 0
+            || gap > CLUSTER_KV_GROUP_COMMIT_MAX_ENTRIES as u64
+            || self
+                .store
+                .get(&config_key)
+                .map(|entry| entry.modify_revision)
+                != Some(revision)
+        {
+            return false;
+        }
+        // The anchor already matched under resident ownership. Check only the
+        // bounded unapplied suffix; controls and identity changes retain the
+        // normal durable AppendEntries path even if the sender supplied a
+        // stale configuration revision.
+        (self.applied_index + 1..=request.leader_commit).all(|index| {
+            self.log_entry_at(index).is_some_and(|entry| {
+                entry.term == request.term
+                    && read_index_can_defer_command(&entry.command, &config_key)
+            })
         })
     }
 

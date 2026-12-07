@@ -989,6 +989,12 @@ pub struct ClusterRaftAppendRequest {
         skip_serializing_if = "cluster_raft_read_index_probe_is_false"
     )]
     pub read_index_probe: bool,
+    /// Opts a marked read into confirming leadership from a matching durable
+    /// log prefix before ordinary replication applies it. This is the
+    /// modify-revision of the leader's committed Raft configuration entry.
+    /// An absent field preserves the original marked AppendEntries behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_index_config_revision: Option<KvRevision>,
 }
 
 fn cluster_raft_read_index_probe_is_false(value: &bool) -> bool {
@@ -1001,8 +1007,9 @@ pub struct ClusterRaftAppendResponse {
     pub detail: String,
     pub state: ClusterBootstrapState,
     pub append: RaftAppendEntriesResponse,
-    /// Set only on a rejected marked ReadIndex probe that shows the follower
-    /// cannot acknowledge any later probe until the leader sends it an append.
+    /// Replication work observed by a marked ReadIndex probe. LogGap and
+    /// ResidentCold accompany rejections; CommitBehind accompanies a fresh
+    /// read acknowledgement and leaves commit propagation to ordinary append.
     ///
     /// A receiver that predates the field omits it and a leader that predates
     /// it ignores it; a reason this leader does not know decodes as
@@ -1011,10 +1018,9 @@ pub struct ClusterRaftAppendResponse {
     pub read_index_gap: Option<ClusterRaftReadIndexProbeGap>,
 }
 
-/// Why a follower rejected a marked ReadIndex probe in a way only an append
-/// from the leader resolves. The rejection is never an acknowledgement; it is
-/// the observed append gap that starts the leader's targeted recovery of this
-/// peer.
+/// Replication work for the leader's target-specific catch-up worker. A
+/// rejected probe can identify a missing anchor or cold resident; a successful
+/// deferred vote can identify a commit watermark still to propagate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ClusterRaftReadIndexProbeGap {
     /// The follower's log does not hold the probe's anchor entry at the
@@ -1024,10 +1030,12 @@ pub enum ClusterRaftReadIndexProbeGap {
     /// The probe stays a fast, non-durable rejection; the leader's ordinary
     /// append loads the node.
     ResidentCold,
+    /// The anchor exists in the durable log, but ordinary data through that
+    /// anchor has yet to be applied. The response can confirm this read only.
+    CommitBehind,
     /// A reason from a newer follower that this node does not know. Only
-    /// decoding produces it; nothing sends it. The leader treats it as an
-    /// untyped rejection: no recovery starts and the wave is re-sent on its
-    /// paced fallback.
+    /// decoding produces it; nothing sends it. An unknown hint never starts
+    /// recovery or changes whether the response acknowledges the read.
     #[serde(other)]
     Unrecognized,
 }

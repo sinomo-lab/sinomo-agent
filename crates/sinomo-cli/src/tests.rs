@@ -12125,6 +12125,7 @@ fn network_raft_handlers_reject_mismatched_authenticated_peer() {
         state: forged_state.clone(),
         snapshot: None,
         read_index_probe: false,
+        read_index_config_revision: None,
         append: sinomo_runtime::kv::RaftAppendEntriesRequest {
             writer_protocol: Default::default(),
             term: 1,

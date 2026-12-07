@@ -1772,6 +1772,7 @@ mod tests {
             },
             snapshot: None,
             read_index_probe: false,
+            read_index_config_revision: None,
         };
         let append_payload =
             cluster_raft_append_rpc_payload(&append_request).expect("append payload");
@@ -1817,6 +1818,43 @@ mod tests {
             decode_cluster_raft_append_rpc_response_body(&append_response_payload.body)
                 .expect("append response body"),
             append_response
+        );
+        #[derive(Serialize, Deserialize)]
+        struct PreviousMarkedProbe {
+            state: ClusterBootstrapState,
+            append: RaftAppendEntriesRequest,
+            #[serde(default)]
+            snapshot: Option<RaftSnapshot>,
+            read_index_probe: bool,
+        }
+        let mut configured = append_request.clone();
+        configured.read_index_probe = true;
+        configured.read_index_config_revision = Some(KvRevision(7));
+        let new_wire = encode_cluster_kv_rpc_body(&configured).unwrap();
+        assert_eq!(
+            decode_cluster_raft_append_rpc_request_body(&new_wire).unwrap(),
+            configured
+        );
+        let previous: PreviousMarkedProbe = decode_cluster_kv_rpc_body(&new_wire).unwrap();
+        assert!(previous.read_index_probe);
+        assert_eq!(previous.append, configured.append);
+        let old_wire = encode_cluster_kv_rpc_body(&previous).unwrap();
+        assert_eq!(
+            decode_cluster_raft_append_rpc_request_body(&old_wire)
+                .unwrap()
+                .read_index_config_revision,
+            None
+        );
+        let mut confirmed = append_response.clone();
+        confirmed.read_index_gap = Some(ClusterRaftReadIndexProbeGap::CommitBehind);
+        assert_eq!(
+            decode_cluster_raft_append_rpc_response_body(
+                &cluster_raft_append_response_rpc_payload(&confirmed)
+                    .unwrap()
+                    .body
+            )
+            .unwrap(),
+            confirmed
         );
         // A typed probe gap round-trips, a receiver that predates the field
         // sends a response a new leader reads as untyped, and a leader that
@@ -2878,6 +2916,7 @@ mod tests {
             append,
             snapshot: None,
             read_index_probe: false,
+            read_index_config_revision: None,
         };
         assert!(!cluster_raft_append_request_needs_watch_event_fanout(
             &request,
@@ -10420,6 +10459,7 @@ mod tests {
             Ok(ClusterRaftAppendRequest {
                 state: state.clone(),
                 read_index_probe: false,
+                read_index_config_revision: None,
                 append: RaftAppendEntriesRequest {
                     writer_protocol: Default::default(),
                     term: 1,

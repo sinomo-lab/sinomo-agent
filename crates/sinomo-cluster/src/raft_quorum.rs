@@ -6178,14 +6178,13 @@ fn cluster_raft_read_index_probe_shows_gap(
     target: &NodeId,
     local_node_id: &NodeId,
 ) -> bool {
-    !response.accepted
-        && matches!(
-            response.read_index_gap,
-            Some(
-                sinomo_kv::ClusterRaftReadIndexProbeGap::LogGap
-                    | sinomo_kv::ClusterRaftReadIndexProbeGap::ResidentCold
-            )
-        )
+    use sinomo_kv::ClusterRaftReadIndexProbeGap::*;
+    let needs_append = match response.read_index_gap {
+        Some(CommitBehind) => response.accepted && response.append.success,
+        Some(LogGap | ResidentCold) => !response.accepted,
+        _ => false,
+    };
+    needs_append
         && response.append.term == current_term
         && target != local_node_id
         && confirmed_voters.contains(target)

@@ -8427,6 +8427,7 @@ fn seed_marked_read_index_receiver(
         state: leader_state.clone(),
         snapshot: None,
         read_index_probe: false,
+        read_index_config_revision: None,
         append: RaftAppendEntriesRequest {
             writer_protocol: Default::default(),
             term: 1,
@@ -8444,6 +8445,7 @@ fn seed_marked_read_index_receiver(
         state: leader_state,
         snapshot: None,
         read_index_probe: true,
+        read_index_config_revision: None,
         append: RaftAppendEntriesRequest {
             writer_protocol: Default::default(),
             term: 1,
@@ -8485,6 +8487,7 @@ fn cluster_raft_append_handler_applies_authorized_heartbeat() {
             state: leader_state,
             snapshot: None,
             read_index_probe: false,
+            read_index_config_revision: None,
             append: RaftAppendEntriesRequest {
                 writer_protocol: Default::default(),
                 term: 1,
@@ -8892,6 +8895,157 @@ fn marked_probe_above_the_follower_commit_is_applied_and_acknowledged() {
 }
 
 #[test]
+fn configured_read_index_vote_preserves_the_commit_until_ordinary_replication() {
+    let root = sinomo_testdir::TestDir::new("read-index-deferred-commit");
+    let paths = ClusterPaths::new(&SinomoDataDir::new(&root));
+    paths.ensure().unwrap();
+    let (state, local, _, mut probe, peer, _pin) = seed_marked_read_index_receiver(
+        &paths,
+        "deferred_commit",
+        "deferred_local",
+        "deferred_peer",
+    );
+    let config = ClusterKvRaftConfigRecord::from(&state);
+    let mut append = probe.clone();
+    append.read_index_probe = false;
+    let entry = |index, op| sinomo_kv::KvLogEntry {
+        index,
+        term: 1,
+        request_id: sinomo_kv::KvRequestId::generate(),
+        command: KvCommand::Op(op),
+        revision: KvRevision::ZERO,
+    };
+    let config_key = sinomo_kv::cluster_kv_raft_config_key();
+    append.append.entries = vec![entry(
+        1,
+        KvOp::put_serde(&config_key, &config, None).unwrap(),
+    )];
+    append.append.leader_commit = 1;
+    assert!(
+        handle_cluster_raft_append_request(&paths, append.clone(), &peer)
+            .unwrap()
+            .accepted
+    );
+
+    let revision = open_cluster_raft_kv_node(&paths, &local)
+        .unwrap()
+        .store()
+        .get(&config_key)
+        .unwrap()
+        .modify_revision;
+    append.append.prev_log_index = 1;
+    append.append.prev_log_term = 1;
+    append.append.entries = vec![entry(
+        2,
+        KvOp::Put {
+            key: "/work/item".into(),
+            value: vec![42],
+            lease_id: None,
+        },
+    )];
+    assert!(
+        handle_cluster_raft_append_request(&paths, append.clone(), &peer)
+            .unwrap()
+            .accepted
+    );
+
+    // Ordinary replication may check an already-durable suffix before
+    // telling the follower to commit it. Its full match index is significant.
+    append.append.entries.clear();
+    append.append.prev_log_index = 2;
+    let matched = handle_cluster_raft_append_request(&paths, append.clone(), &peer).unwrap();
+    assert!(matched.accepted);
+    assert_eq!(matched.append.match_index, 2);
+
+    probe.append.prev_log_index = 2;
+    probe.append.prev_log_term = 1;
+    probe.append.leader_commit = 2;
+    probe.read_index_config_revision = Some(revision);
+    let store = paths.kv_paths().raft_store();
+    for fence in [None, Some(KvRevision(revision.0 + 1))] {
+        assert!(matches!(
+            store
+                .read_index_probe_at_config(&local, &probe.append, fence)
+                .unwrap(),
+            sinomo_kv::ClusterKvRaftReadIndexProbeOutcome::NeedsAppend
+        ));
+    }
+    // A data-apply permit is unnecessary for a fresh vote from this resident.
+    let held = store.lock_operation().unwrap();
+    let wrong_peer = ClusterAuthenticatedPeer {
+        public_key: "different-key".into(),
+        ..peer.clone()
+    };
+    let denied = handle_cluster_raft_append_request(&paths, probe.clone(), &wrong_peer).unwrap();
+    assert!(!denied.accepted);
+    assert!(denied.read_index_gap.is_none());
+    let result = handle_cluster_raft_append_request(&paths, probe.clone(), &peer).unwrap();
+    assert!(result.accepted && result.append.success);
+    assert_eq!(result.append.match_index, 1);
+    assert_eq!(
+        result.read_index_gap,
+        Some(sinomo_kv::ClusterRaftReadIndexProbeGap::CommitBehind)
+    );
+    {
+        let node = open_cluster_raft_kv_node(&paths, &local).unwrap();
+        assert_eq!(node.last_log_index(), 2);
+        assert_eq!(node.hard_state().commit_index, 1);
+        assert!(node.store().get("/work/item").is_none());
+    }
+    drop(held);
+    drop(_pin);
+    let wal = paths.kv_paths().raft_wal_paths(&local);
+    assert!(sinomo_kv::evict_resident_raft_node_for_test(&wal));
+    let _reopened_pin = sinomo_kv::pin_resident_raft_node_registry_for_test(&wal).unwrap();
+    let reopened = open_cluster_raft_kv_node(&paths, &local).unwrap();
+    assert_eq!(reopened.applied_index(), 1);
+    assert_eq!(reopened.last_log_index(), 2);
+    drop(reopened);
+    assert!(matches!(
+        store
+            .read_index_probe_at_config(&local, &probe.append, Some(revision))
+            .unwrap(),
+        sinomo_kv::ClusterKvRaftReadIndexProbeOutcome::NeedsAppend
+    ));
+    // The ordinary heartbeat owns commit propagation. Its success publishes
+    // the entry, and the next read no longer requests catch-up.
+    append.append = probe.append.clone();
+    assert!(
+        handle_cluster_raft_append_request(&paths, append, &peer)
+            .unwrap()
+            .accepted
+    );
+    let result = handle_cluster_raft_append_request(&paths, probe.clone(), &peer).unwrap();
+    assert!(result.accepted && result.read_index_gap.is_none());
+    let node = open_cluster_raft_kv_node(&paths, &local).unwrap();
+    assert_eq!(node.applied_index(), 2);
+    assert_eq!(node.store().get("/work/item").unwrap().value, vec![42]);
+    drop(node);
+    let mut control = probe.clone();
+    control.read_index_probe = false;
+    control.read_index_config_revision = None;
+    control.append.entries = vec![entry(
+        3,
+        KvOp::Delete {
+            key: "/cluster/members/retired".into(),
+        },
+    )];
+    assert!(
+        handle_cluster_raft_append_request(&paths, control, &peer)
+            .unwrap()
+            .accepted
+    );
+    probe.append.prev_log_index = 3;
+    probe.append.leader_commit = 3;
+    assert!(matches!(
+        store
+            .read_index_probe_at_config(&local, &probe.append, Some(revision))
+            .unwrap(),
+        sinomo_kv::ClusterKvRaftReadIndexProbeOutcome::NeedsAppend
+    ));
+}
+
+#[test]
 fn marked_probe_authorization_uses_exact_committed_raft_config() {
     let root = sinomo_testdir::TestDir::new("sinomo-raft-read-index-exact-config");
     let paths = ClusterPaths::new(&SinomoDataDir::new(&root));
@@ -8943,6 +9097,7 @@ fn marked_probe_authorization_uses_exact_committed_raft_config() {
             state: peer_state,
             snapshot: None,
             read_index_probe: true,
+            read_index_config_revision: None,
             append: RaftAppendEntriesRequest {
                 writer_protocol: Default::default(),
                 term: 1,
@@ -9102,6 +9257,7 @@ fn cluster_raft_append_handler_rejects_unauthorized_leader() {
                 .into(),
             }),
             read_index_probe: false,
+            read_index_config_revision: None,
             append: RaftAppendEntriesRequest {
                 writer_protocol: Default::default(),
                 term: 1,
@@ -9154,6 +9310,7 @@ fn cluster_raft_rpc_dispatch_decodes_and_encodes_append_and_vote() {
             state: peer_state.clone(),
             snapshot: None,
             read_index_probe: false,
+            read_index_config_revision: None,
             append: RaftAppendEntriesRequest {
                 writer_protocol: Default::default(),
                 term: 1,
@@ -14014,6 +14171,7 @@ fn cluster_raft_append_request_only_fans_out_watch_events_missing_from_snapshot(
         append,
         snapshot: None,
         read_index_probe: false,
+        read_index_config_revision: None,
     };
 
     assert!(
@@ -16246,6 +16404,7 @@ fn introducer_keeps_the_member_it_introduced_across_raft_appends() {
         state: fixture.state.clone(),
         snapshot: None,
         read_index_probe: false,
+        read_index_config_revision: None,
         append: RaftAppendEntriesRequest {
             writer_protocol: Default::default(),
             term: before.last_included_term,
@@ -22835,6 +22994,7 @@ fn async_cluster_raft_append_replication_retries_from_rejected_match_index() {
                     state,
                     snapshot,
                     read_index_probe: false,
+                    read_index_config_revision: None,
                     append: RaftAppendEntriesRequest {
                         writer_protocol: Default::default(),
                         term: 1,
@@ -32936,6 +33096,13 @@ struct LaggingVoterCluster {
 }
 
 fn lagging_voter_cluster(tag: &str) -> LaggingVoterCluster {
+    lagging_voter_cluster_with_final_appends(tag, false)
+}
+
+fn lagging_voter_cluster_with_final_appends(
+    tag: &str,
+    deliver_final_appends: bool,
+) -> LaggingVoterCluster {
     let roots = [
         sinomo_testdir::TestDir::new(&format!("cluster-lagging-voter-{tag}-leader")),
         sinomo_testdir::TestDir::new(&format!("cluster-lagging-voter-{tag}-lagging")),
@@ -32997,6 +33164,31 @@ fn lagging_voter_cluster(tag: &str) -> LaggingVoterCluster {
         }),
     )
     .expect("seed committed history");
+    if deliver_final_appends {
+        // This fixture exercises a configuration-fenced vote. Seed the exact
+        // committed membership and signer identities the normal leader reads.
+        for m in &state.members {
+            append_cluster_raft_command(
+                &leader_paths,
+                &leader_id,
+                KvCommand::Op(KvOp::put_serde(cluster_member_key(&m.node_id), m, None).unwrap()),
+            )
+            .unwrap();
+        }
+        append_cluster_raft_command(
+            &leader_paths,
+            &leader_id,
+            KvCommand::Op(
+                KvOp::put_serde(
+                    sinomo_kv::cluster_kv_raft_config_key(),
+                    &ClusterKvRaftConfigRecord::from(&state),
+                    None,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    }
     locked_set_cluster_raft_leader(&leader_paths, &leader_id, 2).expect("leader term 2");
     let leader_peer = ClusterAuthenticatedPeer {
         node_id: leader_id.to_string(),
@@ -33039,6 +33231,9 @@ fn lagging_voter_cluster(tag: &str) -> LaggingVoterCluster {
                         &leader_peer,
                     );
                 }
+                if deliver_final_appends {
+                    return Err(LaggingVoterHost::stopped_voter(&endpoint.node_id));
+                }
                 handle_cluster_raft_append_request(&stopped_paths, request.clone(), &leader_peer)
             },
             |_, _, _, _, _| {},
@@ -33062,13 +33257,13 @@ fn lagging_voter_cluster(tag: &str) -> LaggingVoterCluster {
         .expect("replicate");
         assert!(outcome.response.accepted, "{}", outcome.response.detail);
     };
-    // Both followers hold the first current-term entry; the lagging voter is
-    // down for two more current-term commits; then the other voter stops.
+    // The lagging voter either misses the final entries or holds them and
+    // has yet to learn the final commit. The other voter cannot serve reads.
     commit(&mut state, "/lagging/w1", true);
     replicate_to(&state, 1, &lagging_paths);
     replicate_to(&state, 2, &stopped_paths);
-    commit(&mut state, "/lagging/w2", false);
-    let last = commit(&mut state, "/lagging/w3", false);
+    commit(&mut state, "/lagging/w2", deliver_final_appends);
+    let last = commit(&mut state, "/lagging/w3", deliver_final_appends);
     // The harness carries membership in the caller state; the caller has
     // observed the leader's committed revision.
     state.kv_revision = state.kv_revision.max(last.snapshot.revision.0);
@@ -33592,6 +33787,55 @@ fn evict_lagging_voter_resident(cluster: &LaggingVoterCluster) {
         ),
         "the lagging voter's resident node was loaded"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_read_confirms_with_a_matched_voter_and_delivers_its_commit_separately() {
+    let mut c = lagging_voter_cluster_with_final_appends("read_before_apply", true);
+    let mut host = LaggingVoterHost::new(&c, ProbeGapWire::Current);
+    let key = "/lagging/w3";
+    let follower = open_cluster_raft_kv_node(&c.lagging_paths, &c.lagging_id).unwrap();
+    let anchor = follower.last_log_index();
+    assert_eq!(follower.applied_index() + 1, anchor);
+    assert!(follower.store().get(key).is_none());
+    drop(follower);
+    let read = read_cluster_kv_authoritative_entry_async_with_host(
+        &tokio::runtime::Handle::current(),
+        &c.leader_paths,
+        &mut c.state,
+        key.into(),
+        ClusterControlPlaneTimeouts::default_daemon_transport().kv_txn_quorum_options(true),
+        &mut host,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.value.unwrap().value, key.as_bytes());
+    assert_eq!(read.authority.commit_index, anchor);
+    assert!(matches!(
+        read.authority.basis,
+        sinomo_kv::KvAuthorityBasis::CurrentTermQuorum {
+            voter_acks: 2,
+            required_quorum: 2
+        }
+    ));
+    assert_eq!(
+        host.probe_answers(),
+        vec![(
+            true,
+            Some(sinomo_kv::ClusterRaftReadIndexProbeGap::CommitBehind)
+        )]
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cluster_raft_peer_is_behind(&c.leader_paths, &c.lagging_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("targeted ordinary append completes without another write");
+    assert_eq!(host.catch_up_attempts.load(Ordering::SeqCst), 1);
+    let follower = open_cluster_raft_kv_node(&c.lagging_paths, &c.lagging_id).unwrap();
+    assert_eq!(follower.applied_index(), anchor);
+    assert_eq!(follower.store().get(key).unwrap().value, key.as_bytes());
 }
 
 /// The lagging voter's probe rejection names its log gap. That is the event
