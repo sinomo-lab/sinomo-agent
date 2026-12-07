@@ -42,9 +42,13 @@ pub enum ClusterKvRaftPreparedProposal {
 }
 
 pub fn cluster_kv_raft_request_can_group(request: &KvCommandRequest) -> bool {
-    !crate::writer_protocol::requests_writer_floor(&request.command)
-        && !matches!(request.command, KvCommand::Barrier)
-        && !command_may_mutate_cluster_raft_config(&request.command)
+    ordinary_command(&request.command)
+}
+
+fn ordinary_command(command: &KvCommand) -> bool {
+    !crate::writer_protocol::requests_writer_floor(command)
+        && !matches!(command, KvCommand::Barrier)
+        && !command_may_mutate_cluster_raft_config(command)
 }
 
 pub fn cluster_kv_raft_entry_group_bytes(entry: &KvLogEntry) -> usize {
@@ -374,6 +378,125 @@ impl<F: FnMut(&str) -> bool> ClusterKvRaftLocalCommandStorage<F> {
         }
         results.into_iter().map(Option::unwrap).collect()
     }
+
+    /// Only the private file sync lends the previous committed node to readers.
+    /// The operation permit, proposal sequence and observation owner stay with
+    /// this writer. The durable name and the applied view advance together
+    /// under the final exclusive checkout.
+    pub(super) fn commit_quorum_prefix(
+        &mut self,
+        index: u64,
+        commit_index: u64,
+        sync_file: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> Result<(), KvError> {
+        let node = self.node.as_mut().expect("quorum prefix owns a resident");
+        let term = node.hard_state().current_term;
+        if !node.cache_on_drop
+            || node.resident_slot.is_none()
+            || node.hard_state().commit_index != node.applied_index()
+            || commit_index <= node.applied_index()
+            || !self
+                .pending_entry
+                .as_ref()
+                .is_some_and(|p| p.index == index && p.term == term)
+        {
+            return node.commit_to(commit_index);
+        }
+        let entries = node.node.entries_to_commit(commit_index)?;
+        if !entries
+            .as_slice()
+            .iter()
+            .all(|e| e.term == term && ordinary_command(&e.command))
+        {
+            return node.commit_to(commit_index);
+        }
+        let mut metric = KvStorageMetricGuard::start("apply", "sinomo.kv.apply.us");
+        node.node.preflight_commit_entries(entries.as_slice())?;
+        let before = node.hard_state().clone();
+        let revision = node.store().revision();
+        let config = node.store().get(&cluster_kv_raft_config_key()).cloned();
+        let mut next = before.clone();
+        next.commit_index = commit_index;
+        let content = encode_hard_state(&next)?;
+        // Create the directory entry before check-in. Creating it afterwards
+        // changes the Raft directory identity used by normal read admission.
+        let mut stage = tempfile::Builder::new()
+            .prefix(".hard-state.sobj.commit-")
+            .make_in(&node.paths.root, |path| File::create_new(path))
+            .map_err(|source| KvError::Io {
+                path: node.paths.root.display().to_string(),
+                detail: source.to_string(),
+            })?;
+        let paths = node.paths.clone();
+        let changed = || KvError::AuthorityUnavailable {
+            detail: format!("Raft state changed while preparing commit index {commit_index}"),
+        };
+        let identity = raft_view_identity(&paths).ok_or_else(changed)?;
+        // Keep this root registered even if other roots put the idle cache under pressure.
+        let _resident_pin = node.resident_slot.clone();
+        let owner = node.pending_higher_term_generation();
+        let observation = node.observation.take();
+        drop(self.node.take());
+        drop(self.authority_lease.take());
+
+        let sync = {
+            let _sync = tracing::trace_span!(target: "sinomo.perf", "kv.raft.private_commit_sync",
+                stage = "kv.raft.private_commit_sync", commit_index)
+            .entered();
+            sinomo_storage::io_trace::write_all(stage.as_file_mut(), &content)
+                .and_then(|()| sync_file(stage.as_file()))
+        };
+        let mut node = DurableRaftKvNode::open_existing_resident_inner(
+            self.node_id.clone(),
+            paths.clone(),
+            RAFT_NODE_LOCK_WAIT,
+        )?;
+        node.observation = observation;
+        let node = self.node.insert(node);
+        sync.map_err(|source| KvError::Io {
+            path: stage.path().display().to_string(),
+            detail: source.to_string(),
+        })?;
+        if node.pending_higher_term_generation() != owner
+            || (commit_index > index && !node.wal_synced_in_process)
+            || raft_view_identity(&paths) != Some(identity)
+            || node.hard_state() != &before
+            || node.applied_index() != before.commit_index
+            || node.store().revision() != revision
+            || node.store().get(&cluster_kv_raft_config_key()) != config.as_ref()
+            || !entries
+                .as_slice()
+                .iter()
+                .all(|e| node.log_entry_at(e.index) == Some(e))
+            || file_identity(stage.path())
+                != Some(file_handle_identity(stage.as_file(), stage.path())?)
+        {
+            // Do not check a stale decoded view back in under a newer file identity.
+            node.poisoned = true;
+            return Err(changed());
+        }
+        // A closer may already be waiting for this operation permit. Refuse
+        // immediately if it fenced the old term while the file was syncing.
+        self.authority_lease = Some(acquire_pending_higher_term_authority_lease_for_root(
+            &paths.root,
+            Some(term),
+            "install a prepared Raft commit index",
+        )?);
+        node.apply_commit_with_marker(commit_index, entries, |node, _| {
+            let temp = stage.into_temp_path();
+            replace_file(&temp, &paths.hard_state)?;
+            if let Err(error) = sync_directory(&paths.root) {
+                // The live file already names the new commit. Only reopening
+                // can reconcile the durable marker with the unapplied store.
+                node.poisoned = true;
+                return Err(error);
+            }
+            paths.cache_persisted_hard_state(node.hard_state());
+            Ok(())
+        })?;
+        metric.succeed();
+        Ok(())
+    }
 }
 
 /// Extends a proven request only through bounded ordinary entries in its term.
@@ -434,9 +557,9 @@ fn simple_event_bound(command: &KvCommand) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn partial_group_wal_failure_preserves_durable_prefix_and_unknown_outcomes() {
-        let root = sinomo_testdir::TestDir::new("partial-group-wal");
+    fn leader_fixture(
+        root: &sinomo_testdir::TestDir,
+    ) -> (ClusterKvPaths, NodeId, ClusterBootstrapState) {
         let paths = ClusterKvPaths::new(root.path());
         let local = NodeId::from_legacy_named("partial_group_local").unwrap();
         let mut state = ClusterBootstrapState::initialized_locally(
@@ -458,6 +581,103 @@ mod tests {
             .unwrap()
             .become_leader(7)
             .unwrap();
+        (paths, local, state)
+    }
+
+    #[test]
+    fn private_commit_sync_serves_applied_state_and_refuses_a_newer_term() {
+        for higher_term in [false, true] {
+            let root = sinomo_testdir::TestDir::new("private-commit-sync");
+            let (paths, local, state) = leader_fixture(&root);
+            let store = paths.raft_store();
+            let wal = paths.raft_wal_paths(&local);
+            let put = |value| {
+                KvCommand::Op(KvOp::Put {
+                    key: "/point".into(),
+                    value: vec![value],
+                    lease_id: None,
+                })
+            };
+            let mut node = store.open_node(&local).unwrap();
+            let first = node.append_local_command(7, put(1)).unwrap();
+            node.commit_to(first.index).unwrap();
+            drop(node);
+            let proposal = ClusterKvRaftProposal::new(
+                state,
+                KvCommandRequest::generated(put(2)),
+                Instant::now() + Duration::from_secs(5),
+            );
+            let ClusterKvRaftPreparedProposal::Appended(entry) =
+                prepare_cluster_kv_raft_proposals(&paths, &local, &[proposal])
+                    .pop()
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("expected an ordinary durable proposal")
+            };
+            let mut storage = paths.local_raft_command_storage(
+                local.clone(),
+                cluster_kv_key_can_defer_materialized_snapshot,
+            );
+            let _sequence =
+                lock_cluster_kv_commit_sequence(&paths, Duration::from_secs(5)).unwrap();
+            let index = entry.index;
+            storage.adopt_group_prepared_entry(entry);
+            storage.node_mut().unwrap();
+            let result = storage.commit_quorum_prefix(index, index, |file| {
+                let read = || {
+                    with_cluster_kv_resident_read_projection_before(
+                        &wal,
+                        &local,
+                        Instant::now(),
+                        |p| {
+                            (
+                                p.read_index_state(),
+                                p.read_index_entry("/point").unwrap().unwrap().value,
+                            )
+                        },
+                    )
+                    .expect("reader can borrow the committed resident during private sync")
+                };
+                let (proof, value) = read().unwrap().value;
+                assert!(proof.has_current_term_commit);
+                assert_eq!(
+                    (proof.commit_index, proof.applied_index, value),
+                    (first.index, first.index, vec![1])
+                );
+                if higher_term {
+                    store.publish_pending_higher_term(&local, 8).unwrap();
+                    assert!(matches!(read(), Err(KvError::AuthorityUnavailable { .. })));
+                }
+                file.sync_data()
+            });
+            drop(storage);
+            if higher_term {
+                assert!(matches!(result, Err(KvError::AuthorityUnavailable { .. })));
+                assert_eq!(
+                    wal.read_persisted_hard_state().unwrap().commit_index,
+                    first.index
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(wal.read_persisted_hard_state().unwrap().commit_index, index);
+                let read = with_cluster_kv_resident_read_projection_before(
+                    &wal,
+                    &local,
+                    Instant::now(),
+                    |p| p.read_index_entry("/point").unwrap().unwrap().value,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(read.value, vec![2]);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_group_wal_failure_preserves_durable_prefix_and_unknown_outcomes() {
+        let root = sinomo_testdir::TestDir::new("partial-group-wal");
+        let (paths, local, state) = leader_fixture(&root);
         let proposals: Vec<_> = (0..2)
             .map(|i| {
                 ClusterKvRaftProposal::new(

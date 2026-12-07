@@ -11537,7 +11537,11 @@ where
             let before_index = node.applied_index();
             let commit_index =
                 group_commit::bounded_group_commit_index(node, index, acknowledged_index);
-            node.commit_to(commit_index)?;
+            self.commit_quorum_prefix(index, commit_index, sinomo_storage::io_trace::sync_data)?;
+            let node = self
+                .node
+                .as_mut()
+                .expect("committed prefix retains its resident");
             metrics::histogram!("sinomo.kv.group_commit.finalized_entries")
                 .record(commit_index.saturating_sub(before_index) as f64);
             let txn_response = node.txn_response_at(index).cloned();
@@ -12801,8 +12805,8 @@ impl DurableRaftKvNode {
     pub fn commit_to(&mut self, commit_index: u64) -> Result<(), KvError> {
         self.ensure_healthy()?;
         let mut metric = KvStorageMetricGuard::start("apply", "sinomo.kv.apply.us");
-        let hard_state_before = self.node.hard_state.clone();
         if commit_index <= self.node.applied_index {
+            let hard_state_before = self.node.hard_state.clone();
             let retain_resident = self.begin_resident_mutation();
             if let Err(error) = self.node.commit_to(commit_index) {
                 self.node.hard_state = hard_state_before;
@@ -12820,20 +12824,33 @@ impl DurableRaftKvNode {
 
         let entries = self.node.entries_to_commit(commit_index)?;
         self.node.preflight_commit_entries(entries.as_slice())?;
+        self.apply_commit_with_marker(commit_index, entries, |node, before| {
+            node.persist_hard_state_if_changed(before)
+        })?;
+        metric.succeed();
+        Ok(())
+    }
+
+    fn apply_commit_with_marker(
+        &mut self,
+        commit_index: u64,
+        entries: CommitEntries,
+        persist: impl FnOnce(&mut Self, &RaftHardState) -> Result<(), KvError>,
+    ) -> Result<(), KvError> {
         self.begin_observation_effect(KvCommittedObservationKind::Contiguous)?;
         // Preflight and source admission have no native effect. In particular,
         // cancellation before proposal custody cannot discard a healthy
         // resident merely because its observation source rejects this apply.
         let retain_resident = self.begin_resident_mutation();
+        let hard_state_before = self.node.hard_state.clone();
         self.node.hard_state.commit_index = commit_index;
-        if let Err(error) = self.persist_hard_state_if_changed(&hard_state_before) {
+        if let Err(error) = persist(self, &hard_state_before) {
             self.node.hard_state = hard_state_before;
             return Err(error);
         }
         let result = self.apply_persisted_commit(entries, commit_index, "commit_to");
         if result.is_ok() {
             self.record_live_metrics();
-            metric.succeed();
             self.finish_resident_mutation(retain_resident);
         }
         result

@@ -103,21 +103,32 @@ impl KvWalPaths {
     }
 
     pub fn write_persisted_hard_state(&self, hard_state: &RaftHardState) -> Result<(), KvError> {
-        if hard_state.vault_writer_required {
-            write_object_file(
-                &self.hard_state,
-                &VaultWriterHardState {
-                    vault_writer_v1: hard_state,
-                },
-            )?;
-        } else {
-            write_object_file(&self.hard_state, hard_state)?;
-        }
+        let content = encode_hard_state(hard_state)?;
+        write_object_file_bytes_if_changed(&self.hard_state, &content)?;
+        self.cache_persisted_hard_state(hard_state);
+        Ok(())
+    }
+
+    pub(crate) fn cache_persisted_hard_state(&self, hard_state: &RaftHardState) {
         if let Some(identity) = optional_file_identity(&self.hard_state) {
             cache_store_hard_state(&self.hard_state, identity, hard_state.clone());
         }
-        Ok(())
     }
+}
+
+pub(crate) fn encode_hard_state(state: &RaftHardState) -> Result<Vec<u8>, KvError> {
+    if state.vault_writer_required {
+        sinomo_object_serde::to_bytes(
+            &VaultWriterHardState {
+                vault_writer_v1: state,
+            },
+            KV_WAL_OBJECT_VERSION_ID,
+            LengthMode::U32,
+        )
+    } else {
+        sinomo_object_serde::to_bytes(state, KV_WAL_OBJECT_VERSION_ID, LengthMode::U32)
+    }
+    .map_err(kv_object_error)
 }
 
 /// Process-wide memoization of parsed materialized snapshots, keyed by file path
