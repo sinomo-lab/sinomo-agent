@@ -2035,15 +2035,35 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
         if !live.is_empty() {
-            if live.iter().any(|record| {
-                !namespace_prepare_belongs_to_routed_command(
+            // A live prepare of this same request on another shard this node
+            // is primary of is the request's own: an earlier attempt was
+            // admitted there, before this node also became primary of the
+            // shard the retry is admitted on.
+            let mut own = Vec::with_capacity(live.len());
+            for record in &live {
+                let belongs = namespace_prepare_belongs_to_routed_command(
                     record,
                     requester_node_id,
                     command,
                     &shard_id,
                     &digest,
-                )
-            }) {
+                ) || (record.digest.shard_id != shard_id
+                    && namespace_prepare_belongs_to_routed_command(
+                        record,
+                        requester_node_id,
+                        command,
+                        &record.digest.shard_id,
+                        &digest,
+                    )
+                    && self
+                        .retained_metadata_replica_context(
+                            &record.digest.file_system_id,
+                            &record.digest.shard_id,
+                        )?
+                        .is_some_and(|context| context.shard.primary_node_id == self.node_id));
+                own.push(belongs);
+            }
+            if own.iter().any(|belongs| !belongs) {
                 return Ok(DurableNamespaceRequestAdmission::Reject {
                     reason: format!(
                         "namespace request id {}/{} was already used for a different command",
@@ -2058,12 +2078,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             if !recovering {
                 // Decide from what those prepares record: recover them,
                 // row prepares first, then admit again.
-                let request_key = BTreeSet::from([(
-                    shard_id.clone(),
-                    requester_node_id.clone(),
-                    command.request_id.clone(),
-                )]);
-                self.recover_durable_namespace_prepares_for_requests(&request_key, 1)?;
+                // Each on the shard that holds it.
+                let request_keys = live
+                    .iter()
+                    .map(|record| {
+                        (
+                            record.digest.shard_id.clone(),
+                            requester_node_id.clone(),
+                            command.request_id.clone(),
+                        )
+                    })
+                    .collect::<BTreeSet<_>>();
+                self.recover_durable_namespace_prepares_for_requests(
+                    &request_keys,
+                    request_keys.len(),
+                )?;
                 return self.admit_durable_namespace_request(
                     requester_node_id,
                     command,

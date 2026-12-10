@@ -603,3 +603,184 @@ fn native_stop_joins_real_deferred_response_before_reopen() {
         "unchanged network deadline covers the controlled stop/reopen"
     );
 }
+
+/// A request admitted on one shard can be retried after its primary also
+/// became primary of a lower shard the command affects, so the retry is
+/// admitted there. Its live row prepare on the first shard is the request's
+/// own: the retry is answered from that request, under its operation id, and
+/// is not refused as a different command.
+#[test]
+fn native_same_id_retry_admitted_on_another_shard_answers_from_its_own_prepare() {
+    retry_admitted_on_another_shard("native-same-request-other-shard", true);
+}
+
+/// The same operation id sent with another command is still refused: the
+/// prepare on the other shard belongs to the first command.
+#[test]
+fn native_other_command_under_the_id_of_a_prepare_on_another_shard_is_refused() {
+    retry_admitted_on_another_shard("native-other-command-other-shard", false);
+}
+
+fn retry_admitted_on_another_shard(name: &str, same_command: bool) {
+    use crate::DfsMetadataBackend as _;
+    let nodes = crate::test_runtime::DfsTestRuntime::ordered_node_ids(name, 3);
+    let mut runtime = crate::test_runtime::DfsTestRuntime::new(name, nodes[0].clone()).unwrap();
+    for node in &nodes[1..] {
+        runtime.define_node(node.clone()).unwrap();
+    }
+    runtime.start_nodes().unwrap();
+    let shards = runtime.metadata_shards().unwrap();
+    let shard = |id: &str| {
+        shards
+            .iter()
+            .find(|shard| shard.shard_id == id)
+            .unwrap()
+            .clone()
+    };
+    let (users, services) = (shard("users"), shard("services"));
+    let primary = services.primary_node_id.clone();
+    assert_eq!(users.primary_node_id, primary, "one primary of both shards");
+    let requester = nodes.iter().find(|node| **node != primary).unwrap().clone();
+    let file_system_id = runtime.file_system().file_system_id;
+    let mut writer = runtime.client(&requester).unwrap();
+    let from = "/users/same-request-source";
+    let to = "/services/same-request-target";
+    let source = writer
+        .posix_write_file(
+            from,
+            b"same request bytes",
+            DfsWriteOptions::replicated_eventual(nodes.clone()),
+        )
+        .unwrap();
+    let request_id = sinomo_core::Id::generate().to_string();
+    let operation = DfsNamespaceOperation::Rename {
+        from: from.to_string(),
+        to: to.to_string(),
+    };
+    let digest = crate::service_routed_namespace::namespace_command_digest(&DfsNamespaceCommand {
+        storage_revision: None,
+        request_id: request_id.clone(),
+        file_system_id: file_system_id.clone(),
+        requesting_node_id: requester.clone(),
+        include_metadata_journal_batches: false,
+        metadata_journal_after_sequences: Vec::new(),
+        authority_shards: Vec::new(),
+        operation: operation.clone(),
+    })
+    .unwrap();
+    let operation_id =
+        crate::service_routed_namespace::namespace_request_operation_id(&requester, &request_id);
+    // The earlier attempt's admission on `users`, as its primary prepares it,
+    // left prepared: its commit never reached the members.
+    let users_shard = DfsMetadataShardId::new("users");
+    let now = time::OffsetDateTime::now_utc();
+    let row = DfsNamespaceRequestRecord {
+        file_system_id: file_system_id.clone(),
+        requester_node_id: requester.clone(),
+        request_id: request_id.clone(),
+        operation_id: operation_id.clone(),
+        authority_shard_id: users_shard.clone(),
+        operation: operation.clone(),
+        command_digest: digest,
+        status: DfsNamespaceRequestStatus::Pending,
+        result: None,
+        posix_coordination_result: None,
+        recovery_attempts: 0,
+        last_recovery_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let row_operation = format!(
+        "namespace-request-row:{operation_id}:{}",
+        sinomo_core::Id::generate()
+    );
+    let payload = crate::DfsPreparedOperationPayload::for_metadata_effects(
+        crate::DfsPreparedOperationScope {
+            file_system_id: file_system_id.clone(),
+            shard_id: users_shard.clone(),
+            owner_epoch: users.epoch,
+            operation_id: row_operation.clone(),
+        },
+        Vec::new(),
+        Vec::new(),
+        vec![DfsPreparedMetadataEffect::PutNamespaceRequest {
+            request: Box::new(row),
+        }],
+        now,
+    )
+    .unwrap();
+    runtime
+        .with_main_maintenance_service(&primary, |service| {
+            service
+                .metadata_backend_mut()
+                .unwrap()
+                .prepare_operation(payload, None)
+                .map(|_| ())
+        })
+        .unwrap()
+        .unwrap();
+    let held = runtime
+        .node_metadata(&primary)
+        .unwrap()
+        .prepared_operation_record(&row_operation)
+        .unwrap()
+        .expect("the earlier admission's row prepare");
+    assert_eq!(held.status, DfsPreparedOperationStatus::Prepared);
+
+    if !same_command {
+        let refused = writer.posix_rename_with_operation_id(
+            from,
+            "/services/same-request-other-target",
+            &request_id,
+        );
+        assert!(
+            matches!(&refused, Err(DfsPosixError::Conflict { reason, .. })
+                if reason.contains("already bound to a different command")),
+            "another command under the id is refused: {refused:?}"
+        );
+        assert_eq!(
+            runtime
+                .node_metadata(&primary)
+                .unwrap()
+                .prepared_operation_record(&row_operation)
+                .unwrap()
+                .map(|record| record.status),
+            Some(DfsPreparedOperationStatus::Prepared),
+            "the first command's prepare is left to its own request"
+        );
+        drop(writer);
+        runtime.close().unwrap();
+        return;
+    }
+    // The same-id retry: the primary of both shards admits it on `services`,
+    // the lower one, and finds the request's own prepare on `users`.
+    let moved = writer
+        .posix_rename_with_operation_id(from, to, &request_id)
+        .expect("a same-id retry is answered from its own request");
+    assert_eq!(moved.object_id, source.object_id);
+    let request = runtime
+        .node_metadata(&primary)
+        .unwrap()
+        .get_namespace_request(&requester, &request_id)
+        .unwrap()
+        .expect("the request's row");
+    assert_eq!(request.operation_id, operation_id);
+    assert_eq!(request.authority_shard_id, users_shard);
+    assert_eq!(request.status, DfsNamespaceRequestStatus::Completed);
+    assert_ne!(
+        runtime
+            .node_metadata(&primary)
+            .unwrap()
+            .prepared_operation_record(&row_operation)
+            .unwrap()
+            .map(|record| record.status),
+        Some(DfsPreparedOperationStatus::Prepared),
+        "the earlier admission's prepare is decided"
+    );
+    assert_eq!(
+        writer.posix_read_file_distributed(to).unwrap(),
+        b"same request bytes"
+    );
+    drop(writer);
+    runtime.close().unwrap();
+}
