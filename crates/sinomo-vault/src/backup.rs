@@ -613,8 +613,10 @@ mod tests {
         let grant = UseGrant {
             lifetime: GrantLifetime::Ongoing,
             workload: "component/fixture".into(),
-            source_node: n.node.clone(),
-            source_member_key: n.local.member_key.clone(),
+            source: sinomo_api::vault::GrantSource::node(
+                n.node.clone(),
+                n.local.member_key.clone(),
+            ),
             operation: "provider.codex.chat".into(),
             destination: "https://provider.invalid".into(),
         };

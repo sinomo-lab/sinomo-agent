@@ -396,8 +396,7 @@ async fn two_executors_can_admit_only_one_use_and_rotation_cannot_reset_it() {
     let id = Id::generate();
     let endpoint = "https://billing.example.test/invoice";
     let grant = crate::UseGrant {
-        source_node: f.local.clone(),
-        source_member_key: f.key.clone(),
+        source: sinomo_api::vault::GrantSource::node(f.local.clone(), f.key.clone()),
         workload: format!("agent-session/{}", Id::generate()),
         operation: RecordOperation::Invoice.name().into(),
         destination: endpoint.into(),

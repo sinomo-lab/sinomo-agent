@@ -101,7 +101,10 @@ pub(super) fn directory(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> Fiel
                     "{} · {} on {} · {} · {}",
                     operation_name(&g.grant.operation),
                     workload_name(&g.grant.workload),
-                    device(&g.grant.source_node),
+                    g.grant
+                        .source
+                        .member()
+                        .map_or_else(|| "Whole cluster".into(), |(node, _)| device(node)),
                     g.grant.destination,
                     duration_name(&g.grant.lifetime)
                 ),

@@ -64,8 +64,25 @@ pub fn compatible(provider: &str, kind: &LibraryKind) -> bool {
     }
 }
 
+/// Provider operations offered by the cluster-wide Chat preset.
+pub fn sharing_provider(operation: &str) -> Option<&str> {
+    let (provider, kind) = operation.strip_prefix("provider.")?.split_once('.')?;
+    (matches!(kind, "chat" | "models") && supports_operation(provider, operation))
+        .then_some(provider)
+}
+
+pub fn destination_approved<'a>(
+    grants: impl IntoIterator<Item = &'a super::UseGrant>,
+    operation: &str,
+    destination: &str,
+) -> bool {
+    grants
+        .into_iter()
+        .any(|g| g.operation == operation && g.destination == destination)
+}
+
 pub fn supports_operation(provider: &str, op: &str) -> bool {
-    use super::{OAuthOperation, HostedOperation};
+    use super::{HostedOperation, OAuthOperation};
     if let Some(p) = ApiKeyProvider::from_id(provider) {
         return op == p.chat_operation()
             || op == p.models_operation()

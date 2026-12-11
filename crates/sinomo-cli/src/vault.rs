@@ -412,8 +412,7 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
                     m.value("--lifetime").unwrap_or("ongoing"),
                 )
                 .ok_or_else(invalid)?,
-                source_node: args[1].parse().map_err(|_| invalid())?,
-                source_member_key: args[2].clone(),
+                source: sinomo_runtime::api::vault::GrantSource::node(args[1].parse().map_err(|_| invalid())?, args[2].clone()),
                 workload: args[3].clone(),
                 destination: args[4].clone(),
                 operation: m

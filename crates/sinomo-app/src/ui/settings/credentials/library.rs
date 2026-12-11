@@ -130,6 +130,11 @@ impl Library {
             LibraryKind::Module => "Module credential",
         }
     }
+    pub fn source_name(&self, source: &api::vault::GrantSource) -> String {
+        source
+            .member()
+            .map_or_else(|| "Whole cluster".into(), |(node, _)| self.node_name(node))
+    }
     pub fn node_name(&self, node: &Id) -> String {
         let Some(n) = self.nodes.iter().find(|n| &n.node == node) else {
             return node.to_string();
@@ -422,8 +427,10 @@ impl Draft {
             grant: UseGrant {
                 workload: subject.workload(&lifetime)?,
                 lifetime,
-                source_node: node.node.clone(),
-                source_member_key: node.member_key.clone(),
+                source: sinomo_runtime::api::vault::GrantSource::node(
+                    node.node.clone(),
+                    node.member_key.clone(),
+                ),
                 operation: scope.op.clone(),
                 destination,
             },

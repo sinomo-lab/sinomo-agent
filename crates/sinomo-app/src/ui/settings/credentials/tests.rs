@@ -60,6 +60,93 @@ fn fixture() -> (Library, ItemRef) {
     )
 }
 #[test]
+fn provider_sharing_offers_one_approval_for_two_owned_accounts() -> sui::Result<()> {
+    let (mut lib, first) = fixture();
+    let second = lib.items[1].reference.clone();
+    for item in &mut lib.items {
+        item.kind = LibraryKind::Secret;
+    }
+    let remote = ItemRef {
+        item: Id::generate(),
+        owner_key: [9; 32],
+    };
+    lib.items.push(ItemSummary {
+        reference: remote.clone(),
+        owned_here: false,
+        provider_accounts: vec!["openai · remote".into()],
+        ..lib.items[0].clone()
+    });
+    lib.bind_accounts(
+        serde_json::from_value(serde_json::json!({"accounts":[
+            {"provider":"openai","account":"work","credential_ref":first.encode()},
+            {"provider":"openai","account":"work-alias","credential_ref":first.encode()},
+            {"provider":"openrouter","account":"personal","credential_ref":second.encode()},
+            {"provider":"openai","account":"remote","credential_ref":remote.encode()}
+        ]}))
+        .unwrap(),
+    );
+    for item in &mut lib.items {
+        let scopes = &lib.accounts[&item.reference.encode()].scopes;
+        item.grants = sinomo_runtime::api::vault::provider_use_grants(
+            &lib.local,
+            "test member key",
+            scopes.iter().map(|s| (s.op.clone(), s.dest.clone())),
+        )
+        .into_iter()
+        .collect();
+    }
+    let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+    shared.borrow_mut().active_tab = Tab::Settings;
+    {
+        let mut st = shared.settings_mut();
+        st.open(SettingsSection::Credentials);
+        let form = &mut st.credentials;
+        form.requires_passphrase = true;
+        form.pending = Some(Action::OpenSharing);
+        form.complete(Ok(Output::Library(lib)));
+    }
+    let reader: ThemeReader = {
+        let state = shared.clone();
+        Rc::new(move || settings_control_theme(&state, ControlSize::Small))
+    };
+    let runtime = sui::Application::new()
+        .window(
+            sui::WindowBuilder::new()
+                .initial_size(Size::new(960., 900.))
+                .root(view::section(&shared, &reader)),
+        )
+        .build()?;
+    let app = sui_testing::TestApp::from_runtime(runtime)?;
+    let window = app.main_window()?;
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Share all with cluster")
+        .click()?;
+    window
+        .get_by_text("Enter your local vault passphrase.")
+        .expect()
+        .to_be_visible()?;
+    let state = shared.settings();
+    let changes = sharing::changes(&state.credentials).unwrap();
+    assert_eq!(changes.len(), 2);
+    for (_, cmd) in changes {
+        let OperatorCommand::Edit {
+            reference,
+            change: ItemEdit::SetProviderSharing { revision, scopes },
+        } = cmd
+        else {
+            panic!("expected a reviewed provider sharing edit")
+        };
+        assert!(reference == first || reference == second);
+        assert_eq!(revision, 3);
+        assert_eq!(scopes.len(), 2);
+        assert!(scopes.iter().any(|(op, _)| op.ends_with(".chat")));
+        assert!(scopes.iter().any(|(op, _)| op.ends_with(".models")));
+    }
+    Ok(())
+}
+
+#[test]
 fn credential_library_reviews_the_exact_scope_and_defaults_to_one_use() {
     let (lib, reference) = fixture();
     let item = lib.item(&reference).unwrap();
@@ -91,8 +178,8 @@ fn credential_library_reviews_the_exact_scope_and_defaults_to_one_use() {
     };
     let once = draft.review(&lib, item).unwrap();
     assert!(matches!(once.grant.lifetime, GrantLifetime::Once(_)));
-    assert_eq!(once.grant.source_member_key, "caller-key");
-    assert!(!item.holders.contains(&once.grant.source_node));
+    assert_eq!(once.grant.source.member().unwrap().1, "caller-key");
+    assert!(!item.holders.contains(once.grant.source.member().unwrap().0));
     assert_eq!(once.grant.workload, format!("agent-session/{session}"));
     assert_eq!(
         once.grant.destination,
@@ -186,8 +273,7 @@ fn library_screen(wide: bool) -> sui::Result<()> {
     let (mut lib, _) = fixture();
     let n = lib.nodes[1].clone();
     lib.items[0].grants.push(UseGrant {
-        source_node: n.node,
-        source_member_key: n.member_key,
+        source: sinomo_runtime::api::vault::GrantSource::node(n.node, n.member_key),
         workload: format!("component/{}", sinomo_runtime::api::vault::MODEL_HOST),
         operation: "record.invoice.lookup".into(),
         destination: "https://billing.example.test/status".into(),
@@ -667,8 +753,8 @@ fn chat_grant_review_matches_only_the_requested_scope_and_reauthenticates() -> s
             review.grant.workload,
             format!("agent-session/{}", req.session)
         );
-        assert_eq!(review.grant.source_node, req.node);
-        assert_eq!(review.grant.source_member_key, req.member_key);
+        assert_eq!(review.grant.source.member().unwrap().0, &req.node);
+        assert_eq!(review.grant.source.member().unwrap().1, req.member_key);
         assert_eq!(review.grant.destination, req.scope.destination);
     }
     w.get_by_role(sui::SemanticsRole::Button)
@@ -732,8 +818,7 @@ fn private_withdrawal_review_selects_an_exact_permit_without_a_local_item() -> s
     let grant = UseGrant {
         workload: "agent/billing".into(),
         lifetime: GrantLifetime::Ongoing,
-        source_node: lib.local.clone(),
-        source_member_key: "member".into(),
+        source: sinomo_runtime::api::vault::GrantSource::node(lib.local.clone(), "member".into()),
         operation: "record.invoice.lookup".into(),
         destination: "https://billing.example.test/status".into(),
     };

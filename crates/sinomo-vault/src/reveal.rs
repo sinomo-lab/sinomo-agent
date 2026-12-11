@@ -23,8 +23,7 @@ pub(super) fn grant(revision: &Revision, node: &Id) -> Result<UseGrant> {
         None => crate::withdrawal::legacy_replica_permit(revision, node),
     };
     Ok(UseGrant {
-        source_node: node.clone(),
-        source_member_key: holder.member_key.clone(),
+        source: sinomo_api::vault::GrantSource::node(node.clone(), holder.member_key.clone()),
         workload: vault::HUMAN_OPERATOR.into(),
         operation: vault::HUMAN_REVEAL.into(),
         destination: permit.to_string(),

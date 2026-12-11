@@ -103,6 +103,39 @@ fn bind_document(
     Ok(())
 }
 
+pub(super) fn set_cluster_sharing(
+    item: &mut crate::Item,
+    cluster: &sinomo_core::Id,
+    scopes: std::collections::BTreeSet<(String, String)>,
+) -> Result<()> {
+    if item.record.is_some() || item.module_owner.is_some() {
+        return Err(Error::Denied);
+    }
+    let grants = vault::provider_grants_for_source(
+        vault::GrantSource::Cluster {
+            source_cluster: cluster.clone(),
+        },
+        scopes,
+    );
+    if grants
+        .iter()
+        .any(|g| !crate::records::permits_operation(item, g))
+    {
+        return Err(Error::Denied);
+    }
+    // Sharing changes the audience of an account. A configuration edit alone
+    // cannot introduce a new destination for its credential.
+    if grants.iter().any(|grant| {
+        !vault::provider::destination_approved(&item.grants, &grant.operation, &grant.destination)
+    }) {
+        return Err(Error::UnapprovedProviderDestination);
+    }
+    item.grants
+        .retain(|g| matches!(g.source, vault::GrantSource::Node { .. }));
+    item.grants.extend(grants);
+    Ok(())
+}
+
 impl VaultService {
     /// A read-only check for the model service on the authenticated requesting
     /// node. Execution independently checks the current grant at use time.
@@ -148,6 +181,7 @@ impl VaultService {
         if item.module_owner.is_none() {
             for grant in &item.grants {
                 if crate::records::permits_use(
+                    &id,
                     &item,
                     grant,
                     origin,

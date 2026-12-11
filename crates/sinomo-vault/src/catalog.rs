@@ -222,9 +222,14 @@ mod tests {
         let denied = ChatAccess::NeedsAccess { owner: Some(a.node.clone()) };
         assert_eq!(check_peer(&scope).await.unwrap(), denied);
         let grant = crate::UseGrant {
-            source_node: b.node.clone(), source_member_key: b.local.member_key.clone(),
-            workload: format!("component/{}", vault::MODEL_HOST), operation: scope.operation.clone(),
-            destination: scope.destination.clone(), lifetime: Default::default(),
+            source: sinomo_api::vault::GrantSource::node(
+                b.node.clone(),
+                b.local.member_key.clone(),
+            ),
+            workload: format!("component/{}", vault::MODEL_HOST),
+            operation: scope.operation.clone(),
+            destination: scope.destination.clone(),
+            lifetime: Default::default(),
         };
         a.service.update(db.as_ref(), &cluster, &a.node, &a.store, &account, None, Some(grant.clone()), None).await.unwrap();
         assert_eq!(check_peer(&scope).await.unwrap(), ChatAccess::Authorized);

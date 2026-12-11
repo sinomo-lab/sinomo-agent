@@ -16,7 +16,11 @@ pub(super) fn review_panel(
     } else {
         (g.destination.as_str(), None)
     };
-    let node = lib.node_name(&g.source_node);
+    let node = lib.source_name(&g.source);
+    let source_id = match &g.source {
+        sinomo_runtime::api::vault::GrantSource::Node { source_node, .. } => format!("Node   {source_node}"),
+        sinomo_runtime::api::vault::GrantSource::Cluster { source_cluster } => format!("Cluster   {source_cluster}"),
+    };
     let operation = operation_name(&g.operation);
     let question = if rev.revoke {
         format!("Withdraw {}’s access to {}?", rev.subject, item.label)
@@ -64,8 +68,7 @@ pub(super) fn review_panel(
         .with_child(inset(r, scope));
     if !rev.revoke
         && item.grants.iter().any(|old| {
-            old.source_node == g.source_node
-                && old.source_member_key == g.source_member_key
+            old.source == g.source
                 && old.workload == g.workload
                 && old.operation == g.operation
                 && old.destination == g.destination
@@ -90,7 +93,7 @@ pub(super) fn review_panel(
                 ),
             )),
             widgets::Boxed::new(primary_label(s, format!("Workload   {}", g.workload))),
-            widgets::Boxed::new(primary_label(s, format!("Node   {}", g.source_node))),
+            widgets::Boxed::new(primary_label(s, source_id)),
         ],
     ))
     .with_child(pass(s, r))

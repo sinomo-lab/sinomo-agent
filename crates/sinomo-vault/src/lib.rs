@@ -77,6 +77,8 @@ pub enum Error {
         "The provider account or its credential binding changed. Refresh Providers and try again."
     )]
     BindingChanged,
+    #[error("Review and connect the account's current provider destinations before sharing it.")]
+    UnapprovedProviderDestination,
     #[error("The credential changed. Reopen the library and review its current access.")]
     ReviewChanged,
     #[error("backup exceeds the archive limit; select fewer items")]
