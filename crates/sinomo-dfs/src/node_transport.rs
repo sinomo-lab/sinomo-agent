@@ -6861,6 +6861,7 @@ mod tests {
             message_id: frame_id,
             message: DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: format!("namespace_request_{frame_id}"),
                 file_system_id: sifs_file_system_id(),
                 requesting_node_id: source.clone(),

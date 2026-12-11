@@ -440,6 +440,25 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Some(DfsJobResumeScope::Primary { shards, primaries })
     }
 
+    /// Run the job `job_id` again once the phase its step handed to the host
+    /// completed, when no origin request pending on this node carries it.
+    pub(crate) fn resume_namespace_job_continuation(
+        &mut self,
+        job_id: &str,
+        max_steps_per_job: usize,
+    ) -> Result<DfsNamespaceJobMaintenanceReport> {
+        let mut report = DfsNamespaceJobMaintenanceReport::default();
+        let Some(job) = self.namespace_job(job_id)? else {
+            return Ok(report);
+        };
+        if job.status != DfsNamespaceJobStatus::Running {
+            return Ok(report);
+        }
+        let reads = self.handed_off_reads_root();
+        self.resume_namespace_job_in_pass(job, max_steps_per_job, reads.as_deref(), &mut report)?;
+        Ok(report)
+    }
+
     /// Run one job of a maintenance pass and record its outcome in `report`.
     /// With `reads`, the job's step takes the answers its handed-off reads
     /// brought back, and a read it hands off now becomes its pending item.
@@ -510,32 +529,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Err(error) => {
                 if self.remote_namespace_phase.is_some() {
                     // Stop at this actual phase; a later job must not
-                    // replace its owned source custody. Join its durable
-                    // origin using the existing exact request predicate.
-                    let origin = job.origin.as_ref().ok_or_else(|| {
-                        DfsPosixError::Dfs(crate::DfsError::Metadata {
-                            message: "remote job recovery has no durable request origin".into(),
-                        })
-                    })?;
-                    let request = self
-                        .metadata_backend
-                        .as_ref()
-                        .expect("metadata backend checked above")
-                        .get_namespace_request(&origin.requester_node_id, &origin.request_id)?
-                        .ok_or_else(|| {
-                            DfsPosixError::Dfs(crate::DfsError::Metadata {
-                                message: "remote job recovery lost its durable request".into(),
-                            })
-                        })?;
-                    if request.file_system_id != job.file_system_id
-                        || !origin.matches_request(&request)
-                        || request.status != crate::DfsNamespaceRequestStatus::Pending
-                    {
-                        return Err(DfsPosixError::Dfs(crate::DfsError::Metadata {
-                            message: "remote job recovery differs from its durable request".into(),
-                        }));
-                    }
-                    self.pending_namespace_request_recovery = Some(Box::new(request));
+                    // replace its owned source custody. The phase continues
+                    // through the job's origin request when that request is
+                    // pending here, and through the job itself otherwise.
+                    let request = match job.origin.as_ref() {
+                        Some(origin) => self
+                            .metadata_backend
+                            .as_ref()
+                            .expect("metadata backend checked above")
+                            .get_namespace_request(&origin.requester_node_id, &origin.request_id)?
+                            .filter(|request| {
+                                request.file_system_id == job.file_system_id
+                                    && origin.matches_request(request)
+                                    && request.status == crate::DfsNamespaceRequestStatus::Pending
+                            }),
+                        None => None,
+                    };
+                    self.pending_namespace_request_recovery = request.map(Box::new);
                     self.pending_namespace_job_continuation = Some(job.job_id.clone());
                     return Err(error);
                 }

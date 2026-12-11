@@ -834,6 +834,9 @@ pub struct NetworkedDfsService<T> {
     /// failure of that phase runs the job again.
     pub(crate) pending_namespace_job_continuation: Option<String>,
     pub(crate) completed_remote_namespace_phases: BTreeMap<String, PendingRoutedNamespaceResult>,
+    /// While a job phase is being sent: the record of the job's coordinator
+    /// shard as this node holds it, which the phase's request carries.
+    pub(crate) job_phase_coordinator_shard: Option<DfsMetadataShardConfig>,
     /// The job whose step claim this run's request waited for another
     /// driver to release: its re-run answers from that job's final state.
     pub(crate) awaited_namespace_job: Option<String>,

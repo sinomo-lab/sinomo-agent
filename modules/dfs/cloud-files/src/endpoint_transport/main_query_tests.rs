@@ -159,6 +159,7 @@ fn guard_query(local: &NodeId) -> DfsRoutedMessage {
         message_id: 7,
         message: dfs::DfsNetworkMessage::NamespaceRequest(dfs::DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: "guard-query".into(),
             file_system_id: dfs::sifs_file_system_id(),
             requesting_node_id: local.clone(),

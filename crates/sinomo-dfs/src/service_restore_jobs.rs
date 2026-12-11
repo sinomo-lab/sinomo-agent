@@ -447,6 +447,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         };
         let command = DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: request_id.clone(),
             file_system_id: sifs_file_system_id(),
             requesting_node_id: requester.clone(),

@@ -1487,38 +1487,36 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         frame_object: &DfsObjectMetadata,
         old_path: &str,
-        job: Option<&DfsNamespaceJobRecord>,
+        job: &DfsNamespaceJobRecord,
     ) -> Result<Option<DfsNamespaceJobRecord>> {
         let old_path = normalize_posix_path(old_path)?;
         let target_path = normalize_posix_path(&frame_object.path)?;
-        let phase_key = job.map(|job| {
-            Self::cross_shard_job_phase_operation_id(
-                job,
-                &format!(
-                    "adopt-object-family\0{}\0{old_path}",
-                    frame_object.object_id
-                ),
-            )
-        });
+        let phase_key = Self::cross_shard_job_phase_operation_id(
+            job,
+            &format!(
+                "adopt-object-family\0{}\0{old_path}",
+                frame_object.object_id
+            ),
+        );
         // The native target phase may already have retired the physical source.
         // Consume its exact correlated receipt before attempting a new source
         // read; the original frame still owns the transfer identity.
-        if let Some(key) = phase_key.as_ref()
-            && let Some(outcome) = self.completed_remote_namespace_phases.remove(key)
-        {
+        if let Some(outcome) = self.completed_remote_namespace_phases.remove(&phase_key) {
             let transfer_id =
                 crate::protocol::cross_shard_pin_transfer_id(frame_object, &old_path)?;
-            return self.finish_completed_source_adoption_phase(
-                frame_object,
-                &old_path,
-                job,
-                &transfer_id,
-                outcome,
-            ).map(|()| None);
+            return self
+                .finish_completed_source_adoption_phase(
+                    frame_object,
+                    &old_path,
+                    job,
+                    &transfer_id,
+                    outcome,
+                )
+                .map(|()| None);
         }
-        let prepared_source = phase_key
-            .as_ref()
-            .and_then(|key| self.prepared_remote_sources.get(key))
+        let prepared_source = self
+            .prepared_remote_sources
+            .get(&phase_key)
             .map(|prepared| prepared.family.source_object.clone());
         let mut current = if let Some(source) = prepared_source {
             // The resumed phase already owns this exact source capture. Never
@@ -1531,10 +1529,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let needs_source = candidate.as_ref().is_none_or(|object| {
                 object.path == old_path || object.kind == DfsObjectKind::Tombstone
             });
-            if needs_source
-                && let Some(job) = job
-                && let Some(source) = self.routed_namespace_shard_for_path(&old_path)?
-            {
+            if needs_source && let Some(source) = self.routed_namespace_shard_for_path(&old_path)? {
                 let recorded = self.namespace_job(&job.job_id)?.ok_or_else(|| {
                     DfsPosixError::Dfs(DfsError::Metadata {
                         message: "source adoption read has no full durable namespace job".into(),
@@ -1584,9 +1579,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let current_path = normalize_posix_path(&current.path)?;
         if current_path == target_path {
             if current.version != frame_object.version
-                && let Some(job) = job
                 && let Some(successor) = self.committed_child_adoption_checkpoint(
-                    job, frame_object, &old_path, &current,
+                    job,
+                    frame_object,
+                    &old_path,
+                    &current,
                 )?
             {
                 return Ok(Some(successor));
@@ -1631,7 +1628,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         source_path: &str,
         expected_source: Option<&DfsObjectMetadata>,
         finalized_proof_object: Option<&DfsObjectMetadata>,
-        job: Option<&DfsNamespaceJobRecord>,
+        job: &DfsNamespaceJobRecord,
     ) -> Result<()> {
         self.adopt_moved_object_on_destination_primary_once(
             moved,
@@ -1653,25 +1650,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         source_path: &str,
         expected_source: Option<&DfsObjectMetadata>,
         finalized_proof_object: Option<&DfsObjectMetadata>,
-        job: Option<&DfsNamespaceJobRecord>,
+        job: &DfsNamespaceJobRecord,
     ) -> Result<()> {
         let native_owners = self.publication_execution.current();
         let source_actor = native_owners
             .as_ref()
             .map(|owners| crate::source_adoption::actor_for_root(owners.data_root()))
             .transpose()?;
-        let phase_key = job.map(|job| {
-            Self::cross_shard_job_phase_operation_id(
-                job,
-                &format!("adopt-object-family\0{}\0{source_path}", moved.object_id),
-            )
-        });
-        let phase_already_completed = phase_key
-            .as_ref()
-            .is_some_and(|key| self.completed_remote_namespace_phases.contains_key(key));
-        let mut prepared_remote = phase_key
-            .as_ref()
-            .and_then(|key| self.prepared_remote_sources.remove(key));
+        let phase_key = Self::cross_shard_job_phase_operation_id(
+            job,
+            &format!("adopt-object-family\0{}\0{source_path}", moved.object_id),
+        );
+        let phase_already_completed = self
+            .completed_remote_namespace_phases
+            .contains_key(&phase_key);
+        let mut prepared_remote = self.prepared_remote_sources.remove(&phase_key);
         let source_config = self
             .namespace_shards_for_exact_paths(&moved.file_system_id, std::iter::once(source_path))?
             .into_iter()
@@ -1687,11 +1680,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .as_ref()
                 .is_some_and(|actor| !actor.is_local_primary(&source_config))
         {
-            let job = job.ok_or_else(|| {
-                DfsPosixError::Dfs(DfsError::Metadata {
-                    message: "source preparation requires its actual Running job".into(),
-                })
-            })?;
             let target_config = self
                 .namespace_shards_for_exact_paths(
                     &moved.file_system_id,
@@ -1725,7 +1713,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 })
             })?;
             let plan = crate::source_adoption::SourcePreparationPlan {
-                request_id: phase_key.clone().expect("actual job owns phase identity"),
+                request_id: phase_key.clone(),
                 job: captured_job,
                 job_config,
                 source_config,
@@ -1755,11 +1743,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .as_ref()
                 .is_some_and(|actor| actor.is_local_primary(&source_config))
         {
-            let job = job.ok_or_else(|| {
-                DfsPosixError::Dfs(DfsError::Metadata {
-                    message: "local source preparation requires its actual Running job".into(),
-                })
-            })?;
             let captured_job = self.namespace_job(&job.job_id)?.ok_or_else(|| {
                 DfsPosixError::Dfs(DfsError::Metadata {
                     message: "local source phase has no full durable Running job".into(),
@@ -1791,9 +1774,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     })
                 })?;
             let plan = crate::source_adoption::SourcePreparationPlan {
-                request_id: phase_key
-                    .clone()
-                    .expect("actual job owns local phase identity"),
+                request_id: phase_key.clone(),
                 job: captured_job,
                 job_config,
                 source_config: source_config.clone(),
@@ -1817,13 +1798,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         } else {
             match self.metadata_backend.as_mut() {
                 Some(backend) if source_actor.is_some() && !phase_already_completed => {
-                    let job = job.ok_or_else(|| {
-                        DfsPosixError::Dfs(DfsError::Metadata {
-                            message:
-                                "native source adoption requires its real durable namespace job"
-                                    .into(),
-                        })
-                    })?;
                     match backend.capture_source_adoption(
                         &moved.object_id,
                         source_path,
@@ -2052,16 +2026,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             };
             // A completed phase is consumed before a new command/offer is
             // needed. Its actual response was validated by the normal host.
-            if let Some(key) = phase_key.as_ref() {
-                if let Some(outcome) = self.completed_remote_namespace_phases.remove(key) {
-                    return self.finish_completed_source_adoption_phase(
-                        moved,
-                        source_path,
-                        job,
-                        &pin_transfer_id,
-                        outcome,
-                    );
-                }
+            if let Some(outcome) = self.completed_remote_namespace_phases.remove(&phase_key) {
+                return self.finish_completed_source_adoption_phase(
+                    moved,
+                    source_path,
+                    job,
+                    &pin_transfer_id,
+                    outcome,
+                );
             }
             let source_offer = source_offer.ok_or_else(|| {
                 DfsPosixError::Dfs(DfsError::Metadata {
@@ -2104,16 +2076,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 source_path,
                 source_family,
                 pin_transfer_installed.then_some(pin_transfer_id.as_str()),
-                if moved.kind == DfsObjectKind::Directory {
-                    match job.filter(|job| {
-                        crate::namespace::metadata_path(&job.root_path)
-                            == crate::namespace::metadata_path(source_path)
-                    }) {
-                        Some(job) => job
-                            .directory_move_counts()?
-                            .map_or(0, |plan| plan.source_effect_delta(source_path)),
-                        None => 0,
-                    }
+                if moved.kind == DfsObjectKind::Directory
+                    && crate::namespace::metadata_path(&job.root_path)
+                        == crate::namespace::metadata_path(source_path)
+                {
+                    job.directory_move_counts()?
+                        .map_or(0, |plan| plan.source_effect_delta(source_path))
                 } else {
                     0
                 },
@@ -2134,7 +2102,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         moved: &DfsObjectMetadata,
         source_path: &str,
-        job: Option<&DfsNamespaceJobRecord>,
+        job: &DfsNamespaceJobRecord,
         pin_transfer_id: &str,
         outcome: crate::service_state::PendingRoutedNamespaceResult,
     ) -> Result<()> {
@@ -2174,7 +2142,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         moved: &DfsObjectMetadata,
         source_path: &str,
-        job: Option<&DfsNamespaceJobRecord>,
+        job: &DfsNamespaceJobRecord,
     ) -> Result<()> {
         let pin_transfer_id = crate::protocol::cross_shard_pin_transfer_id(moved, source_path)
             .map_err(DfsPosixError::from)?;
@@ -2221,7 +2189,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         transfer_object: &DfsObjectMetadata,
         source_path: &str,
         pin_transfer_id: &str,
-        job: Option<&DfsNamespaceJobRecord>,
+        job: &DfsNamespaceJobRecord,
     ) -> Result<()> {
         match self.routed_namespace_primary_for_path(&transfer_object.path)? {
             Some(primary) => self.route_cross_shard_job_phase(
@@ -2448,7 +2416,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     fn route_cross_shard_job_phase(
         &mut self,
-        job: Option<&DfsNamespaceJobRecord>,
+        job: &DfsNamespaceJobRecord,
         phase: &str,
         primary: NodeId,
         operation: DfsNamespaceOperation,
@@ -2474,9 +2442,27 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
     }
 
+    /// Send one phase of `job` to the primary of another shard. The request
+    /// carries the record of the job's coordinator shard as this node holds
+    /// it: a node whose own record names another primary sends nothing, and
+    /// the receiver answers only that shard's current primary.
     fn route_cross_shard_job_phase_with_result(
         &mut self,
-        job: Option<&DfsNamespaceJobRecord>,
+        job: &DfsNamespaceJobRecord,
+        phase: &str,
+        primary: NodeId,
+        operation: DfsNamespaceOperation,
+    ) -> Result<Option<DfsPosixCoordinationResult>> {
+        let coordinator = self.namespace_job_primary_shard(job)?;
+        let previous = std::mem::replace(&mut self.job_phase_coordinator_shard, coordinator);
+        let outcome = self.route_stamped_cross_shard_job_phase(job, phase, primary, operation);
+        self.job_phase_coordinator_shard = previous;
+        outcome
+    }
+
+    fn route_stamped_cross_shard_job_phase(
+        &mut self,
+        job: &DfsNamespaceJobRecord,
         phase: &str,
         primary: NodeId,
         operation: DfsNamespaceOperation,
@@ -2488,41 +2474,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             DfsNamespaceOperation::CommitHardlinkTargetFence { .. } => Some("commit-target-fence"),
             _ => None,
         };
-        // A plain service owns no Main admission to release. Preserve both
-        // original canonical-fence identities and its existing direct route.
+        let request = match canonical_fence_phase {
+            Some(phase) => Self::hardlink_alias_job_phase_operation_id(job, phase),
+            None => Self::cross_shard_job_phase_operation_id(job, phase),
+        };
+        // A plain service owns no Main admission to release. It sends the
+        // canonical fence phases and the alias adoption under their phase
+        // ids on its existing direct route.
         if self.publication_execution.current().is_none()
-            && let Some(phase) = canonical_fence_phase
+            && (canonical_fence_phase.is_some()
+                || matches!(operation, DfsNamespaceOperation::AdoptHardlinkAlias { .. }))
         {
-            let job = job.ok_or_else(|| {
-                DfsPosixError::Dfs(DfsError::Metadata {
-                    message: "canonical target phase has no durable source job".into(),
-                })
-            })?;
-            return self.route_namespace_operation_with_request_id_and_result(
-                Self::hardlink_alias_job_phase_operation_id(job, phase),
-                primary,
-                operation,
-            );
+            return self
+                .route_namespace_operation_with_request_id_and_result(request, primary, operation);
         }
-        // Native Main may own the source's global mutation admission. Its
-        // target alias publication needs this node's target-shard replica ACK,
-        // so use the existing owned phase and release that admission first.
-        // Plain service callers own no such runtime admission and retain their
-        // existing synchronous route.
-        if matches!(operation, DfsNamespaceOperation::AdoptHardlinkAlias { .. })
-            && self.publication_execution.current().is_none()
-        {
-            // Under the job's phase id, as the owned phase sends it: a
-            // repeat is answered from the request it recorded.
-            return match job {
-                Some(job) => self.route_namespace_operation_with_request_id_and_result(
-                    Self::cross_shard_job_phase_operation_id(job, phase),
-                    primary,
-                    operation,
-                ),
-                None => self.route_namespace_operation_with_result(primary, operation),
-            };
-        }
+        // Native Main may own the source's global mutation admission. The
+        // target's publication needs this node's replica ACK for the target
+        // shard, so the phase goes to the host with that admission released.
         if matches!(
             operation,
             DfsNamespaceOperation::AdoptObjectAtPath { .. }
@@ -2533,24 +2501,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 | DfsNamespaceOperation::ReleaseDirectoryMoveDestination { .. }
                 | DfsNamespaceOperation::CommitHardlinkTargetFence { .. }
         ) {
-            let job = job.ok_or_else(|| {
-                DfsPosixError::Dfs(DfsError::Metadata {
-                    message: "remote source phase has no durable job".into(),
-                })
-            })?;
-            let request = match canonical_fence_phase {
-                Some(phase) => Self::hardlink_alias_job_phase_operation_id(job, phase),
-                None => Self::cross_shard_job_phase_operation_id(job, phase),
-            };
-            if matches!(
-                operation,
-                DfsNamespaceOperation::FinalizeObjectFamilyAdoption { .. }
-                    | DfsNamespaceOperation::AdoptHardlinkAlias { .. }
-                    | DfsNamespaceOperation::InstallHardlinkTargetFence { .. }
-                    | DfsNamespaceOperation::ParentCountParticipant { .. }
-                    | DfsNamespaceOperation::ReleaseDirectoryMoveDestination { .. }
-                    | DfsNamespaceOperation::CommitHardlinkTargetFence { .. }
-            ) && let Some(outcome) = self.completed_remote_namespace_phases.remove(&request)
+            if !matches!(operation, DfsNamespaceOperation::AdoptObjectAtPath { .. })
+                && let Some(outcome) = self.completed_remote_namespace_phases.remove(&request)
             {
                 if let crate::DfsNamespaceResult::Rejected {
                     reason,
@@ -2597,14 +2549,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 message: "durable namespace job yielded its owned remote phase".into(),
             }));
         }
-        match job {
-            Some(job) => self.route_namespace_operation_with_request_id_and_result(
-                Self::cross_shard_job_phase_operation_id(job, phase),
-                primary,
-                operation,
-            ),
-            None => self.route_namespace_operation_with_result(primary, operation),
-        }
+        self.route_namespace_operation_with_request_id_and_result(request, primary, operation)
     }
 
     /// Coordinate one exact alias-shard transaction with the canonical target
@@ -2857,7 +2802,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         };
         match self.routed_namespace_primary_for_path(&fence.root_path)? {
             Some(primary) => self.route_cross_shard_job_phase(
-                Some(source_job),
+                source_job,
                 "install-target-fence",
                 primary,
                 operation,
@@ -2883,7 +2828,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         };
         match self.routed_namespace_primary_for_path(&committed_target.path)? {
             Some(primary) => self.route_cross_shard_job_phase(
-                Some(source_job),
+                source_job,
                 "commit-target-fence",
                 primary,
                 operation,
@@ -3447,7 +3392,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     ..
                 } => {
                     let _ = destination_primary_node_id;
-                    match self.run_cross_shard_adopt_for_job(&moved_object, &old_path, Some(&job)) {
+                    match self.run_cross_shard_adopt_for_job(&moved_object, &old_path, &job) {
                         Ok(Some(saved)) => {
                             self.persist_namespace_job(&saved)?;
                             self.record_job_answers(&saved.answer_entries);
@@ -3521,7 +3466,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     let adopted = alias.clone();
                     match self.routed_namespace_primary_for_path(&alias.path)? {
                         Some(primary) => self.route_cross_shard_job_phase(
-                            Some(&job),
+                            &job,
                             "adopt-hardlink-alias",
                             primary,
                             DfsNamespaceOperation::AdoptHardlinkAlias { alias, source_path },
@@ -3876,7 +3821,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         .into(),
                 });
             }
-            self.verify_cross_shard_adoption_finalized(moved_object, &old_path, Some(&recorded))?;
+            self.verify_cross_shard_adoption_finalized(moved_object, &old_path, &recorded)?;
             if let Some(retired) = current.filter(|object| object.kind == DfsObjectKind::Tombstone)
             {
                 self.record_moved_entry_answer(&retired, None);
@@ -4612,6 +4557,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// coordinator. Idempotent against re-sent adoptions.
     pub(crate) fn adopt_hardlink_alias_local(&mut self, alias: &DfsObjectMetadata) -> Result<()> {
         let path = normalize_posix_path(&alias.path)?;
+        let transaction_id = namespace_transaction_id_for_versioned_path(
+            "adopt-hardlink-cross-shard",
+            &alias.object_id,
+            &alias.version,
+            &path,
+        );
+        // A re-sent phase is answered from the alias's own recorded
+        // adoption, whatever has happened at its path since.
+        if self.phase_transaction_committed(&transaction_id, true)? {
+            return Ok(());
+        }
         if let Some(existing) = self.lookup_sifs_path(&path)? {
             if existing.object_id == alias.object_id && existing.kind == DfsObjectKind::Hardlink {
                 return Ok(());
@@ -4626,12 +4582,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             contribution_digest: None,
             content_reference_identity: None,
             file_version_pins: None,
-            transaction_id: namespace_transaction_id_for_versioned_path(
-                "adopt-hardlink-cross-shard",
-                &alias.object_id,
-                &alias.version,
-                &path,
-            ),
+            transaction_id,
             file_system_id: alias.file_system_id.clone(),
             objects: vec![alias.clone()],
             versions: Vec::new(),
@@ -4640,6 +4591,96 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         })?;
         self.touch_parent_directory_if_local_primary(&path)?;
         Ok(())
+    }
+
+    /// Whether the adoption of `object` at its path committed on this node's
+    /// copy of the destination shard, by its own recorded prepare. A read,
+    /// such as the adoption proof, does not `recover` a prepared one.
+    pub(crate) fn cross_shard_adoption_committed(
+        &mut self,
+        object: &DfsObjectMetadata,
+        recover: bool,
+    ) -> Result<bool> {
+        let path = normalize_posix_path(&object.path)?;
+        self.phase_transaction_committed(
+            &namespace_transaction_id_for_versioned_path(
+                "adopt-cross-shard",
+                &object.object_id,
+                &object.version,
+                &path,
+            ),
+            recover,
+        )
+    }
+
+    /// Whether a job phase whose effect is the namespace transaction
+    /// `transaction_id` already took it: its prepare `namespace:<id>`,
+    /// recorded under the transaction's fixed identity, or the `recover:`
+    /// replacement a newer epoch of its shard made of it, committed. With
+    /// `recover`, a prepare that is still prepared is recovered first. A
+    /// phase whose prepare this shard does not hold, or aborted, runs.
+    pub(crate) fn phase_transaction_committed(
+        &mut self,
+        transaction_id: &str,
+        recover: bool,
+    ) -> Result<bool> {
+        let mut operation_id = format!("namespace:{transaction_id}");
+        let mut recovered = false;
+        loop {
+            let Some(backend) = self.metadata_backend.as_ref() else {
+                return Ok(false);
+            };
+            let Some(record) = backend.prepared_operation_record(&operation_id)? else {
+                return Ok(false);
+            };
+            match record.status {
+                crate::DfsPreparedOperationStatus::Committed => return Ok(true),
+                crate::DfsPreparedOperationStatus::Aborted => return Ok(false),
+                crate::DfsPreparedOperationStatus::Prepared if !recover => return Ok(false),
+                crate::DfsPreparedOperationStatus::Prepared if !recovered => {
+                    recovered = true;
+                    self.recover_one_prepared_operation(record)
+                        .map_err(DfsPosixError::from)?;
+                    operation_id = format!("namespace:{transaction_id}");
+                }
+                crate::DfsPreparedOperationStatus::Prepared => {
+                    return Err(DfsPosixError::Dfs(DfsError::Metadata {
+                        message: format!(
+                            "job phase's recorded prepare {operation_id} stayed prepared after its recovery"
+                        ),
+                    }));
+                }
+                crate::DfsPreparedOperationStatus::Superseded => {
+                    let shard = self
+                        .retained_metadata_replica_context(
+                            &record.digest.file_system_id,
+                            &record.digest.shard_id,
+                        )
+                        .map_err(DfsPosixError::from)?
+                        .map(|context| context.shard.epoch)
+                        .unwrap_or(record.digest.owner_epoch);
+                    let backend = self
+                        .metadata_backend
+                        .as_ref()
+                        .expect("backend checked above");
+                    let mut replacement = None;
+                    for epoch in record.digest.owner_epoch.saturating_add(1)..=shard {
+                        let id = crate::metadata_records::recovery_operation_id(
+                            &record.digest.operation_id,
+                            epoch,
+                        );
+                        if backend.prepared_operation_record(&id)?.is_some() {
+                            replacement = Some(id);
+                            break;
+                        }
+                    }
+                    let Some(replacement) = replacement else {
+                        return Ok(false);
+                    };
+                    operation_id = replacement;
+                }
+            }
+        }
     }
 
     pub(crate) fn resume_running_cross_shard_namespace_job_for_paths(

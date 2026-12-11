@@ -54,6 +54,8 @@ mod held_answer_native_tests;
 #[cfg(test)]
 mod job_checkpoint_native_tests;
 #[cfg(test)]
+mod job_phase_takeover_native_tests;
+#[cfg(test)]
 mod job_takeover_native_tests;
 #[cfg(test)]
 mod keeping_native_tests;

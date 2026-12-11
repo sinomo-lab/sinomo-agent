@@ -984,7 +984,7 @@ async fn run_daemon_dfs_maintenance_tick_kind_inner(
                                     crate::maintenance::job_triggers::request_jobs_turn_after_handoff(
                                         &root,
                                         handoff,
-                                        [continuation.request.authority_shard_id.clone()],
+                                        [continuation.shard_id.clone()],
                                     );
                                 }
                                 return Ok(DaemonDfsMaintenanceTickOutcome::Deferred);
@@ -1100,22 +1100,27 @@ pub(super) enum DaemonDfsMaintenancePreExecution {
 }
 
 /// The owner a remote phase that maintenance handed to its host runs for: a
-/// job whose step yielded the phase, carried by the job's origin request, or
-/// a pending request maintenance recovers.
+/// job whose step yielded the phase, carried by the job's origin request when
+/// that request is pending here and by the job itself otherwise, or a pending
+/// request maintenance recovers.
 #[derive(Debug)]
 pub(super) struct DaemonDfsNamespaceContinuation {
-    request: Box<crate::DfsNamespaceRequestRecord>,
+    request: Option<Box<crate::DfsNamespaceRequestRecord>>,
     job: Option<String>,
+    /// The filesystem and the shard of the request or job.
+    file_system_id: crate::DfsFileSystemId,
+    shard_id: crate::DfsMetadataShardId,
 }
 
 impl DaemonDfsNamespaceContinuation {
     fn owner(&self) -> crate::read_handoff::DfsReadOwner {
-        match &self.job {
-            Some(job) => crate::read_handoff::DfsReadOwner::Job(job.clone()),
-            None => crate::read_handoff::DfsReadOwner::request(
-                &self.request.requester_node_id,
-                &self.request.request_id,
+        match (&self.job, &self.request) {
+            (Some(job), _) => crate::read_handoff::DfsReadOwner::Job(job.clone()),
+            (None, Some(request)) => crate::read_handoff::DfsReadOwner::request(
+                &request.requester_node_id,
+                &request.request_id,
             ),
+            (None, None) => unreachable!("a continuation has a request or a job"),
         }
     }
 
@@ -1127,7 +1132,7 @@ impl DaemonDfsNamespaceContinuation {
     ) -> Option<crate::maintenance::job_triggers::RefusingHandoff> {
         self.job.as_ref()?;
         crate::maintenance::job_triggers::RefusingHandoff::in_refusal(
-            &self.request.file_system_id,
+            &self.file_system_id,
             &error.to_string(),
         )
     }
@@ -1843,31 +1848,68 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
             }
         };
         if let Some((continuation, completed)) = completed_remote_phase.take() {
-            let DaemonDfsNamespaceContinuation { request, job } = continuation;
-            let file_system_id = request.file_system_id.clone();
+            let DaemonDfsNamespaceContinuation {
+                request,
+                job,
+                file_system_id,
+                ..
+            } = continuation;
             let completed = match completed {
                 Ok(completed) => completed,
                 Err(error) => {
                     // A request answers its definite failure as its own run
-                    // would have, had it sent the phase in place.
-                    maintenance_service.answer_failed_namespace_request_continuation(
-                        &request,
-                        &crate::DfsError::Metadata {
-                            message: error.to_string(),
-                        },
-                    )?;
+                    // would have, had it sent the phase in place. A job with
+                    // no such request keeps its row as its step left it.
+                    if let Some(request) = &request {
+                        maintenance_service.answer_failed_namespace_request_continuation(
+                            request,
+                            &crate::DfsError::Metadata {
+                                message: error.to_string(),
+                            },
+                        )?;
+                    }
                     return Ok(None);
                 }
             };
             maintenance_service.complete_remote_namespace_phase(*completed)?;
-            maintenance_service.pending_namespace_request_recovery = Some(request);
-            // Resume only the original durable request. Ending this continuation
-            // leaves every other bounded phase for the next ordinary tick, rather
-            // than resetting its work budgets after each remote response.
-            let resumed = maintenance_service.recover_pending_namespace_requests_bounded(1);
+            // Resume only the original durable request, or the job itself
+            // when it has no request pending here. Ending this continuation
+            // leaves every other bounded phase for the next ordinary tick,
+            // rather than resetting its work budgets after each remote
+            // response.
+            let resumed = match (request, &job) {
+                (Some(request), _) => {
+                    maintenance_service.pending_namespace_request_recovery = Some(request);
+                    maintenance_service
+                        .recover_pending_namespace_requests_bounded(1)
+                        .map(|report| report.failures)
+                }
+                (None, Some(job_id)) => maintenance_service
+                    .resume_namespace_job_continuation(
+                        job_id,
+                        options.namespace_job_max_steps_per_job,
+                    )
+                    .map(|report| {
+                        report
+                            .failures
+                            .into_iter()
+                            .map(|failure| failure.reason)
+                            .collect()
+                    })
+                    .or_else(|error| {
+                        if maintenance_service.remote_namespace_phase.is_some() {
+                            Ok(Vec::new())
+                        } else {
+                            Err(crate::DfsError::Metadata {
+                                message: error.to_string(),
+                            })
+                        }
+                    }),
+                (None, None) => unreachable!("a continuation has a request or a job"),
+            };
             // A completed repair wait's deadline belongs to that re-run only.
             maintenance_service.file_sync_wait_deadline = None;
-            let resumed = resumed?;
+            let resumed_failures: Vec<String> = resumed?;
             // A jobs turn's pass that stopped at this phase runs again over
             // its shards once the job's continuation hands off no further
             // phase. A continuation that failed leaves them for their next
@@ -1879,7 +1921,7 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
                 && maintenance_service.remote_namespace_phase.is_none()
             {
                 let root = data_dir.root();
-                let handoff = resumed.failures.iter().find_map(|failure| {
+                let handoff = resumed_failures.iter().find_map(|failure| {
                     crate::maintenance::job_triggers::RefusingHandoff::in_refusal(
                         &file_system_id,
                         failure,
@@ -1890,8 +1932,7 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
                         &root, handoff,
                     );
                 } else {
-                    let busy = resumed
-                        .failures
+                    let busy = resumed_failures
                         .iter()
                         .any(|failure| failure.contains(crate::error::BUSY_REFUSAL));
                     if busy
@@ -1912,7 +1953,7 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
                     }
                     crate::maintenance::job_triggers::remote_phase_ended(
                         &root,
-                        resumed.failures.is_empty(),
+                        resumed_failures.is_empty(),
                     );
                 }
             }
@@ -2008,17 +2049,53 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
         if let Some(phase) = maintenance_service.remote_namespace_phase.take() {
             let request = maintenance_service
                 .pending_namespace_request_recovery
-                .take()
-                .ok_or_else(|| {
-                    DaemonError::from(crate::DfsError::Metadata {
-                        message: "owned recovery phase has no exact durable request continuation"
-                            .into(),
-                    })
-                })?;
+                .take();
             let job = maintenance_service
                 .pending_namespace_job_continuation
                 .take();
-            Some((DaemonDfsNamespaceContinuation { request, job }, phase))
+            let (file_system_id, shard_id) = match (&request, &job) {
+                (Some(request), _) => (
+                    request.file_system_id.clone(),
+                    request.authority_shard_id.clone(),
+                ),
+                (None, Some(job_id)) => {
+                    let record = maintenance_service
+                        .namespace_job(job_id)
+                        .map_err(|error| crate::DfsError::Metadata {
+                            message: error.to_string(),
+                        })?
+                        .ok_or_else(|| crate::DfsError::Metadata {
+                            message: format!("owned job phase lost its job {job_id}"),
+                        })?;
+                    let shard = maintenance_service
+                        .namespace_job_primary_shard(&record)
+                        .map_err(|error| crate::DfsError::Metadata {
+                            message: error.to_string(),
+                        })?
+                        .ok_or_else(|| crate::DfsError::Metadata {
+                            message: format!("owned job phase of {job_id} has no shard"),
+                        })?;
+                    (
+                        record.file_system_id,
+                        crate::DfsMetadataShardId::new(shard.shard_id),
+                    )
+                }
+                (None, None) => {
+                    return Err(DaemonError::from(crate::DfsError::Metadata {
+                        message: "owned recovery phase has no durable request or job continuation"
+                            .into(),
+                    }));
+                }
+            };
+            Some((
+                DaemonDfsNamespaceContinuation {
+                    request,
+                    job,
+                    file_system_id,
+                    shard_id,
+                },
+                phase,
+            ))
         } else {
             None
         };

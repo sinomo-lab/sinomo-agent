@@ -570,6 +570,10 @@ fn concurrent_alias_owners_cannot_reserve_the_same_canonical_count_generation() 
         .client(&cluster.services_primary_node)
         .unwrap();
     let mut second_owner = cluster._runtime.client(&cluster.replica_node).unwrap();
+    // Each owner sends its fence as its alias's job does: stamped with that
+    // job's shard.
+    super::stamp_job_phases(&cluster._runtime, &mut first_owner, "services");
+    super::stamp_job_phases(&cluster._runtime, &mut second_owner, "root");
     first_owner
         .route_namespace_operation_with_request_id(
             sinomo_core::Id::generate().to_string(),

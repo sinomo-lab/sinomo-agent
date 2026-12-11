@@ -1991,6 +1991,7 @@ fn dfs_peer_rpc_helpers_preserve_route_contracts() {
             message_id: 7,
             message: DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: "namespace-mkdir".to_string(),
                 file_system_id: sifs_file_system_id(),
                 requesting_node_id: local.clone(),

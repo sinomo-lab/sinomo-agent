@@ -378,10 +378,48 @@ fn namespace_operation_requires_fresh_authority(operation: &DfsNamespaceOperatio
     )
 }
 
+/// A phase a namespace job's coordinator sends to another shard's primary.
+/// Its request id is the phase id, derived from the job and the phase, so a
+/// re-send says the same whichever node coordinates the job. The receiver
+/// answers it from state keyed by job and phase, never from a request row.
+pub(crate) fn namespace_operation_is_job_phase(operation: &DfsNamespaceOperation) -> bool {
+    matches!(
+        operation,
+        DfsNamespaceOperation::AdoptObjectAtPath { .. }
+            | DfsNamespaceOperation::FinalizeObjectFamilyAdoption { .. }
+            | DfsNamespaceOperation::VerifyObjectFamilyAdoption { .. }
+            | DfsNamespaceOperation::AdoptHardlinkAlias { .. }
+            | DfsNamespaceOperation::InstallHardlinkTargetFence { .. }
+            | DfsNamespaceOperation::CommitHardlinkTargetFence { .. }
+            | DfsNamespaceOperation::ParentCountParticipant { .. }
+            | DfsNamespaceOperation::ReleaseDirectoryMoveDestination { .. }
+    )
+}
+
+/// Whether `result`, a job phase's answer, decides the phase: its effect, or
+/// a refusal whose typed cause its job acts on. A rejection with no typed
+/// cause is a transport or internal failure, such as a receiver that may
+/// already have taken the effect failing after it, or a refusal by a frozen
+/// shard or over its coordinator's record; one whose prepare's commit is
+/// unknown may still apply. Neither decides the phase: its outcome stays
+/// unknown and its job sends the same phase again.
+pub(crate) fn job_phase_answer_decides(result: &DfsNamespaceResult) -> bool {
+    match result {
+        DfsNamespaceResult::Applied => true,
+        DfsNamespaceResult::Rejected { posix_error, .. } => !matches!(
+            posix_error,
+            None | Some(crate::DfsNamespacePosixError::CommitOutcomeUnknown { .. })
+        ),
+    }
+}
+
 pub(crate) fn namespace_operation_uses_durable_request_admission(
     operation: &DfsNamespaceOperation,
 ) -> bool {
     !namespace_operation_requires_fresh_authority(operation)
+        // A job phase is answered from its job's rows and its own recorded
+        // prepares; its job is its only driver.
+        && !namespace_operation_is_job_phase(operation)
         && !matches!(
             operation,
             DfsNamespaceOperation::MetadataQuery { .. }
@@ -499,10 +537,14 @@ pub(crate) fn namespace_operation_response_retry_safe(operation: &DfsNamespaceOp
                 | DfsNamespaceOperation::VerifyObjectFamilyAdoption { .. }
                 | DfsNamespaceOperation::ReconcilePlacement { .. }
                 | DfsNamespaceOperation::ResumeNamespaceJobBounded { .. }
-                | DfsNamespaceOperation::AdoptObjectAtPath {
-                    pin_transfer_id: Some(_),
-                    ..
-                }
+                // Answered from their job's state, so a repeat is answered
+                // as the first delivery was.
+                | DfsNamespaceOperation::AdoptObjectAtPath { .. }
+                | DfsNamespaceOperation::AdoptHardlinkAlias { .. }
+                | DfsNamespaceOperation::InstallHardlinkTargetFence { .. }
+                | DfsNamespaceOperation::CommitHardlinkTargetFence { .. }
+                | DfsNamespaceOperation::ParentCountParticipant { .. }
+                | DfsNamespaceOperation::ReleaseDirectoryMoveDestination { .. }
         )
 }
 
@@ -1259,6 +1301,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let file_system_id = stable_namespace_operation_file_system_id(operation);
         let mut command = DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: operation_id.to_string(),
             file_system_id: file_system_id.clone(),
             requesting_node_id: requester_node_id.clone(),
@@ -1456,6 +1499,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if let DfsStableNamespaceOperationReconciliation::Applied { receipt } = &reconciliation {
             let command = DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: operation_id.to_string(),
                 file_system_id: file_system_id.clone(),
                 requesting_node_id: requester_node_id.clone(),
@@ -1642,7 +1686,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     .as_ref()
                     .expect("metadata backend checked above")
                     .get_namespace_request(requester_node_id, request_id)?
-                    .filter(|request| request.status == DfsNamespaceRequestStatus::Pending);
+                    .filter(|request| {
+                        request.status == DfsNamespaceRequestStatus::Pending
+                            && !namespace_operation_is_job_phase(&request.operation)
+                    });
                 match current {
                     Some(request)
                         if self.pending_namespace_request_authority_is_local(
@@ -1686,6 +1733,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     request.requester_node_id.clone(),
                     request.request_id.clone(),
                 )) {
+                    continue;
+                }
+                // A job phase's only driver is its job, which re-sends it;
+                // a row an earlier build admitted it with is never run.
+                if namespace_operation_is_job_phase(&request.operation) {
                     continue;
                 }
                 if self.pending_namespace_request_authority_is_local(&request, &mut shard_snapshots)
@@ -1796,6 +1848,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
             let command = DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: request.request_id.clone(),
                 file_system_id: request.file_system_id.clone(),
                 requesting_node_id: request.requester_node_id.clone(),
@@ -2647,15 +2700,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 message: "source adoption requester is not its original coordinator".into(),
             });
         }
-        // The same actual job writer may also protect request admission before
-        // the adoption body. The offer remains data until the Actor resolves
-        // its retained capture; plain effects receive no foreign-family grant.
-        let _source_scope = match &command.operation {
-            DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } => {
-                Some(self.source_adoption.install(source_offer.clone()))
-            }
-            _ => None,
-        };
         let placement = match self.namespace_execution.placement.take() {
             Some(crate::placement::PlacementAdmission::Namespace(cut))
                 if requester_node_id == command.requesting_node_id && cut.command == command =>
@@ -2753,11 +2797,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 posix_error: None,
                 current_primary_node_id: None,
             }
-        } else if let Some(reason) = self.adoption_source_authority_rejection(
-            &command.file_system_id,
-            &command.operation,
-            &requester_node_id,
-        )? {
+        } else if let Some(reason) =
+            self.job_phase_coordinator_rejection(&command, &requester_node_id)?
+        {
             DfsNamespaceResult::Rejected {
                 reason,
                 posix_error: None,
@@ -3800,6 +3842,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             requester.clone(),
             DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: operation_id,
                 file_system_id,
                 requesting_node_id: requester.clone(),
@@ -4997,6 +5040,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             None
         };
         let storage_revision = self.storage_record_revision(&authority_shards);
+        // A job phase carries the record of its job's coordinator shard, by
+        // which its receiver authorizes this node as that job's coordinator.
+        let coordinator_shard = namespace_operation_is_job_phase(&operation)
+            .then(|| self.job_phase_coordinator_shard.clone())
+            .flatten();
         Ok((
             DfsNamespaceCommand {
                 request_id: request_id.to_string(),
@@ -5006,6 +5054,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 metadata_journal_after_sequences,
                 authority_shards: authority_shards.clone(),
                 storage_revision,
+                coordinator_shard,
                 operation,
             },
             PendingRoutedNamespaceOp {
@@ -5358,6 +5407,7 @@ mod admission_tests {
         let path = "/services/reconcile-me";
         let command = DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: "stable-operation-42".to_string(),
             file_system_id: sifs_file_system_id(),
             requesting_node_id: NodeId::from_legacy_named("node_reconcile").expect("node"),
@@ -5388,6 +5438,7 @@ mod admission_tests {
     ) -> DfsNamespaceCommand {
         DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: operation_id.to_string(),
             file_system_id: sifs_file_system_id(),
             requesting_node_id: requester.clone(),
@@ -5502,7 +5553,9 @@ mod admission_tests {
         assert_eq!(operation.routing_path(), Some("/services/pinned.txt"));
         assert_eq!(operation.involved_paths(), vec!["/services/pinned.txt"]);
         assert!(!namespace_operation_requires_fresh_authority(&operation));
-        assert!(namespace_operation_uses_durable_request_admission(
+        // A job phase is answered from its job's state, not a request row.
+        assert!(namespace_operation_is_job_phase(&operation));
+        assert!(!namespace_operation_uses_durable_request_admission(
             &operation
         ));
         assert!(namespace_operation_response_retry_safe(&operation));
