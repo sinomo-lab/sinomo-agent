@@ -1968,6 +1968,7 @@ fn placement_and_promotions_wait_for_repairs_but_user_requests_still_preempt() {
     let mut message =
         sinomo_dfs::DfsNetworkMessage::NamespaceRequest(sinomo_dfs::DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: "placement-poll".into(),
             file_system_id: sinomo_dfs::sifs_file_system_id(),
             requesting_node_id: node.clone(),
@@ -4175,6 +4176,7 @@ fn test_dfs_lookup_routed_message(
 ) -> DfsRoutedMessage {
     let message = DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
         storage_revision: None,
+        coordinator_shard: None,
         request_id: format!("daemon_dfs_lookup_{frame_id}"),
         file_system_id: sinomo_dfs::sifs_file_system_id(),
         requesting_node_id: source_node_id.clone(),
@@ -9931,6 +9933,7 @@ fn daemon_dfs_exact_service_lane_requires_complete_single_shard_state() {
                 message_id: 1,
                 message: DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                     storage_revision: None,
+                    coordinator_shard: None,
                     request_id: "dfs-exact-scope-namespace".to_string(),
                     file_system_id: file_system_id.clone(),
                     requesting_node_id: source.clone(),

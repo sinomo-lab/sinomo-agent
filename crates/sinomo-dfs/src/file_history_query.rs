@@ -1643,6 +1643,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             metadata_journal_after_sequences: Vec::new(),
             authority_shards,
             storage_revision,
+            coordinator_shard: None,
             operation: DfsNamespaceOperation::MetadataQuery {
                 query: query.clone(),
             },

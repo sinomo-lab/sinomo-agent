@@ -3918,6 +3918,7 @@ fn routed_namespace_rejects_stale_authority_stamp_before_mutation() {
             replica_node.clone(),
             DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: "dfs_net_req_stale_namespace_stamp".to_string(),
                 file_system_id,
                 requesting_node_id: replica_node,

@@ -659,6 +659,7 @@ fn retry_admitted_on_another_shard(name: &str, same_command: bool) {
     };
     let digest = crate::service_routed_namespace::namespace_command_digest(&DfsNamespaceCommand {
         storage_revision: None,
+        coordinator_shard: None,
         request_id: request_id.clone(),
         file_system_id: file_system_id.clone(),
         requesting_node_id: requester.clone(),

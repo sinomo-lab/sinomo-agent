@@ -12,6 +12,23 @@ mod parent_counts;
 mod parent_supersession_negatives;
 mod read_handoff;
 
+/// Stamp the job phases `sender` sends with `shard`'s current record, as a
+/// job's coordinator stamps each phase it sends with its job's shard.
+pub(super) fn stamp_job_phases(
+    runtime: &crate::test_runtime::DfsTestRuntime,
+    sender: &mut NetworkedDfsService<DfsNodeTransport>,
+    shard: &str,
+) {
+    sender.stamp_job_phases_for_test(Some(
+        runtime
+            .metadata_shards()
+            .unwrap()
+            .into_iter()
+            .find(|config| config.shard_id == shard)
+            .expect("the job's shard has a record"),
+    ));
+}
+
 /// The live object `node`'s durable metadata store holds at `path`.
 /// Callers delegating to their Main keep no store, so replica convergence is
 /// observed in the node's own store rather than through an authority read.

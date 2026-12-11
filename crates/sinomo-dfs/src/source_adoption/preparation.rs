@@ -1630,6 +1630,7 @@ mod genuine_source_first_tests {
             let origin = held.plan.job.origin.as_ref().expect("original request");
             let mut command = crate::DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: origin.request_id.clone(),
                 file_system_id: held.plan.job.file_system_id.clone(),
                 requesting_node_id: origin.requester_node_id.clone(),
@@ -2794,7 +2795,10 @@ mod actual_unbound_capture_tests {
                 }
             }
             pause.release();
-            assert!(original.join().unwrap().is_err());
+            // The refusal of the cancelled offer decides nothing about the
+            // move: the call is not answered with a failure, and its retry
+            // under its own id runs the job again with fresh custody.
+            original.join().unwrap().unwrap();
             let preparations = actor.source_preparations.lock().unwrap();
             let revoked = preparations.get(&token.request_id).unwrap();
             assert_eq!(revoked.token, token);

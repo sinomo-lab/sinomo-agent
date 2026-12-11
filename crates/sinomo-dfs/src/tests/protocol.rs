@@ -461,6 +461,7 @@ fn served_message_transport_sends_nested_return_node_requests_synchronously() {
                 2,
                 DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                     storage_revision: None,
+                    coordinator_shard: None,
                     request_id: "dfs_net_req_nested_return_node".to_string(),
                     file_system_id: sifs_file_system_id(),
                     requesting_node_id: primary.clone(),
@@ -2879,6 +2880,7 @@ fn local_eventual_batch_rejects_multiple_shards_with_the_same_local_primary() {
             owner.clone(),
             DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: "native-cross-scope-negative-request".into(),
                 file_system_id: a.file_system_id.clone(),
                 requesting_node_id: owner,

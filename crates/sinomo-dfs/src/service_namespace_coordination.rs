@@ -124,81 +124,132 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(candidates)
     }
 
-    /// Adoption operations install records minted by another shard authority;
-    /// the source primary or the exact bound source offer's coordinator sends
-    /// them. The offer still needs native source/job custody at publication.
-    /// Returns the rejection reason for an unauthorized sender, `None` when authorized or
-    /// for non-adoption operations.
-    pub(crate) fn adoption_source_authority_rejection(
+    /// Whether this node answers the job phase `command` to
+    /// `requester_node_id`: only the current primary of the job's coordinator
+    /// shard, the shard that holds the job, in this node's own projection,
+    /// is answered. The phase carries the record of that shard as its sender
+    /// holds it. A host whose projection held the shard at an older epoch
+    /// waited on its projection before admission; a plain service reads its
+    /// latest view once. Returns the refusal, which names this node's record,
+    /// or `None` when the sender is answered or the operation is no job
+    /// phase.
+    pub(crate) fn job_phase_coordinator_rejection(
         &mut self,
-        file_system_id: &DfsFileSystemId,
-        operation: &DfsNamespaceOperation,
+        command: &DfsNamespaceCommand,
         requester_node_id: &NodeId,
     ) -> Result<Option<String>, DfsError> {
-        let source_path: &str = match operation {
-            DfsNamespaceOperation::ParentCountParticipant { participant, .. } => &participant.binding.root_path,
+        let operation = &command.operation;
+        // The adoption proof is a read; it changes nothing it is sent again.
+        if !crate::service_routed_namespace::namespace_operation_is_job_phase(operation)
+            || matches!(
+                operation,
+                DfsNamespaceOperation::VerifyObjectFamilyAdoption { .. }
+            )
+            || self.control_plane.is_none()
+        {
+            return Ok(None);
+        }
+        let Some(stamp) = command.coordinator_shard.as_ref() else {
+            return Ok(Some(
+                "job phase carries no record of its job's coordinator shard".into(),
+            ));
+        };
+        if stamp.file_system_id != command.file_system_id {
+            return Ok(Some(format!(
+                "job phase names coordinator shard {} of another filesystem",
+                stamp.shard_id
+            )));
+        }
+        let mut current = self.current_metadata_shard_record(stamp)?;
+        if current
+            .as_ref()
+            .is_none_or(|current| current.epoch < stamp.epoch)
+            && self.refresh_control_plane_latest().is_ok()
+        {
+            current = self.current_metadata_shard_record(stamp)?;
+        }
+        let Some(current) = current else {
+            return Ok(Some(format!(
+                "job phase coordinator shard {} has no record here",
+                stamp.shard_id
+            )));
+        };
+        if current.primary_node_id != *requester_node_id {
+            return Ok(Some(format!(
+                "job phase sender {requester_node_id} is not the primary of coordinator shard {}: this node's record names {} at epoch {}, the sender's {} at epoch {}",
+                current.shard_id,
+                current.primary_node_id,
+                current.epoch,
+                stamp.primary_node_id,
+                stamp.epoch
+            )));
+        }
+        // The stamped shard must be the one that holds the job the phase
+        // names, where the phase names it.
+        let job_path: &str = match operation {
+            DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } => {
+                let job = &source_offer.job_offer.job_config;
+                if job.file_system_id != command.file_system_id || job.shard_id != stamp.shard_id {
+                    return Ok(Some(format!(
+                        "adoption offer's job shard {} is not its coordinator shard {}",
+                        job.shard_id, stamp.shard_id
+                    )));
+                }
+                return Ok(None);
+            }
+            DfsNamespaceOperation::ParentCountParticipant { participant, .. } => {
+                &participant.binding.root_path
+            }
             DfsNamespaceOperation::ReleaseDirectoryMoveDestination { reservation } => {
                 match reservation.directory_move_destination_reservation() {
                     Some(reservation) => reservation.source_root,
                     None => return Ok(Some("destination release carries no reservation".into())),
                 }
             }
-            // This validates only the exact already-published destination and
-            // absence of active transfers. It cannot install or finalize data.
-            DfsNamespaceOperation::VerifyObjectFamilyAdoption { .. } => return Ok(None),
-            DfsNamespaceOperation::AdoptObjectAtPath { source_path, .. }
-            | DfsNamespaceOperation::FinalizeObjectFamilyAdoption { source_path, .. }
-            | DfsNamespaceOperation::InstallHardlinkTargetFence { source_path, .. }
-            | DfsNamespaceOperation::CommitHardlinkTargetFence { source_path, .. }
-            | DfsNamespaceOperation::AdoptHardlinkAlias { source_path, .. } => source_path,
+            DfsNamespaceOperation::AdoptHardlinkAlias { source_path, .. } => source_path,
+            // The fence and finalization phases do not name their job's
+            // root: the stamped coordinator shard is their authority.
             _ => return Ok(None),
         };
-        if self.control_plane.is_none() {
-            return Ok(None);
-        }
-        let Some(normalized) = posix_path::normalized_posix_path_key(source_path) else {
+        let Some(normalized) = posix_path::normalized_posix_path_key(job_path) else {
             return Ok(Some(format!(
-                "adoption carries an invalid source path: {source_path}"
+                "job phase names an invalid job root: {job_path}"
             )));
         };
         let kv = self
             .control_plane
             .as_mut()
             .expect("control plane checked above");
-        let Some(shard) = DfsControlPlaneStore::new(kv.as_mut())
-            .select_metadata_shard_for_path_strict_default_sifs_split(file_system_id, &normalized)
-            .map_err(DfsError::from)?
-        else {
+        let shard = DfsControlPlaneStore::new(kv.as_mut())
+            .select_metadata_shard_for_path_strict_default_sifs_split(
+                &command.file_system_id,
+                &normalized,
+            )
+            .map_err(DfsError::from)?;
+        if shard
+            .as_ref()
+            .is_none_or(|shard| shard.shard_id != stamp.shard_id)
+        {
             return Ok(Some(format!(
-                "adoption source path {normalized} has no metadata shard assignment"
-            )));
-        };
-        if &shard.primary_node_id != requester_node_id {
-            if let DfsNamespaceOperation::AdoptObjectAtPath {
-                object,
-                source_offer,
-                ..
-            } = operation
-                && source_offer.source_config == shard
-                && source_offer.source_node_id == shard.primary_node_id
-                && source_offer.object_id == object.object_id
-                && source_offer.destination == *object
-                && &source_offer.job_offer.coordinator_node_id == requester_node_id
-                && source_offer.job_offer.job_config.primary_node_id == *requester_node_id
-                && source_offer.job_offer.job_config.file_system_id == *file_system_id
-                && source_offer.job_id == source_offer.job_offer.job_id
-            {
-                // This is only sender admission. The target's ordinary prepare
-                // must claim the live source offer and validate its full original
-                // job, payload, epoch, and held writers before any effect.
-                return Ok(None);
-            }
-            return Ok(Some(format!(
-                "adoption sender {requester_node_id} is not the primary of source shard {} (primary {}, epoch {})",
-                shard.shard_id, shard.primary_node_id, shard.epoch
+                "job root {normalized} is not on coordinator shard {}",
+                stamp.shard_id
             )));
         }
         Ok(None)
+    }
+
+    /// This node's current record of `stamp`'s shard.
+    fn current_metadata_shard_record(
+        &mut self,
+        stamp: &DfsMetadataShardConfig,
+    ) -> Result<Option<DfsMetadataShardConfig>, DfsError> {
+        let kv = self
+            .control_plane
+            .as_mut()
+            .expect("job phase authorization needs a control plane");
+        DfsControlPlaneStore::new(kv.as_mut())
+            .get_metadata_shard(&stamp.file_system_id, &stamp.shard_id)
+            .map_err(DfsError::from)
     }
 
     /// The metadata shards a namespace operation can mutate: the shards of

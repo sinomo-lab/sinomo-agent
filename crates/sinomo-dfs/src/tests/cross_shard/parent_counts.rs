@@ -465,6 +465,8 @@ fn native_parent_abort_is_terminal_before_late_reserve_or_apply() {
         ._runtime
         .client(&cluster.users_primary_node)
         .unwrap();
+    // The job's coordinator stamps its phases with the job's shard.
+    super::stamp_job_phases(&cluster._runtime, &mut sender, "users");
     for action in [
         crate::DfsParentCountAction::Reserve,
         crate::DfsParentCountAction::Apply,
@@ -1099,8 +1101,10 @@ fn native_parent_job_survives_handoff(coordinator_handoff: bool) {
             &cluster.users_primary_node
         })
         .unwrap();
-    // Hold the actual command and its reply fence across reassignment. A
-    // normal requester would bind a fresh dispatch to the successor.
+    // Hold the actual command and its reply fence across reassignment, with
+    // the job's shard stamped as the coordinator held it. A normal requester
+    // would bind a fresh dispatch to the successor.
+    super::stamp_job_phases(&cluster._runtime, &mut stale_sender, "users");
     let (stale_command, pending) = stale_sender
         .prepare_routed_namespace_request(
             &sinomo_core::Id::generate().to_string(),
@@ -1139,10 +1143,11 @@ fn native_parent_job_survives_handoff(coordinator_handoff: bool) {
         Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
     );
     // The receiver answers the stale command itself, with a typed refusal:
-    // a retired coordinator is not its source shard's primary, and a retired
-    // parent owner refuses the stamp for its authority. That refusal names
-    // the primary of the receiver's own record, which can still be the
-    // receiver at an intermediate epoch of the handoff.
+    // a retired coordinator is not the primary of its job's shard in the
+    // receiver's record, and a retired parent owner refuses the stamp for its
+    // authority. That refusal names the primary of the receiver's own
+    // record, which can still be the receiver at an intermediate epoch of
+    // the handoff.
     let refusal = match &refused {
         Ok(reply) => &reply.result,
         Err(error) => panic!("the stale phase is answered, not lost: {error}"),
@@ -1155,7 +1160,7 @@ fn native_parent_job_survives_handoff(coordinator_handoff: bool) {
                 ..
             } if coordinator_handoff => {
                 current_primary_node_id.is_none()
-                    && reason.contains("is not the primary of source shard users")
+                    && reason.contains("is not the primary of coordinator shard users")
             }
             DfsNamespaceResult::Rejected {
                 reason,

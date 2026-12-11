@@ -567,7 +567,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 self.execute_posix_coordination_operation_local(&command)
             } else {
                 self.route_cross_shard_job_phase_with_result(
-                    Some(job),
+                    job,
                     &participant.operation_id(&action),
                     current.primary_node_id.clone(),
                     command,

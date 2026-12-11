@@ -467,7 +467,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         match destination {
             Some(destination) if destination.primary_node_id != self.node_id => self
                 .route_cross_shard_job_phase(
-                    Some(job),
+                    job,
                     "release-directory-move-destination",
                     destination.primary_node_id,
                     DfsNamespaceOperation::ReleaseDirectoryMoveDestination {

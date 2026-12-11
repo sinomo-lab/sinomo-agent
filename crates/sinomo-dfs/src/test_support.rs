@@ -285,6 +285,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.writes.single_attempt_for_test = single_attempt;
     }
 
+    /// Stamp the job phases this service sends with `shard`, the record of
+    /// their job's coordinator shard, as a job's coordinator stamps each
+    /// phase it sends with its job's shard.
+    pub fn stamp_job_phases_for_test(&mut self, shard: Option<crate::DfsMetadataShardConfig>) {
+        self.job_phase_coordinator_shard = shard;
+    }
+
     pub fn test_pending_write_contains(&self, intent: &str) -> bool {
         self.writes.pending_writes.contains_key(intent)
     }
