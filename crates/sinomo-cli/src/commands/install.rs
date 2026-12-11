@@ -512,7 +512,7 @@ pub(crate) fn install(options: InstallOptions) -> Result<(), CliError> {
     data_dir.ensure_root_layout()?;
     let boot_dir = default_boot_dir(&data_dir)?;
     let layout = InstallLayout::new(&data_dir, boot_dir);
-    install_with_layout(options, &layout)
+    install_with_layout(options, &layout, activate_boot_entries)
 }
 
 fn absolute_setup_path(path: PathBuf) -> Result<PathBuf, CliError> {
@@ -529,6 +529,7 @@ fn absolute_setup_path(path: PathBuf) -> Result<PathBuf, CliError> {
 pub(crate) fn install_with_layout(
     options: InstallOptions,
     layout: &InstallLayout,
+    activate_boot_entries: impl FnOnce(&InstallLayout),
 ) -> Result<(), CliError> {
     let desktop = sinomo_runtime::installer::prepare_desktop_install(
         options.desktop,
@@ -670,12 +671,13 @@ pub(crate) fn uninstall(options: UninstallOptions) -> Result<(), CliError> {
     data_dir.ensure_root_layout()?;
     let boot_dir = default_boot_dir(&data_dir)?;
     let layout = InstallLayout::new(&data_dir, boot_dir);
-    uninstall_with_layout(options, &layout)
+    uninstall_with_layout(options, &layout, deactivate_boot_entries)
 }
 
 pub(crate) fn uninstall_with_layout(
     options: UninstallOptions,
     layout: &InstallLayout,
+    deactivate_boot_entries: impl FnOnce(&InstallLayout),
 ) -> Result<(), CliError> {
     if options.stop {
         let daemon_paths = daemon_installed_daemon_paths(layout);

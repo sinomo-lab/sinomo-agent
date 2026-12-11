@@ -1340,6 +1340,10 @@ mod tests {
         let Some(fixture) = std::env::var_os("SINOMO_SETUP_TEST_ROOT") else {
             return;
         };
+        assert!(
+            !services::manager_available(),
+            "fixture reached a live systemd user manager"
+        );
         let fixture = PathBuf::from(fixture);
         let root = fixture.join("application");
         let data = fixture.join("data");
@@ -1557,6 +1561,7 @@ mod tests {
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", fixture.join("xdg-config"))
             .env("XDG_DATA_HOME", fixture.join("xdg-data"))
+            .env("XDG_RUNTIME_DIR", fixture.path())
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
                 format!("unix:path={}", fixture.join("no-bus").display()),

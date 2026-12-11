@@ -7194,6 +7194,7 @@ fn install_writes_boot_entries_and_uninstall_retains_data_dir() {
     let root = sinomo_testdir::TestDir::new("sinomo-cli-install");
     let data_dir = SinomoDataDir::new(&root);
     let layout = InstallLayout::new(&data_dir, root.join("startup"));
+    let mut startup_enabled = false;
 
     install_with_layout(
         InstallOptions {
@@ -7209,9 +7210,15 @@ fn install_writes_boot_entries_and_uninstall_retains_data_dir() {
             ..InstallOptions::default()
         },
         &layout,
+        |layout| {
+            assert!(layout.main_boot_entry.is_file());
+            assert!(layout.shadow_boot_entry.is_file());
+            startup_enabled = true;
+        },
     )
     .expect("install");
 
+    assert!(startup_enabled);
     let main_entry = std::fs::read_to_string(&layout.main_boot_entry).expect("main boot");
     let shadow_entry = std::fs::read_to_string(&layout.shadow_boot_entry).expect("shadow boot");
     assert!(layout.binary.exists());
@@ -7245,7 +7252,17 @@ fn install_writes_boot_entries_and_uninstall_retains_data_dir() {
             .any(|path| path.relative_path == format!("bin/sinomo{}", std::env::consts::EXE_SUFFIX))
     );
 
-    uninstall_with_layout(UninstallOptions { stop: false, runtime_service: true, ..UninstallOptions::default() }, &layout).expect("uninstall");
+    uninstall_with_layout(
+        UninstallOptions {
+            stop: false,
+            runtime_service: true,
+            ..UninstallOptions::default()
+        },
+        &layout,
+        |_| startup_enabled = false,
+    )
+    .expect("uninstall");
+    assert!(!startup_enabled);
     assert!(!layout.main_boot_entry.exists());
     assert!(!layout.shadow_boot_entry.exists());
     assert!(layout.data_dir.exists());
@@ -7395,6 +7412,7 @@ fn install_reports_unregistered_storage_without_blocking_startup() {
             ..InstallOptions::default()
         },
         &layout,
+        |_| {},
     )
     .expect("install should warn, not fail");
 
@@ -7404,7 +7422,16 @@ fn install_reports_unregistered_storage_without_blocking_startup() {
             && finding.detail.contains("unexpected-local-file")
     }));
 
-    uninstall_with_layout(UninstallOptions { stop: false, runtime_service: true, ..UninstallOptions::default() }, &layout).expect("uninstall");
+    uninstall_with_layout(
+        UninstallOptions {
+            stop: false,
+            runtime_service: true,
+            ..UninstallOptions::default()
+        },
+        &layout,
+        |_| {},
+    )
+    .expect("uninstall");
 }
 
 #[test]
