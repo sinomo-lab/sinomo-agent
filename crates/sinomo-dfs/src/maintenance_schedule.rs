@@ -1,11 +1,25 @@
+//! When a node's DFS maintenance runs a full tick.
+//!
+//! Every source of maintenance work wakes maintenance on its own event, and
+//! a woken tick runs at once: ticks have no minimum spacing. Only the node's
+//! startup probe waits for its startup phase. Ticks run one at a time, and
+//! the wakes that arrive while one runs coalesce into a single follow-up
+//! tick. A tick that made progress continues at once while work it can serve
+//! remains. A tick that completed with work still waiting runs again only on
+//! that work's event. Only a failed tick or probe keeps a timer: a fallback
+//! that doubles up to the network's liveness interval, with no cap on
+//! attempts.
+
 use crate::DfsPendingMaintenanceWork;
 use sinomo_core::ClusterBootstrapState;
 use std::time::{Duration, Instant};
 
-pub const DFS_DEFERRED_WORK_REPROBE_INTERVAL: Duration = Duration::from_secs(300);
-pub const DFS_MAINTENANCE_PROBE_ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-pub const DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL: Duration = Duration::from_secs(30);
-pub const DFS_MAINTENANCE_LEASE_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// The first fallback re-run of a maintenance tick or probe that failed.
+pub const DFS_MAINTENANCE_FAILURE_RETRY_INITIAL: Duration = Duration::from_secs(5);
+/// Consecutive failures double the fallback up to the network's liveness
+/// interval, the period at which it re-examines its peers.
+pub const DFS_MAINTENANCE_FAILURE_RETRY_MAX: Duration =
+    sinomo_core::network::CLUSTER_NETWORK_PROBE_INTERVAL;
 pub const DFS_MAINTENANCE_MEMBER_PHASE_SLOT: Duration = Duration::from_secs(20);
 pub const DFS_MAINTENANCE_MEMBER_PHASE_WINDOW: Duration = Duration::from_secs(300);
 pub const DFS_MAINTENANCE_NETWORK_STARTUP_GRACE: Duration = Duration::from_secs(15);
@@ -22,8 +36,9 @@ pub enum DfsMaintenanceTickOutcome {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DfsMaintenanceProbeDecision {
+    /// Run a full tick now.
     pub trigger_maintenance: bool,
-    pub immediate_continuation: bool,
+    /// Probe again then: set only while blocked mounted-mutation markers wait.
     pub next_probe_at: Option<Instant>,
 }
 
@@ -65,146 +80,101 @@ pub fn dfs_initial_maintenance_delay(
     }
 }
 
+/// What a probe that found `work` runs: a full tick when the work triggers
+/// one. Work that waits on an event leaves nothing scheduled, except blocked
+/// mounted-mutation markers that no lease release unblocks, which are probed
+/// again.
 pub fn dfs_maintenance_probe_decision(
     observed_at: Instant,
     observed_at_unix_nanos: u64,
-    work: Option<DfsPendingMaintenanceWork>,
+    work: &DfsPendingMaintenanceWork,
 ) -> DfsMaintenanceProbeDecision {
-    let Some(work) = work else {
-        return DfsMaintenanceProbeDecision {
-            trigger_maintenance: false,
-            immediate_continuation: false,
-            next_probe_at: Some(
-                observed_at
-                    .checked_add(DFS_MAINTENANCE_PROBE_ERROR_RETRY_INTERVAL)
-                    .unwrap_or(observed_at),
-            ),
-        };
-    };
     let trigger_maintenance = work.should_trigger_background_maintenance();
-    let next_probe_delay = if trigger_maintenance {
-        Some(DFS_MAINTENANCE_PROBE_ERROR_RETRY_INTERVAL)
-    } else {
-        work.next_maintenance_deadline_unix_nanos()
-            .map(|retry_at| Duration::from_nanos(retry_at.saturating_sub(observed_at_unix_nanos)))
-            .into_iter()
-            .chain(
-                work.has_deferred_work()
-                    .then_some(DFS_DEFERRED_WORK_REPROBE_INTERVAL),
-            )
-            .min()
-    };
+    let next_probe_delay = (!trigger_maintenance)
+        .then(|| {
+            work.next_maintenance_deadline_unix_nanos().map(|retry_at| {
+                Duration::from_nanos(retry_at.saturating_sub(observed_at_unix_nanos))
+            })
+        })
+        .flatten();
     DfsMaintenanceProbeDecision {
         trigger_maintenance,
-        immediate_continuation: false,
         next_probe_at: next_probe_delay
             .map(|delay| observed_at.checked_add(delay).unwrap_or(observed_at)),
     }
 }
 
+/// What follows a tick that ended with `outcome`, given the `work` its
+/// post-tick probe found and whether a reconciliation request is still
+/// retained. A tick continues at once only after progress: retained phase
+/// progress, a pass that stopped at its bound with work left, or work due
+/// after a handed-off read that a turn resumed past. Work that is still
+/// pending without progress waits for its own event. A deferred tick waits
+/// for the admission release it gave way to, or its fallback.
 pub fn dfs_maintenance_completion_decision(
     outcome: DfsMaintenanceTickOutcome,
     observed_at: Instant,
     observed_at_unix_nanos: u64,
-    work: Option<DfsPendingMaintenanceWork>,
-    committed_edge_latched: bool,
+    work: &DfsPendingMaintenanceWork,
+    reconciliation_retained: bool,
 ) -> DfsMaintenanceProbeDecision {
     // A completed turn may have resumed past the phases that run work due
     // after a handed-off read: the next turn runs it.
-    let handed_off_read_due = work
-        .as_ref()
-        .is_some_and(|work| work.due_handed_off_read_count > 0);
+    let handed_off_read_due = work.due_handed_off_read_count > 0;
     let mut decision = dfs_maintenance_probe_decision(observed_at, observed_at_unix_nanos, work);
-    match outcome {
+    let continues = match outcome {
         DfsMaintenanceTickOutcome::Completed { reached_limit } => {
-            decision.immediate_continuation =
-                (reached_limit || handed_off_read_due) && decision.trigger_maintenance;
+            (reached_limit || handed_off_read_due)
+                && (decision.trigger_maintenance || reconciliation_retained)
         }
-        DfsMaintenanceTickOutcome::Continued => {
-            // A transient work probe can be empty while an owned placement
-            // continuation remains. Resume that actual checkpoint, not a new
-            // retry budget or a fabricated completed pass.
-            decision.trigger_maintenance = true;
-            decision.immediate_continuation = true;
-        }
-        DfsMaintenanceTickOutcome::Deferred => {
-            decision.immediate_continuation = false;
-        }
-    }
-    if committed_edge_latched {
-        decision.trigger_maintenance = true;
-        decision.immediate_continuation = true;
+        // A transient work probe can be empty while an owned placement
+        // continuation remains. Resume that actual checkpoint, not a new
+        // retry budget or a fabricated completed pass.
+        DfsMaintenanceTickOutcome::Continued => true,
+        DfsMaintenanceTickOutcome::Deferred => false,
+    };
+    decision.trigger_maintenance = continues;
+    if continues {
+        decision.next_probe_at = None;
     }
     decision
-}
-
-pub fn dfs_maintenance_revalidation_decision(
-    observed_at: Instant,
-    observed_at_unix_nanos: u64,
-    work: Option<DfsPendingMaintenanceWork>,
-    immediate_continuation_requested: bool,
-) -> DfsMaintenanceProbeDecision {
-    let mut decision = dfs_maintenance_probe_decision(observed_at, observed_at_unix_nanos, work);
-    decision.immediate_continuation =
-        immediate_continuation_requested && decision.trigger_maintenance;
-    decision
-}
-
-pub fn dfs_failed_maintenance_decision(
-    observed_at: Instant,
-    next_probe_at: Option<Instant>,
-) -> DfsMaintenanceProbeDecision {
-    let error_retry_at = observed_at
-        .checked_add(DFS_MAINTENANCE_PROBE_ERROR_RETRY_INTERVAL)
-        .unwrap_or(observed_at);
-    DfsMaintenanceProbeDecision {
-        trigger_maintenance: true,
-        immediate_continuation: false,
-        next_probe_at: Some(
-            next_probe_at
-                .map(|next_probe_at| next_probe_at.min(error_retry_at))
-                .unwrap_or(error_retry_at),
-        ),
-    }
-}
-
-pub fn dfs_maintenance_notification_decision(
-    _observed_at: Instant,
-    _triggered_maintenance_requested: bool,
-    _immediate_continuation_requested: bool,
-    next_probe_at: Option<Instant>,
-) -> DfsMaintenanceProbeDecision {
-    DfsMaintenanceProbeDecision {
-        trigger_maintenance: true,
-        immediate_continuation: true,
-        next_probe_at,
-    }
-}
-
-pub fn dfs_maintenance_due_in(
-    now: Instant,
-    initial_not_before: Instant,
-    last_maintenance: Instant,
-    triggered_maintenance_requested: bool,
-    immediate_continuation_requested: bool,
-) -> Option<Duration> {
-    triggered_maintenance_requested.then(|| {
-        if immediate_continuation_requested {
-            return Duration::ZERO;
-        }
-        let startup_remaining = initial_not_before.saturating_duration_since(now);
-        let interval_remaining = DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL
-            .saturating_sub(now.saturating_duration_since(last_maintenance));
-        startup_remaining.max(interval_remaining)
-    })
 }
 
 pub fn dfs_maintenance_probe_is_due(now: Instant, next_probe_at: Option<Instant>) -> bool {
     next_probe_at.is_some_and(|next_probe_at| now >= next_probe_at)
 }
 
-pub fn dfs_maintenance_should_launch(triggered_due: bool, work_revalidated: bool) -> bool {
-    triggered_due && work_revalidated
+/// The fallback re-run of a maintenance tick or probe that failed: a re-send
+/// timer, never a deadline. Each consecutive failure doubles its delay up to
+/// [`DFS_MAINTENANCE_FAILURE_RETRY_MAX`]; there is no cap on attempts. A tick
+/// or probe that succeeds starts the next failure at the initial delay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DfsMaintenanceFailureRetry {
+    next_delay: Duration,
+}
+
+impl Default for DfsMaintenanceFailureRetry {
+    fn default() -> Self {
+        Self {
+            next_delay: DFS_MAINTENANCE_FAILURE_RETRY_INITIAL,
+        }
+    }
+}
+
+impl DfsMaintenanceFailureRetry {
+    /// A failure at `failed_at`: when its fallback runs.
+    pub fn after_failure(&mut self, failed_at: Instant) -> Instant {
+        let retry_at = failed_at.checked_add(self.next_delay).unwrap_or(failed_at);
+        self.next_delay = self
+            .next_delay
+            .saturating_mul(2)
+            .min(DFS_MAINTENANCE_FAILURE_RETRY_MAX);
+        retry_at
+    }
+
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
 }
 
 #[cfg(test)]
@@ -214,50 +184,36 @@ mod tests {
     #[test]
     fn retained_incomplete_progress_resumes_even_when_the_queue_probe_is_empty() {
         let now = Instant::now();
-        for work in [None, Some(DfsPendingMaintenanceWork::default())] {
-            let continuation = dfs_maintenance_completion_decision(
-                DfsMaintenanceTickOutcome::Continued,
-                now,
-                1_000_000_000,
-                work.clone(),
-                false,
-            );
-            assert!(continuation.trigger_maintenance);
-            assert!(continuation.immediate_continuation);
-            assert_eq!(
-                dfs_maintenance_due_in(
-                    now,
-                    now + DFS_MAINTENANCE_NETWORK_STARTUP_GRACE,
-                    now,
-                    continuation.trigger_maintenance,
-                    continuation.immediate_continuation,
-                ),
-                Some(Duration::ZERO),
-            );
-            let deferred = dfs_maintenance_completion_decision(
-                DfsMaintenanceTickOutcome::Deferred,
-                now,
-                1_000_000_000,
-                work,
-                false,
-            );
-            assert!(!deferred.immediate_continuation);
-        }
+        let continuation = dfs_maintenance_completion_decision(
+            DfsMaintenanceTickOutcome::Continued,
+            now,
+            1_000_000_000,
+            &DfsPendingMaintenanceWork::default(),
+            false,
+        );
+        assert!(continuation.trigger_maintenance);
+        let deferred = dfs_maintenance_completion_decision(
+            DfsMaintenanceTickOutcome::Deferred,
+            now,
+            1_000_000_000,
+            &DfsPendingMaintenanceWork::default(),
+            true,
+        );
+        assert!(!deferred.trigger_maintenance);
     }
 
     #[test]
-    fn idle_work_parks_and_actionable_work_is_interval_gated() {
+    fn idle_work_parks_and_actionable_work_runs_without_spacing() {
         let now = Instant::now();
         let idle = dfs_maintenance_probe_decision(
             now,
             1_000_000_000,
-            Some(DfsPendingMaintenanceWork::default()),
+            &DfsPendingMaintenanceWork::default(),
         );
         assert_eq!(
             idle,
             DfsMaintenanceProbeDecision {
                 trigger_maintenance: false,
-                immediate_continuation: false,
                 next_probe_at: None,
             }
         );
@@ -265,27 +221,27 @@ mod tests {
         let actionable = dfs_maintenance_probe_decision(
             now,
             1_000_000_000,
-            Some(DfsPendingMaintenanceWork {
-                pending_write_count: 1,
+            &DfsPendingMaintenanceWork {
+                pending_local_membership_handoff_count: 1,
                 ..DfsPendingMaintenanceWork::default()
-            }),
+            },
         );
-        assert!(actionable.trigger_maintenance);
-        assert!(!actionable.immediate_continuation);
+        assert!(
+            actionable.trigger_maintenance,
+            "it runs at once, however recently the last one ran"
+        );
         assert_eq!(
-            dfs_maintenance_due_in(now, now, now, true, false),
-            Some(DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL)
+            actionable.next_probe_at, None,
+            "no re-probe while work is pending"
         );
     }
 
     #[test]
-    fn work_due_after_a_handed_off_read_continues_a_completed_turn_at_once() {
+    fn a_completed_tick_with_waiting_work_waits_for_that_works_event() {
         let now = Instant::now();
-        let work = || {
-            Some(DfsPendingMaintenanceWork {
-                due_handed_off_read_count: 1,
-                ..DfsPendingMaintenanceWork::default()
-            })
+        let waiting = DfsPendingMaintenanceWork {
+            actionable_placement_reconciliation_count: 1,
+            ..DfsPendingMaintenanceWork::default()
         };
         let completed = dfs_maintenance_completion_decision(
             DfsMaintenanceTickOutcome::Completed {
@@ -293,65 +249,130 @@ mod tests {
             },
             now,
             1_000_000_000,
-            work(),
+            &waiting,
+            true,
+        );
+        assert_eq!(
+            completed,
+            DfsMaintenanceProbeDecision {
+                trigger_maintenance: false,
+                next_probe_at: None,
+            },
+            "pending work without progress schedules nothing"
+        );
+    }
+
+    #[test]
+    fn only_a_mounted_scan_stopped_after_progress_probes_again() {
+        let now = Instant::now();
+        let observed = 1_000_000_000;
+        let waiting_on_a_lease = DfsPendingMaintenanceWork {
+            deferred_work_count: 1,
+            mounted_mutation_live_count: 1,
+            ..DfsPendingMaintenanceWork::default()
+        };
+        assert_eq!(
+            dfs_maintenance_probe_decision(now, observed, &waiting_on_a_lease).next_probe_at,
+            None,
+            "a marker blocked by a lease waits for its release"
+        );
+        let awaiting_repair = DfsPendingMaintenanceWork {
+            deferred_work_count: 1,
+            mounted_mutation_awaiting_repair_count: 1,
+            ..DfsPendingMaintenanceWork::default()
+        };
+        assert_eq!(
+            dfs_maintenance_probe_decision(now, observed, &awaiting_repair).next_probe_at,
+            None,
+            "an entry awaiting an operator's repair waits for the repair"
+        );
+        let blocked = DfsPendingMaintenanceWork {
+            deferred_work_count: 1,
+            next_mounted_mutation_reprobe_unix_nanos: Some(observed),
+            ..DfsPendingMaintenanceWork::default()
+        };
+        assert_eq!(
+            dfs_maintenance_probe_decision(now, observed, &blocked).next_probe_at,
+            Some(now),
+            "a scan stopped at its bound after progress continues at once"
+        );
+        let blocked_and_actionable = DfsPendingMaintenanceWork {
+            mounted_mutation_recoverable_exact_count: 1,
+            ..blocked
+        };
+        assert_eq!(
+            dfs_maintenance_probe_decision(now, observed, &blocked_and_actionable).next_probe_at,
+            None,
+            "the tick's own post-tick probe re-examines them"
+        );
+    }
+
+    #[test]
+    fn work_due_after_a_handed_off_read_continues_a_completed_turn_at_once() {
+        let now = Instant::now();
+        let work = DfsPendingMaintenanceWork {
+            due_handed_off_read_count: 1,
+            ..DfsPendingMaintenanceWork::default()
+        };
+        let completed = dfs_maintenance_completion_decision(
+            DfsMaintenanceTickOutcome::Completed {
+                reached_limit: false,
+            },
+            now,
+            1_000_000_000,
+            &work,
             false,
         );
         assert!(completed.trigger_maintenance);
-        assert!(completed.immediate_continuation);
         // A turn that could not run is not continued at once.
         let deferred = dfs_maintenance_completion_decision(
             DfsMaintenanceTickOutcome::Deferred,
             now,
             1_000_000_000,
-            work(),
+            &work,
             false,
         );
-        assert!(deferred.trigger_maintenance);
-        assert!(!deferred.immediate_continuation);
+        assert!(!deferred.trigger_maintenance);
     }
 
     #[test]
-    fn bounded_completion_and_committed_edge_own_immediate_continuations() {
+    fn a_bounded_pass_continues_for_its_work_or_retained_reconciliation() {
         let now = Instant::now();
-        let work = Some(DfsPendingMaintenanceWork {
-            pending_namespace_job_count: 1,
+        let bounded = DfsMaintenanceTickOutcome::Completed {
+            reached_limit: true,
+        };
+        let work = DfsPendingMaintenanceWork {
+            actionable_placement_reconciliation_count: 1,
             ..DfsPendingMaintenanceWork::default()
-        });
-        let bounded = dfs_maintenance_completion_decision(
-            DfsMaintenanceTickOutcome::Completed {
-                reached_limit: true,
-            },
-            now,
-            1_000_000_000,
-            work,
-            false,
-        );
-        assert!(bounded.trigger_maintenance);
-        assert!(bounded.immediate_continuation);
-
-        let committed = dfs_maintenance_completion_decision(
-            DfsMaintenanceTickOutcome::Deferred,
-            now,
-            1_000_000_000,
-            Some(DfsPendingMaintenanceWork::default()),
-            true,
-        );
-        assert!(committed.trigger_maintenance);
-        assert!(committed.immediate_continuation);
+        };
+        let idle = DfsPendingMaintenanceWork::default();
+        let decide = |work: &DfsPendingMaintenanceWork, reconciliation| {
+            dfs_maintenance_completion_decision(bounded, now, 1, work, reconciliation)
+                .trigger_maintenance
+        };
+        assert!(decide(&work, false));
+        assert!(decide(&idle, true));
+        assert!(!decide(&idle, false));
     }
 
     #[test]
-    fn failures_retain_request_with_bounded_retry() {
+    fn a_failure_falls_back_on_a_doubling_timer_with_no_attempt_cap() {
         let now = Instant::now();
-        let decision = dfs_failed_maintenance_decision(
-            now,
-            now.checked_add(DFS_DEFERRED_WORK_REPROBE_INTERVAL),
-        );
-        assert!(decision.trigger_maintenance);
-        assert!(!decision.immediate_continuation);
+        let mut retry = DfsMaintenanceFailureRetry::default();
+        let mut expected = DFS_MAINTENANCE_FAILURE_RETRY_INITIAL;
+        for _ in 0..64 {
+            assert_eq!(retry.after_failure(now), now + expected);
+            expected = (expected * 2).min(DFS_MAINTENANCE_FAILURE_RETRY_MAX);
+        }
         assert_eq!(
-            decision.next_probe_at,
-            now.checked_add(DFS_MAINTENANCE_PROBE_ERROR_RETRY_INTERVAL)
+            retry.after_failure(now),
+            now + DFS_MAINTENANCE_FAILURE_RETRY_MAX,
+            "attempts never stop; the delay stops doubling at the liveness interval"
+        );
+        retry.succeeded();
+        assert_eq!(
+            retry.after_failure(now),
+            now + DFS_MAINTENANCE_FAILURE_RETRY_INITIAL
         );
     }
 }

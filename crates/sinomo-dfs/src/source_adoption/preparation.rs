@@ -2394,6 +2394,12 @@ mod actual_unbound_capture_tests {
         let node = crate::test_support::DfsTestRuntime::ordered_node_ids(name, 1).remove(0);
         let mut native = crate::test_support::DfsTestRuntime::new(name, node.clone()).unwrap();
         native.start_nodes().unwrap();
+        // The test drives the paused rename's source preparation by hand.
+        // The node's maintenance, which resumes that same rename once the
+        // foreground gives way, would be a second driver of the phases the
+        // test pauses and holds, so its full ticks are held.
+        let _maintenance =
+            crate::maintenance::phase_runs::hold_full_ticks(&native.data_dir(&node).root());
         let mut requester = native.client(&node).unwrap();
         let from = "/services/native-unbound-source";
         let to = "/users/native-unbound-target";

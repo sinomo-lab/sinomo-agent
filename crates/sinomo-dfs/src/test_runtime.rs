@@ -423,6 +423,56 @@ pub(crate) async fn pause_decoded_write_commit_publication(
             }
         });
     }
+    if command.verify_prefix_only
+        && command
+            .prefix_probe
+            .as_ref()
+            .is_some_and(|probe| probe.barrier_id.starts_with("membership-handoff-"))
+    {
+        let held = NATIVE_RPC_CALL_CONTEXT
+            .try_with(|context| {
+                let fabric = context.fabric.upgrade()?;
+                let observation = &context.observation;
+                let mut rules = fabric.faults.lock().unwrap();
+                let rule = rules.iter_mut().find(|rule| {
+                    matches!(rule.action, FaultAction::HoldHandoffProbe { .. })
+                        && rule
+                            .source
+                            .as_ref()
+                            .is_none_or(|id| id == &observation.source)
+                        && rule
+                            .target
+                            .as_ref()
+                            .is_none_or(|id| id == &observation.target)
+                        && rule
+                            .route
+                            .as_ref()
+                            .is_none_or(|route| route == &observation.route)
+                        && rule
+                            .origin
+                            .is_none_or(|origin| origin == observation.origin)
+                })?;
+                if rule.remaining_hits == 0 {
+                    fabric.exhausted_budgets.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                rule.remaining_hits -= 1;
+                let FaultAction::HoldHandoffProbe { gate, seen } = &rule.action else {
+                    unreachable!()
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                gate.clone()
+            })
+            .ok()
+            .flatten();
+        if let Some(gate) = held {
+            let permit = gate
+                .acquire()
+                .await
+                .map_err(|_| ServiceError::Service("native handoff probe hold closed".into()))?;
+            permit.forget();
+        }
+    }
     let selected = NATIVE_RPC_CALL_CONTEXT.try_with(|context| {
         let Some(fabric) = context.fabric.upgrade() else { return Ok(None); };
         let observation = &context.observation;
@@ -597,6 +647,13 @@ pub enum FaultAction {
     },
     /// Hold the actual receiver's response after its native execution completes.
     PauseAfterDispatch(Arc<Semaphore>),
+    /// Count each decoded membership-handoff probe at its receiver's ingress,
+    /// and hold it there until `gate`, if any, gives it a permit. Other
+    /// journal batches remain untouched.
+    HoldHandoffProbe {
+        gate: Option<Arc<Semaphore>>,
+        seen: Arc<AtomicUsize>,
+    },
     /// End the call's carrier while its receiver still runs, once the gate
     /// opens: the caller sees an ambiguous delivery, and the receiver sees its
     /// handler dropped, as when a stream breaks in the middle of a call.
@@ -761,6 +818,12 @@ impl Fabric {
                 {
                     gate.close();
                 }
+                if let FaultAction::HoldHandoffProbe {
+                    gate: Some(gate), ..
+                } = &rule.action
+                {
+                    gate.close();
+                }
             }
         }
     }
@@ -823,7 +886,8 @@ impl Fabric {
                     // after the ordinary authenticated receiver decodes them.
                     FaultAction::PauseWriteCommitPublication { .. }
                     | FaultAction::PauseWriteCommitCarriage { .. }
-                    | FaultAction::PauseExactWriteCommitPublication { .. } => false,
+                    | FaultAction::PauseExactWriteCommitPublication { .. }
+                    | FaultAction::HoldHandoffProbe { .. } => false,
                     FaultAction::CaptureTransferReplyAndLoseAfterDispatch { intent_id, .. } => {
                         intent_id.as_ref().is_none_or(|expected| {
                             observation.dfs_intent_id.as_ref() == Some(expected)
@@ -3950,6 +4014,49 @@ impl DfsTestRuntime {
         mounted.reconciler = Some(reconciler);
         Ok(())
     }
+    /// A daemon publishes its node status as it starts, and the record names
+    /// that start. A reopened fixture node publishes it as its daemon would,
+    /// so its return is a committed record the other members can watch. The
+    /// write waits for the cluster KV as the daemon's does, without holding
+    /// up the reopen.
+    fn publish_node_start(&self, node: &NodeId) {
+        let mut client = self.configuration_publisher(node);
+        let now = time::OffsetDateTime::now_utc();
+        let record = sinomo_core::ClusterNodeStatusRecord {
+            cluster_id: self.state.cluster_id.clone(),
+            node_id: node.clone(),
+            process: sinomo_core::node::DAEMON_MAIN_CLUSTER_ROLE.to_string(),
+            availability: sinomo_core::ClusterNodeAvailability::Online,
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            commit: None,
+            target_os: None,
+            target_arch: None,
+            hostname: None,
+            pid: Some(std::process::id()),
+            address: None,
+            bind_address: None,
+            executable: None,
+            rollout: None,
+            daemon_started_at: now
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok(),
+            observed_at: now,
+        };
+        let key = sinomo_core::node::cluster_node_status_key(node);
+        let Ok(put) = sinomo_core::kv::KvOp::put_serde(key, &record, None) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("dfs-fixture-node-start".into())
+            .spawn(move || {
+                let _ = client.txn(sinomo_core::kv::KvTxn {
+                    compares: Vec::new(),
+                    success: vec![put],
+                    failure: Vec::new(),
+                });
+            });
+    }
+
     fn ready_node(&mut self, node: &NodeId) -> Result<(), String> {
         let reconciler = self
             .nodes
@@ -4385,17 +4492,170 @@ impl DfsTestRuntime {
             crate::metadata_records::dfs_now_unix_nanos(),
         )
         .map_err(|error| error.to_string())?;
-        let committed = DfsControlPlaneStore::new(control.as_mut())
-            .compare_and_put_placement_update(&expected, &desired, &job)
-            .map_err(|error| error.to_string())?;
+        // A placement job's page or repair may hold the placement permit: the
+        // Apply waits on the actor's publication for its release and runs
+        // again, with no attempt cap. The guard only names a holder that
+        // never releases it.
+        let key = crate::placement_authority_permit_key(&crate::sifs_file_system_id());
+        let release_guard = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let committed = loop {
+            let mut publication = self.authority_publication(actor)?;
+            let before = crate::placement::placement_permit_publication_revision(
+                &publication.borrow_and_update(),
+                &key,
+            );
+            match DfsControlPlaneStore::new(control.as_mut())
+                .compare_and_put_placement_update(&expected, &desired, &job)
+            {
+                Err(sinomo_core::kv::KvError::Busy { path }) if path.starts_with(&key) => {
+                    if !self.wait_for_placement_permit_release(publication, before, release_guard) {
+                        return Err(format!(
+                            "the placement permit's holder never released it: {path}"
+                        ));
+                    }
+                }
+                result => break result.map_err(|error| error.to_string())?,
+            }
+        };
         let Some(committed) = committed else {
             return Err("normal placement Apply rejected a changed current configuration".into());
         };
+        // As the daemon's Apply does, return once the actor's configuration
+        // publication shows the commit: a read through the actor right after
+        // the Apply then sees the rule.
+        self.wait_configuration_published(actor, committed.revision, Duration::from_secs(60))?;
         Ok(committed.reconciliation)
+    }
+
+    /// Block until `node`'s configuration publication covers `revision`, or
+    /// until `budget` ends. It only watches the publication.
+    fn wait_configuration_published(
+        &self,
+        node: &NodeId,
+        revision: sinomo_core::kv::KvRevision,
+        budget: Duration,
+    ) -> Result<(), String> {
+        let key = crate::control_plane::file_system_config_key(&crate::sifs_file_system_id());
+        let mut publication = self.authority_publication(node)?;
+        let (seen, published) = std::sync::mpsc::channel();
+        self.runtime_handle().spawn(async move {
+            if publication
+                .wait_for(|current| {
+                    current
+                        .covering_revision(&key)
+                        .is_some_and(|covered| covered >= revision)
+                })
+                .await
+                .is_ok()
+            {
+                let _ = seen.send(());
+            }
+        });
+        published.recv_timeout(budget).map_err(|_| {
+            format!(
+                "{node}'s configuration publication did not reach revision {revision:?} within {budget:?}"
+            )
+        })
     }
 
     pub fn data_dir(&self, node: &NodeId) -> &SinomoDataDir {
         &self.nodes[node].data_dir
+    }
+
+    /// The configuration publication of `node`'s metadata authority: what a
+    /// test that met a held placement permit waits on for its release.
+    pub(crate) fn authority_publication(
+        &self,
+        node: &NodeId,
+    ) -> Result<tokio::sync::watch::Receiver<Arc<crate::DfsConfigurationSnapshot>>, String> {
+        let paths = sinomo_core::network::ClusterPaths::new(self.data_dir(node));
+        let state = sinomo_core::cluster::read_cluster_state_without_kv(&paths)
+            .map_err(|error| error.to_string())?;
+        let runtime = self.runtime_handle();
+        Ok(
+            crate::runtime_host::daemon_dfs_metadata_authority_generation_for_identity(
+                &paths,
+                &state.cluster_id,
+                node,
+                Some(&runtime),
+            )
+            .map_err(|error| error.to_string())?
+            .subscribe_configuration_snapshot(),
+        )
+    }
+
+    /// Block until `node`'s publication shows `job` finished, completed or
+    /// failed, or until `budget` ends. The nodes' own maintenance runs a job
+    /// at once; a test that works under the job's subtree after the Apply
+    /// starts from the finished job, so the job's pages and repairs do not
+    /// run under the test's own steps.
+    pub fn wait_placement_job_finished(
+        &self,
+        node: &NodeId,
+        job: &DfsPlacementReconciliationJob,
+        budget: Duration,
+    ) -> Result<DfsPlacementReconciliationJob, String> {
+        let key =
+            crate::control_plane::placement_reconciliation_key(&job.file_system_id, &job.job_id);
+        let mut publication = self.authority_publication(node)?;
+        let (seen, finished) = std::sync::mpsc::channel();
+        self.runtime_handle().spawn(async move {
+            let mut current = None;
+            let _ = publication
+                .wait_for(|snapshot| {
+                    current = snapshot
+                        .entry(&key)
+                        .flatten()
+                        .and_then(|entry| entry.decode::<DfsPlacementReconciliationJob>().ok())
+                        .filter(|job| job.state.is_terminal());
+                    current.is_some()
+                })
+                .await;
+            if let Some(job) = current {
+                let _ = seen.send(job);
+            }
+        });
+        finished.recv_timeout(budget).map_err(|_| {
+            let current = self.shared_control_plane().ok().and_then(|control| {
+                control.with_client(|kv| {
+                    DfsControlPlaneStore::new(kv.as_mut())
+                        .placement_reconciliation(&job.file_system_id, &job.job_id)
+                        .ok()
+                        .flatten()
+                })
+            });
+            format!(
+                "placement job {} did not finish within {budget:?}: {current:?}",
+                job.job_id
+            )
+        })
+    }
+
+    /// Block until `publication` shows the SIFS placement permit released
+    /// since `before`, the revision read before the permit was found held, or
+    /// until `deadline`. Returns whether it was released.
+    pub(crate) fn wait_for_placement_permit_release(
+        &self,
+        mut publication: tokio::sync::watch::Receiver<Arc<crate::DfsConfigurationSnapshot>>,
+        before: Option<sinomo_core::kv::KvRevision>,
+        deadline: std::time::Instant,
+    ) -> bool {
+        let key = crate::placement_authority_permit_key(&crate::sifs_file_system_id());
+        let (seen, released) = std::sync::mpsc::channel();
+        self.runtime_handle().spawn(async move {
+            if publication
+                .wait_for(|current| {
+                    crate::placement::placement_permit_released_since(current, &key, before)
+                })
+                .await
+                .is_ok()
+            {
+                let _ = seen.send(());
+            }
+        });
+        released
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .is_ok()
     }
 
     /// The node whose committed KV [`Self::kv_read_authority`] reads.
@@ -5527,6 +5787,14 @@ impl DfsTestRuntime {
             .expect("native fixture fault rules")
             .clear();
     }
+    /// Remove only the fault rules on `route`; the others stay installed.
+    pub fn clear_route_faults(&self, route: &str) {
+        self.fabric
+            .faults
+            .lock()
+            .expect("native fixture fault rules")
+            .retain(|rule| rule.route.as_deref() != Some(route));
+    }
     pub fn assert_fault_budgets(&self) -> Result<(), String> {
         if self.fabric.exhausted_budgets.load(Ordering::Relaxed) == 0 {
             Ok(())
@@ -5984,6 +6252,7 @@ impl DfsTestRuntime {
         self.mount_node(&node)?;
         self.wait_native_authority(&node)?;
         self.ready_node(&node)?;
+        self.publish_node_start(&node);
         if let Some(action) = action {
             let deadline =
                 tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
@@ -6913,7 +7182,9 @@ pub(crate) fn observe_native_kv_reply(
 
 impl DfsTestRuntime {
     /// Lose the reply of an actual native KV request after it committed.
-    /// The callback decides per request; `Ok` delivers the reply unchanged.
+    /// The callback decides per request whose transaction succeeded; `Ok`
+    /// delivers the reply unchanged. A refused compare committed nothing, so
+    /// its reply is never offered to the callback.
     pub fn native_kv_reply_hook(
         &self,
         node: &NodeId,

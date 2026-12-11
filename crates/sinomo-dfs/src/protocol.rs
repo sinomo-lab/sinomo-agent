@@ -1447,6 +1447,13 @@ pub enum DfsNamespacePosixError {
         operation_id: String,
         predecessors: Vec<String>,
     },
+    /// Retriable: another live holder has the placement job's permit, and the
+    /// request had no budget to wait for its release. Nothing ran; the
+    /// requester runs again on the publication that shows the permit released.
+    PlacementPermitHeld {
+        file_system_id: DfsFileSystemId,
+        job_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]

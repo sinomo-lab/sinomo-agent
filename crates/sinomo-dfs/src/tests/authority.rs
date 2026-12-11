@@ -3403,9 +3403,26 @@ fn repair_command_accepts_newer_authority_shard_when_receiver_view_is_stale() {
     let mut policy = DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 1, 2).unwrap();
     policy.required_node_ids = vec![old_primary.clone(), target.clone()];
     policy.forbidden_node_ids = vec![current_primary.clone()];
-    runtime
+    let job = runtime
         .apply_placement_policy(&old_primary, path, DfsPlacementScope::Subtree, policy)
         .unwrap();
+    // The nodes' own maintenance runs the rule's job. The write starts from
+    // the finished job, so no page of it reconciles the file later: its
+    // retirement of the write's intent is a prepare on `services` that the
+    // handoff below can leave to the successor, whose recovery `next`, opened
+    // under the earlier publication storage, cannot publish.
+    let finished = runtime
+        .wait_placement_job_finished(
+            &runtime.root_shard().unwrap().primary_node_id,
+            &job,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(
+        finished.state,
+        crate::DfsPlacementReconciliationState::Completed,
+        "{finished:?}"
+    );
     runtime.wait_published_configuration_current(&old_primary).unwrap();
     deny_native_read_repair(&runtime, &old_primary, &target);
     let mut writer = runtime.client(&old_primary).unwrap();
@@ -3534,13 +3551,26 @@ fn repair_command_accepts_newer_authority_shard_when_receiver_view_is_stale() {
     // handoff can activate through the two actual assignment majorities and
     // both real primaries while its configuration rebuild remains withheld.
     let handoff_deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
-    let reconciled = source.reconcile_pending_metadata_shard_membership_handoffs(
-        &configs,
-        sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
-    );
-    let completed = runtime
-        .observe_completed_native_handoff(&control, &handoff, handoff_deadline)
-        .unwrap();
+    // Each call sends the probes that are due and returns; the call, or the
+    // normal owner's tick, that finds the acknowledgements recorded so far
+    // safe activates the handoff.
+    let (reconciled, completed) = loop {
+        let reconciled = source.reconcile_pending_metadata_shard_membership_handoffs(
+            &configs,
+            sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+        );
+        let completed = runtime
+            .observe_completed_native_handoff(
+                &control,
+                &handoff,
+                Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+            )
+            .unwrap();
+        if completed.is_some() || Instant::now() >= handoff_deadline {
+            break (reconciled, completed);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
     assert_eq!(
         completed.as_ref(),
         Some(&handoff.desired_shard),

@@ -35,12 +35,13 @@ pub struct DfsPendingMaintenanceWork {
     pub due_repair_attempt_count: usize,
     pub unattempted_repair_count: usize,
     pub next_repair_retry_unix_nanos: Option<u64>,
-    pub due_time_based_maintenance_count: usize,
-    pub next_time_based_maintenance_unix_nanos: Option<u64>,
     pub deferred_work_count: usize,
     pub pending_namespace_job_count: usize,
 
     pub actionable_placement_reconciliation_count: usize,
+    /// Placement jobs that could advance but whose last page failed: due
+    /// again on the maintenance failure fallback, not at once.
+    pub failed_placement_reconciliation_count: usize,
     pub metadata_replica_lag_count: usize,
     pub pending_local_membership_handoff_count: usize,
     pub completed_local_primary_handoff_rebind_count: usize,
@@ -48,7 +49,14 @@ pub struct DfsPendingMaintenanceWork {
     pub mounted_mutation_recoverable_exact_count: usize,
     pub mounted_mutation_recoverable_full_count: usize,
     pub mounted_mutation_overflow_count: usize,
+    /// When the outbox scan stopped at its bound after making progress: the
+    /// probe runs again at once to continue it.
     pub next_mounted_mutation_reprobe_unix_nanos: Option<u64>,
+    /// Outbox entries that only an operator's repair unblocks.
+    pub mounted_mutation_awaiting_repair_count: usize,
+    /// The leases blocked mounted-mutation markers wait on; each release
+    /// is an event for the outbox.
+    pub mounted_mutation_blocking_leases: Vec<crate::MountedSifsMutationBlockingLease>,
     /// Work (a namespace job or a pending request) that is to run because the
     /// read it handed off came back, or because the event its unanswered read
     /// waited for came, and that has not run since.
@@ -74,12 +82,12 @@ impl DfsPendingMaintenanceWork {
             || self.pending_repair_count > 0
             || self.pending_namespace_job_count > 0
             || self.actionable_placement_reconciliation_count > 0
+            || self.failed_placement_reconciliation_count > 0
             || self.metadata_replica_lag_count > 0
             || self.pending_local_membership_handoff_count > 0
             || self.completed_local_primary_handoff_rebind_count > 0
             || self.mounted_mutation_recoverable_exact_count > 0
             || self.mounted_mutation_recoverable_full_count > 0
-            || self.due_time_based_maintenance_count > 0
             || self.due_handed_off_read_count > 0
     }
 
@@ -95,14 +103,12 @@ impl DfsPendingMaintenanceWork {
             || self.mounted_mutation_recoverable_full_count > 0
             || self.due_repair_attempt_count > 0
             || self.unattempted_repair_count > 0
-            || self.due_time_based_maintenance_count > 0
             || self.due_handed_off_read_count > 0
     }
 
     pub fn next_maintenance_deadline_unix_nanos(&self) -> Option<u64> {
         self.next_repair_retry_unix_nanos
             .into_iter()
-            .chain(self.next_time_based_maintenance_unix_nanos)
             .chain(self.next_mounted_mutation_reprobe_unix_nanos)
             .min()
     }
@@ -110,6 +116,31 @@ impl DfsPendingMaintenanceWork {
     pub fn has_deferred_work(&self) -> bool {
         self.deferred_work_count > 0
     }
+}
+
+/// The nodes whose maintenance failure fallback has come due since their last
+/// placement page: that page may run a placement job whose last page failed.
+/// Such a job runs again only then, so a page that records its error, and in
+/// doing so rewrites its job record, cannot wake itself into a loop.
+static FAILED_PLACEMENT_RETRY_DUE: std::sync::Mutex<
+    std::collections::BTreeSet<std::path::PathBuf>,
+> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The node's maintenance failure fallback came due.
+pub(crate) fn failed_placement_retry_due(data_root: &std::path::Path) {
+    FAILED_PLACEMENT_RETRY_DUE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(data_root.to_path_buf());
+}
+
+/// Whether the node's next placement page may retry a failed job; taking
+/// it ends that permission.
+pub(crate) fn take_failed_placement_retry(data_root: &std::path::Path) -> bool {
+    FAILED_PLACEMENT_RETRY_DUE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(data_root)
 }
 
 /// The report of a jobs turn, which runs only the namespace jobs pass.
@@ -203,7 +234,7 @@ pub fn dfs_maintenance_report_reached_limit(report: &DfsMaintenanceTickReport) -
 pub(crate) fn placement_page_can_continue(job: &crate::DfsPlacementReconciliationJob) -> bool {
     // Finishing a job or its scan is progress too. The post-pass work
     // classifier decides whether another job/verification pass is ready;
-    // do not insert the routine timer between those productive phases.
+    // those productive phases continue at once.
     job.state.is_terminal()
         || (job.last_error.is_none()
             && (job.cursor.is_some()
@@ -617,14 +648,14 @@ pub fn dfs_pending_reactive_maintenance_work_from_authority_entries(
             "/",
         )?
         .is_none_or(|shard| shard.primary_node_id == *local_node_id);
-    let actionable_placement_reconciliation_count = if placement_is_local {
+    let placement = if placement_is_local {
         crate::control_plane::placement_reconciliation_pending_work_from_authority_entries(
             &crate::sifs_file_system_id(),
             authority_entries,
             executor.need_count,
         )?
     } else {
-        0
+        crate::control_plane::DfsPlacementPendingWork::default()
     };
     let pending_local_membership_handoff_count = membership_handoffs
         .iter()
@@ -642,7 +673,8 @@ pub fn dfs_pending_reactive_maintenance_work_from_authority_entries(
         due_handed_off_read_count: crate::read_handoff::due_count(&data_dir.root()),
         due_repair_attempt_count,
         next_repair_retry_unix_nanos,
-        actionable_placement_reconciliation_count,
+        actionable_placement_reconciliation_count: placement.actionable,
+        failed_placement_reconciliation_count: placement.failed,
         pending_local_membership_handoff_count,
         completed_local_primary_handoff_rebind_count,
         deferred_work_count: mounted_mutation_work.deferred_work_count,
@@ -654,6 +686,9 @@ pub fn dfs_pending_reactive_maintenance_work_from_authority_entries(
         mounted_mutation_overflow_count: mounted_mutation_work.mounted_mutation_overflow_count,
         next_mounted_mutation_reprobe_unix_nanos: mounted_mutation_work
             .next_mounted_mutation_reprobe_unix_nanos,
+        mounted_mutation_blocking_leases: mounted_mutation_work.mounted_mutation_blocking_leases,
+        mounted_mutation_awaiting_repair_count: mounted_mutation_work
+            .mounted_mutation_awaiting_repair_count,
         ..DfsPendingMaintenanceWork::default()
     })
 }
@@ -1404,7 +1439,6 @@ pub const DEFAULT_DFS_NAMESPACE_JOB_MAINTENANCE_MAX_STEPS_PER_JOB: usize = 1024;
 
 pub const DEFAULT_DFS_WRITE_INTENT_MAINTENANCE_MAX_RECORDS: usize = 256;
 pub const DEFAULT_DFS_PLACEMENT_RECONCILIATION_MAX_OBJECTS: usize = 256;
-pub const DEFAULT_DFS_STALE_WRITE_INTENT_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_DFS_TOMBSTONE_COMPACTION_MIN_AGE: Duration =
     Duration::from_secs(7 * 24 * 60 * 60);
 pub const DEFAULT_DFS_TOMBSTONE_COMPACTION_MAX_RECORDS: u64 = 256;
@@ -2081,7 +2115,6 @@ pub struct DfsMaintenanceTickOptions {
     pub namespace_job_max_steps_per_job: usize,
 
     pub write_intent_max_records: usize,
-    pub stale_write_intent_min_age: Duration,
     pub placement_reconciliation_max_objects: usize,
     pub repair_max_jobs: usize,
     pub lifecycle: DfsMaintenanceRunOptions,
@@ -2169,7 +2202,6 @@ impl Default for DfsMaintenanceTickOptions {
                 DEFAULT_DFS_NAMESPACE_JOB_MAINTENANCE_MAX_STEPS_PER_JOB,
 
             write_intent_max_records: DEFAULT_DFS_WRITE_INTENT_MAINTENANCE_MAX_RECORDS,
-            stale_write_intent_min_age: DEFAULT_DFS_STALE_WRITE_INTENT_MIN_AGE,
             placement_reconciliation_max_objects: DEFAULT_DFS_PLACEMENT_RECONCILIATION_MAX_OBJECTS,
             repair_max_jobs: usize::MAX,
             lifecycle: DfsMaintenanceRunOptions::default(),
@@ -2537,9 +2569,11 @@ pub fn run_dfs_maintenance_tick_with_host<T: DfsMessageTransport>(
     // conflict, intent, or lifecycle maintenance so a marker surviving restart
     // cannot prevent the only production path that activates or rebinds its
     // authority generation.
-    service.reconcile_pending_metadata_shard_membership_handoffs(
+    service.reconcile_pending_metadata_shard_membership_handoffs_until_cancelled(
         &metadata_shards,
         options.metadata_replication.target_timeout,
+        &|| false,
+        Some(data_dir),
     )?;
     // A cluster KV snapshot can become visible before its DFS shard topology
     // is bootstrapped. Scanning with a zero execution budget preserves durable
@@ -2566,10 +2600,8 @@ pub fn run_dfs_maintenance_tick_with_host<T: DfsMessageTransport>(
         .map_err(|error| DfsError::Metadata {
             message: error.to_string(),
         })?;
-    let write_intents = service.reconcile_stale_write_intents_bounded(
-        options.write_intent_max_records,
-        options.stale_write_intent_min_age,
-    )?;
+    let write_intents =
+        service.reconcile_stale_write_intents_bounded(options.write_intent_max_records)?;
     // Placement eligibility counts the executor's current repair needs; the
     // node-local queue schedules nothing.
     let pending_repair_count =
@@ -2759,9 +2791,13 @@ where
         if turn.phase() == Phase::Handoff {
             #[cfg(test)]
             phase_runs::record(&data_dir.root(), phase_runs::HANDOFF);
-            service.reconcile_pending_metadata_shard_membership_handoffs(
+            // A handoff still short of its acknowledgements continues on the
+            // tick each arriving acknowledgement wakes.
+            service.reconcile_pending_metadata_shard_membership_handoffs_until_cancelled(
                 &metadata_shards,
                 options.metadata_replication.target_timeout,
+                &|| false,
+                Some(data_dir),
             )?;
             turn.advance(Phase::NamespaceRequests);
             tokio::task::yield_now().await;
@@ -2806,10 +2842,8 @@ where
             tokio::task::yield_now().await;
         }
         if turn.phase() == Phase::WriteIntents {
-            turn.report().write_intents = service.reconcile_stale_write_intents_bounded(
-                options.write_intent_max_records,
-                options.stale_write_intent_min_age,
-            )?;
+            turn.report().write_intents =
+                service.reconcile_stale_write_intents_bounded(options.write_intent_max_records)?;
             if fair_resume
                 && options.write_intent_max_records > 0
                 && turn.report().write_intents.scan_has_more
@@ -3113,9 +3147,107 @@ pub(crate) mod phase_runs {
     pub(crate) const JOBS_TURN_LAUNCH: &str = "jobs_turn_launch";
     pub(crate) const WRITES_TURN_LAUNCH: &str = "writes_turn_launch";
     pub(crate) const LAUNCH_RETURN: &str = "launch_return";
+    /// A full tick that completed with nothing left at its bound.
+    pub(crate) const PASS_END: &str = "pass_end";
+    /// A probe of the node's reactive maintenance work.
+    pub(crate) const PROBE: &str = "probe";
+    /// A maintenance placement page an object's primary ended because it
+    /// found the placement permit held.
+    pub(crate) const PLACEMENT_PAGE_PERMIT_HELD: &str = "placement_page_permit_held";
 
     static RUNS: Mutex<BTreeMap<(PathBuf, &'static str), u64>> = Mutex::new(BTreeMap::new());
     static LAUNCHES: Mutex<BTreeMap<PathBuf, Vec<&'static str>>> = Mutex::new(BTreeMap::new());
+    static TICK_HOLDS: Mutex<BTreeMap<PathBuf, tokio::sync::watch::Sender<bool>>> =
+        Mutex::new(BTreeMap::new());
+    static AFTER_TICK_HOLDS: Mutex<BTreeMap<PathBuf, tokio::sync::watch::Sender<bool>>> =
+        Mutex::new(BTreeMap::new());
+
+    /// Holds the node's maintenance loop after each full tick that completes
+    /// with nothing left at its bound, before the probe that follows it,
+    /// until dropped.
+    pub(crate) struct AfterPassEndHold(PathBuf);
+
+    pub(crate) fn hold_after_pass_end(root: &Path) -> AfterPassEndHold {
+        AFTER_TICK_HOLDS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(root.to_path_buf())
+            .or_insert_with(|| tokio::sync::watch::Sender::new(false))
+            .send_replace(true);
+        AfterPassEndHold(root.to_path_buf())
+    }
+
+    impl Drop for AfterPassEndHold {
+        fn drop(&mut self) {
+            if let Some(hold) = AFTER_TICK_HOLDS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&self.0)
+            {
+                hold.send_replace(false);
+            }
+        }
+    }
+
+    /// Waits while an [`AfterPassEndHold`] holds the node's loop.
+    pub(crate) async fn after_pass_end_released(root: &Path) {
+        let Some(mut held) = AFTER_TICK_HOLDS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(root)
+            .map(tokio::sync::watch::Sender::subscribe)
+        else {
+            return;
+        };
+        while *held.borrow_and_update() {
+            if held.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Holds each full tick the node's maintenance loop launches, after its
+    /// launch is recorded and before it runs, until dropped.
+    pub(crate) struct FullTickHold(PathBuf);
+
+    pub(crate) fn hold_full_ticks(root: &Path) -> FullTickHold {
+        TICK_HOLDS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(root.to_path_buf())
+            .or_insert_with(|| tokio::sync::watch::Sender::new(false))
+            .send_replace(true);
+        FullTickHold(root.to_path_buf())
+    }
+
+    impl Drop for FullTickHold {
+        fn drop(&mut self) {
+            if let Some(hold) = TICK_HOLDS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&self.0)
+            {
+                hold.send_replace(false);
+            }
+        }
+    }
+
+    /// Waits while a [`FullTickHold`] holds the node's full ticks.
+    pub(crate) async fn full_tick_released(root: &Path) {
+        let Some(mut held) = TICK_HOLDS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(root)
+            .map(tokio::sync::watch::Sender::subscribe)
+        else {
+            return;
+        };
+        while *held.borrow_and_update() {
+            if held.changed().await.is_err() {
+                return;
+            }
+        }
+    }
 
     /// One recorded launch of the maintenance loop. Dropping it records
     /// that what the loop launched has returned.

@@ -109,6 +109,23 @@ fn native_routine_authority_wait_yields_to_reciprocal_foreground_authority() {
         )
     );
 
+    // The setup's writes woke B's maintenance, which may have stopped a pass
+    // at a page bound. Finish that pass, so the Routine turn below begins a
+    // fresh one at its handoff and namespace-request phases.
+    let finished = (0..16).any(|_| {
+        native
+            .maintenance_tick(
+                &maintenance_node,
+                sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+            )
+            .unwrap()
+            .outcome
+            == Ok(DaemonDfsMaintenanceTickOutcome::Completed {
+                reached_limit: false,
+            })
+    });
+    assert!(finished, "B's maintenance completes its current pass");
+
     // A real encoded stable mkdir reaches durable preparation, then loses its
     // authority confirmation. Its pending request makes the SAME immutable
     // body eligible for ordinary Routine namespace recovery.

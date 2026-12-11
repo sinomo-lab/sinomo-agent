@@ -42,8 +42,15 @@
 //! a fence that refused a publication is dropped; either marks it due and
 //! wakes the node's maintenance.
 //!
-//! The records live in memory. After a restart no step holds a claim, and the
-//! startup maintenance pass runs every Running job again.
+//! A served namespace request has a driver of its own: the served call. While
+//! a call serves the request, across every phase it hands to its host,
+//! maintenance does not recover the request. It records its wait here, and
+//! the end of the last call serving the request marks it due and wakes the
+//! node's maintenance.
+//!
+//! The records live in memory. After a restart no step holds a claim and no
+//! call serves a request, and the startup maintenance pass runs every Running
+//! job again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -63,6 +70,76 @@ type Waiter = (PathBuf, DfsReadOwner);
 /// wait for each claim's release.
 static CLAIMS: Mutex<BTreeMap<(NodeId, String), BTreeSet<Waiter>>> = Mutex::new(BTreeMap::new());
 static RELEASED: Condvar = Condvar::new();
+
+/// The requests served calls drive, by node, requester and request id: how
+/// many calls serve each, and the maintenance owners that wait for the last
+/// one to end.
+type ServedRequest = (NodeId, NodeId, String);
+static SERVED: Mutex<BTreeMap<ServedRequest, (usize, BTreeSet<Waiter>)>> =
+    Mutex::new(BTreeMap::new());
+
+/// One served call's drive of a namespace request. Dropping the last one
+/// lets maintenance recover the request.
+#[derive(Debug)]
+pub(crate) struct DfsServedRequestDrive(ServedRequest);
+
+impl Drop for DfsServedRequestDrive {
+    fn drop(&mut self) {
+        let mut served = SERVED.lock().unwrap_or_else(|error| error.into_inner());
+        let Some((calls, _)) = served.get_mut(&self.0) else {
+            return;
+        };
+        *calls = calls.saturating_sub(1);
+        if *calls > 0 {
+            return;
+        }
+        let waiters = served.remove(&self.0).map(|(_, waiters)| waiters);
+        drop(served);
+        wake(waiters.unwrap_or_default());
+    }
+}
+
+/// A served call on `node` drives the request `request_id` of
+/// `requester_node_id` until the returned drive is dropped.
+pub(crate) fn drive_served_request(
+    node: &NodeId,
+    requester_node_id: &NodeId,
+    request_id: &str,
+) -> DfsServedRequestDrive {
+    let key = (
+        node.clone(),
+        requester_node_id.clone(),
+        request_id.to_owned(),
+    );
+    SERVED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(key.clone())
+        .or_default()
+        .0 += 1;
+    DfsServedRequestDrive(key)
+}
+
+/// Whether a served call on `node` drives the request. If one does and
+/// `waiter` is given, that owner runs again when the last call ends.
+pub(crate) fn served_request_driven(
+    node: &NodeId,
+    requester_node_id: &NodeId,
+    request_id: &str,
+    waiter: Option<Waiter>,
+) -> bool {
+    let key = (
+        node.clone(),
+        requester_node_id.clone(),
+        request_id.to_owned(),
+    );
+    let mut served = SERVED.lock().unwrap_or_else(|error| error.into_inner());
+    let Some((_, waiters)) = served.get_mut(&key) else {
+        return false;
+    };
+    waiters.extend(waiter);
+    true
+}
 
 /// The owners whose job step a guard or fence refused as busy, by node.
 static BUSY: Mutex<BTreeMap<NodeId, BTreeSet<Waiter>>> = Mutex::new(BTreeMap::new());
@@ -261,6 +338,36 @@ fn wake(waiters: BTreeSet<Waiter>) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_served_request_is_its_calls_until_the_last_call_ends() {
+        let node = NodeId::from_legacy_named("served-request-drive-node").unwrap();
+        let requester = NodeId::from_legacy_named("served-request-drive-requester").unwrap();
+        let root = PathBuf::from("/served-request-drive-root");
+        let owner = DfsReadOwner::request(&requester, "request-1");
+        assert!(!served_request_driven(&node, &requester, "request-1", None));
+        let first = drive_served_request(&node, &requester, "request-1");
+        let second = drive_served_request(&node, &requester, "request-1");
+        assert!(served_request_driven(
+            &node,
+            &requester,
+            "request-1",
+            Some((root.clone(), owner.clone()))
+        ));
+        drop(first);
+        assert!(
+            served_request_driven(&node, &requester, "request-1", None),
+            "another call still drives it"
+        );
+        assert!(!crate::read_handoff::due_owners(&root).contains(&owner));
+        drop(second);
+        assert!(!served_request_driven(&node, &requester, "request-1", None));
+        assert!(
+            crate::read_handoff::due_owners(&root).contains(&owner),
+            "the last call's end marks the waiting recovery due"
+        );
+        crate::read_handoff::forget(&root, &owner);
+    }
 
     #[test]
     fn one_driver_holds_a_step_and_its_release_wakes_the_waiters() {

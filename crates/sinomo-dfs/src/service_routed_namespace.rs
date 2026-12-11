@@ -1565,6 +1565,28 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         })
     }
 
+    /// Whether `request` started a job this node recorded as parked on a
+    /// shard's storage, at the step its record still runs next.
+    fn namespace_request_job_is_parked(
+        &self,
+        request: &DfsNamespaceRequestRecord,
+    ) -> Result<bool, DfsError> {
+        let Some(job_id) = crate::maintenance::storage_waits::parked_job_of_request(
+            &self.node_id,
+            &request.file_system_id,
+            &request.requester_node_id,
+            &request.request_id,
+        ) else {
+            return Ok(false);
+        };
+        let Some(backend) = self.metadata_backend.as_ref() else {
+            return Ok(false);
+        };
+        Ok(backend.get_namespace_job(&job_id)?.is_some_and(|job| {
+            !crate::maintenance::storage_waits::job_storage_waits(&self.node_id, &job).is_empty()
+        }))
+    }
+
     pub(crate) fn recover_pending_namespace_requests_bounded(
         &mut self,
         max_requests: usize,
@@ -1752,6 +1774,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .as_deref()
                 .is_some_and(|root| crate::read_handoff::waiting(root, &owner))
             {
+                continue;
+            }
+            // A request whose job is parked on a shard's storage runs again
+            // when that storage activates, whose event drops the park.
+            if self.namespace_request_job_is_parked(&request)? {
+                continue;
+            }
+            // A request a served call still drives is that call's: it runs
+            // here only once the last such call ends, which marks it due.
+            if crate::maintenance::job_claims::served_request_driven(
+                &self.node_id,
+                &request.requester_node_id,
+                &request.request_id,
+                reads
+                    .as_deref()
+                    .map(|root| (root.to_path_buf(), owner.clone())),
+            ) {
                 continue;
             }
 

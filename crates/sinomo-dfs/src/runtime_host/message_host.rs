@@ -41,6 +41,10 @@ pub(crate) enum DaemonDfsPreDispatchTestPoint<'a> {
     },
     #[cfg(test)]
     PlacementPermitRetry,
+    /// A repair receipt found its placement permit held and ended its
+    /// attempt as one awaiting authority.
+    #[cfg(test)]
+    ReceiptPermitHeld,
     #[cfg(test)]
     LocalPlacementAuthorityAcquired {
         job_id: &'a str,
@@ -56,6 +60,13 @@ pub(crate) enum DaemonDfsPreDispatchTestPoint<'a> {
     #[cfg(test)]
     BeforeMetadataEffectPrepare {
         payload: &'a crate::DfsPreparedOperationPayload,
+    },
+    /// A served file sync handed its request back to wait for the repair
+    /// executor's progress, with its lanes and admission released.
+    #[cfg(test)]
+    AwaitRepairProgress {
+        object_id: &'a crate::DfsObjectId,
+        version: &'a crate::DfsVersion,
     },
     ExactLaneCacheAccess,
     BeforePreflightFence,
@@ -5728,6 +5739,19 @@ async fn handle_served_daemon_dfs_message(
             ),
         });
     }
+    // A served namespace request is driven by this call, across every phase
+    // it hands to the host and its blocking execution: maintenance does not
+    // recover the request until the call ends.
+    let request_drive = match &command.routed_message.message {
+        sinomo_dfs::DfsNetworkMessage::NamespaceRequest(request) => Some(Arc::new(
+            crate::maintenance::job_claims::drive_served_request(
+                &peer_snapshot.local_node_id,
+                &request.requesting_node_id,
+                &request.request_id,
+            ),
+        )),
+        _ => None,
+    };
     let uses_content_read_lane = daemon_dfs_message_uses_content_read_lane(&command);
     let mut metadata_authority_preflight = if !uses_content_read_lane {
         // Complete or join authority I/O before even the shared content-store
@@ -6305,8 +6329,10 @@ async fn handle_served_daemon_dfs_message(
         // The blocking mutation observes the requester's budget and departure
         // at its waits, so either ends the served wait and releases admission.
         let process_served = served.clone();
+        let process_request_drive = request_drive.clone();
         let execution = served.enter_execution();
         let (result, blocking_queue, blocking_work) = tokio::task::spawn_blocking(move || {
+            let _request_drive = process_request_drive;
             let _entered = blocking_span.enter();
             drop(queue_span);
             let _work = tracing::trace_span!(target: "sinomo.perf", "dfs.message.work",
@@ -6466,6 +6492,20 @@ async fn handle_served_daemon_dfs_message(
             DaemonDfsMessageDispatchAttempt::RemoteNamespacePhase(original, phase) => {
                 // The selected service mutex, checkout and mutation admission
                 // have all ended. Only the actual source fences/owner remain.
+                #[cfg(test)]
+                if let crate::source_adoption::RemoteNamespacePhase::AwaitRepairProgress(wait) =
+                    &*phase
+                    && let Some(hook) = daemon_dfs_pre_dispatch_test_hook(&data_dir)
+                {
+                    hook(
+                        DaemonDfsPreDispatchTestPoint::AwaitRepairProgress {
+                            object_id: &wait.object_id,
+                            version: &wait.version,
+                        },
+                        Some(&original),
+                        None,
+                    )?;
+                }
                 completed_remote_phase = Some(
                     dispatch_daemon_dfs_remote_namespace_phase(
                         &data_dir,
@@ -6778,7 +6818,7 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
         daemon_dfs_require_retained_authority(&preflight.authority, preflight.generation)
             .map_err(DaemonDfsAuthorityPreExecutionError::into_dfs_error)?;
         let owner = require_daemon_dfs_data_owner_lock(paths)?;
-        placement = runtime.block_on(placement_admission::acquire_for_receipt(
+        match runtime.block_on(placement_admission::acquire_for_receipt(
             &data_dir,
             &cluster_paths,
             &peer_snapshot,
@@ -6786,7 +6826,43 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
             preflight,
             &owner,
             runtime,
-        ))?;
+        ))? {
+            Some(placement_admission::PlacementAdmissionOutcome::Admitted(dispatch)) => {
+                placement = Some(*dispatch);
+            }
+            Some(placement_admission::PlacementAdmissionOutcome::ReceiptPermitHeld) => {
+                // Another live holder has the placement permit: the attempt
+                // waits for its release, recording no error. The release's
+                // publication wakes the executor, whose repair records it.
+                #[cfg(test)]
+                if let Some(hook) = daemon_dfs_pre_dispatch_test_hook(&data_dir) {
+                    hook(
+                        DaemonDfsPreDispatchTestPoint::ReceiptPermitHeld,
+                        Some(&command),
+                        None,
+                    )?;
+                }
+                if let sinomo_dfs::DfsNetworkMessage::RepairReplicaResponse(response) =
+                    &command.routed_message.message
+                {
+                    crate::repair_executor::repair_executor_attempt_ended(
+                        &peer_snapshot.local_node_id,
+                        &(
+                            response.object_id.clone(),
+                            response.version.clone(),
+                            response.replica_node_id.clone(),
+                        ),
+                        &response.request_id,
+                        crate::repair_executor::DfsRepairAttemptOutcome::AwaitingAuthority,
+                    );
+                }
+                return Ok(sinomo_dfs::DfsMessageResponse {
+                    request_id: command.request_id.clone(),
+                    outbound_messages: Vec::new(),
+                });
+            }
+            None => {}
+        }
     }
     let mut mutation_admission = if background_response {
         let scheduler = daemon_dfs_mutation_scheduler(&data_dir)?;

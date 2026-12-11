@@ -621,11 +621,6 @@ fn committed_guarded_create_and_n_repair(automatic: bool, restart_primary: bool)
     // component's own executor wake; the other drives ordinary maintenance.
     drop(restart_claim_hold);
     native.clear_faults();
-    let normal_interval_allowance = if automatic {
-        crate::DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL
-    } else {
-        Duration::ZERO
-    };
     // An attempt that already failed against the denied target backs off
     // on the executor's single timer; the allowance starts when it is due.
     let retry_due = native
@@ -634,10 +629,7 @@ fn committed_guarded_create_and_n_repair(automatic: bool, restart_primary: bool)
     let until_due = retry_due.map_or(Duration::ZERO, |due| {
         Duration::from_nanos(due.saturating_sub(crate::dfs_now_unix_nanos()))
     });
-    let deadline = Instant::now()
-        + until_due
-        + normal_interval_allowance
-        + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    let deadline = Instant::now() + until_due + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
     loop {
         if receipt_nodes(&inspect) == nodes.iter().cloned().collect() {
             break;

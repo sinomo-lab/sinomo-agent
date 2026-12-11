@@ -407,6 +407,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         )?
                         .unwrap_or_else(|| intent_id.clone());
                     repair_owner_after = Some(repair_owner.clone());
+                    // A served sync's lane holds no owner intent, so the executor meets the permit.
                     self.record_local_pending_write_receipt_if_desired(
                         &repair_owner,
                         &target.object_id,

@@ -555,9 +555,30 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 rejected(&response, response.replica_node_id.clone(), reason.clone()),
             )),
         };
+        // A placement permit held by another live holder, which may wait for
+        // the admission this reply holds, makes the attempt wait for the
+        // permit's release rather than fail: the release's publication wakes
+        // the executor, whose repair records it.
+        let published = match published {
+            Err(DfsError::PlacementPermitBusy { .. }) => Ok((
+                crate::repair_executor::DfsRepairAttemptOutcome::AwaitingAuthority,
+                rejected(
+                    &response,
+                    self.node_id.clone(),
+                    "the placement permit is held; the repair runs again once it is released"
+                        .to_string(),
+                ),
+            )),
+            published => published,
+        };
         // Every exit after the reply ends its attempt; one that failed to
-        // publish counts as a failed attempt with its error.
+        // publish counts as a failed attempt with its error. Waiting for the
+        // permit's release is a state, not a failure: it records no error.
         let (outcome, error) = match &published {
+            Ok((
+                outcome @ crate::repair_executor::DfsRepairAttemptOutcome::AwaitingAuthority,
+                _,
+            )) => (*outcome, None),
             Ok((outcome, event)) => (*outcome, crate::repair_executor::repair_event_error(event)),
             Err(error) => (
                 crate::repair_executor::DfsRepairAttemptOutcome::Failed,

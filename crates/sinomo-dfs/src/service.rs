@@ -445,6 +445,7 @@ fn component_factory_with_selected_layout(
             .publish_event(crate::runtime_host::dfs_placement_event_publication())
             .publish_event(crate::runtime_host::dfs_configuration_event_publication())
             .publish_event(crate::runtime_host::dfs_write_answer_event_publication())
+            .publish_event(crate::runtime_host::dfs_mounted_mutation_event_publication())
             .publish_event(crate::runtime_host::dfs_write_set_event_publication(
                 crate::runtime_host::DFS_WRITE_SET_EVENT_KINDS[0],
             ))
@@ -610,6 +611,10 @@ fn component_factory_with_selected_layout(
                 if let Ok(state) = sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(
                     &ClusterPaths::new(&data_dir),
                 ) {
+                    // Parks recorded by an earlier run of this node's runtime
+                    // are its own: this run's startup pass runs those jobs
+                    // again and records what still waits.
+                    crate::maintenance::storage_waits::forget_node(&state.local_node_id);
                     scope.own_task(
                         "DFS namespace job events",
                         runtime.spawn(crate::namespace_job_events::run_namespace_job_events(
@@ -714,6 +719,18 @@ fn component_factory_with_selected_layout(
                                 state.local_node_id.clone(),
                                 scope.shutdown_receiver(),
                             )),
+                        );
+                        scope.own_task(
+                            "DFS queued placement permit releases",
+                            runtime.spawn(
+                                crate::runtime_host::complete_dfs_queued_placement_permit_releases(
+                                    cluster_paths.clone(),
+                                    runtime.clone(),
+                                    state.cluster_id.to_string(),
+                                    state.local_node_id.clone(),
+                                    scope.shutdown_receiver(),
+                                ),
+                            ),
                         );
                         // Keeping write sets is the shard primary's, on Main.
                         // The test runtime hosts its nodes as embedded Main
@@ -1865,12 +1882,13 @@ mod tests {
                 "feature route remains core-owned {route}"
             );
         }
-        // Four DFS events, the write-set keeper's typed events, the
-        // takeover events and the two namespace job events.
+        // Four DFS events, the mounted-mutation repair event, the write-set
+        // keeper's typed events, the takeover events and the two namespace
+        // job events.
         let publications = &factory.descriptor().event_publications;
         assert_eq!(
             publications.len(),
-            4 + crate::runtime_host::DFS_WRITE_SET_EVENT_KINDS.len()
+            5 + crate::runtime_host::DFS_WRITE_SET_EVENT_KINDS.len()
                 + crate::runtime_host::DFS_TAKEOVER_EVENT_KINDS.len()
                 + 2
         );
@@ -1881,6 +1899,7 @@ mod tests {
                 crate::DFS_NAMESPACE_JOB_PARKED_EVENT_KIND,
                 crate::DFS_NAMESPACE_JOB_COMPLETED_EVENT_KIND,
                 crate::DFS_WRITE_ANSWER_UNCLAIMED_EVENT_KIND,
+                crate::DFS_MOUNTED_MUTATION_REPAIR_NEEDED_EVENT_KIND,
             ])
         {
             assert!(

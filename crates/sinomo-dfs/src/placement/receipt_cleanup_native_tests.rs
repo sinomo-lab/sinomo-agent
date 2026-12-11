@@ -110,8 +110,10 @@ fn native_last_receipt_cleanup(interrupt: bool) {
     let first_visit = AtomicBool::new(true);
     let test_id = intent_id.clone();
     let test_object = object.object_id.clone();
-    // Force a real remote permit holder to overlap a returned repair. While the
-    // reply is parked, a second client must still be able to read this shard.
+    // Force a real remote permit holder to overlap a returned repair. The
+    // reply finds the permit held and hands its attempt back, holding nothing:
+    // a second client can still read this shard, and the release's
+    // publication runs the repair whose reply records the receipt.
     let (arm, start_holder) = std::sync::mpsc::sync_channel(1);
     let (armed, holder_ready) = std::sync::mpsc::sync_channel(1);
     let holder_ready = Mutex::new(holder_ready);
@@ -165,7 +167,7 @@ fn native_last_receipt_cleanup(interrupt: bool) {
                             arm.send(()).unwrap();
                             holder_ready.lock().unwrap().recv_timeout(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT).unwrap();
                         }
-                    DaemonDfsPreDispatchTestPoint::PlacementPermitRetry => { let _ = notify.try_send(()); }
+                    DaemonDfsPreDispatchTestPoint::ReceiptPermitHeld => { let _ = notify.try_send(()); }
                     _ => {}
                 }
             }

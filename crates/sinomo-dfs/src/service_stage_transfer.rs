@@ -1024,6 +1024,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         .confirmed_holders
                         .insert(response.replica_node_id.clone());
                 }
+                // Only pending writes stage; placement intents are created committed.
                 let event =
                     self.with_placement_intent_authority(&response.intent_id, |service, cleanup| {
                         service.recover_write_publications_before_receipt(

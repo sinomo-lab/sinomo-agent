@@ -37,7 +37,7 @@ pub(super) fn daemon_dfs_smoke_options() -> sinomo_dfs::DfsSmokeOptions {
 pub(super) fn daemon_dfs_metadata_publish_schedule_options() -> DfsMetadataPublishScheduleOptions {
     DfsMetadataPublishScheduleOptions {
         max_retry_rounds: DAEMON_DFS_METADATA_PUBLISH_MAX_RETRY_ROUNDS,
-        retry_delay: DAEMON_DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL,
+        retry_delay: DAEMON_DFS_METADATA_PUBLISH_RETRY_INITIAL_DELAY,
         max_retry_delay: DAEMON_DFS_METADATA_PUBLISH_RETRY_MAX_DELAY,
     }
 }

@@ -101,6 +101,11 @@ pub trait DfsMetadataAuthorityHost: Send + Sync {
     /// their conversion kept closed. Work parked on one of them can resume. A
     /// wake only: it grants no authority.
     fn shard_storage_activated(&self, _activated: &BTreeSet<DfsMetadataShardStorageKey>) {}
+    /// A key the node's maintenance probe reads changed in a publication
+    /// since the last report: a filesystem's configuration, a placement job
+    /// or its queue, or a shard's assignment, pending membership handoff or
+    /// completion proof. A wake only: it grants no authority.
+    fn maintenance_inputs_changed(&self) {}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,6 +169,9 @@ pub struct DfsMetadataAuthorityState {
     /// For each shard that activated, the count of `shard_storage_activations`
     /// at its latest activation. One entry per shard bounds it.
     shard_storage_activated: BTreeMap<DfsMetadataShardStorageKey, u64>,
+    /// Changes to the keys the maintenance probe reads (see
+    /// `dfs_maintenance_probe_input`) that can leave work for this node.
+    maintenance_input_changes: u64,
     /// The node whose physical stores the storage generation tracks. With it,
     /// a change to a write-set shard that leaves this node's placement
     /// unchanged rebinds stores in place instead of advancing the storage
@@ -216,6 +224,10 @@ pub struct DfsMetadataAuthorityRuntime {
     /// that activated in publications the host was not yet told of.
     shard_storage_activations_published: AtomicU64,
     shard_storage_activations_unreported: Mutex<BTreeSet<DfsMetadataShardStorageKey>>,
+    /// Maintenance-probe input changes the last publication carried, and the
+    /// count the host was last told of.
+    maintenance_input_changes_published: AtomicU64,
+    maintenance_input_changes_reported: AtomicU64,
     /// Unit fixtures that drive each refresh task by hand opt out of re-sends.
     #[cfg(test)]
     refresh_resend_disabled: AtomicBool,
@@ -370,6 +382,8 @@ impl DfsMetadataAuthorityRuntime {
             refresh_resend: Mutex::default(),
             shard_storage_activations_published: AtomicU64::new(0),
             shard_storage_activations_unreported: Mutex::default(),
+            maintenance_input_changes_published: AtomicU64::new(0),
+            maintenance_input_changes_reported: AtomicU64::new(0),
             #[cfg(test)]
             refresh_resend_disabled: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -645,6 +659,8 @@ impl DfsMetadataAuthorityRuntime {
         if crate::test_runtime::native_configuration_publication_is_held(self) {
             return;
         }
+        self.maintenance_input_changes_published
+            .fetch_max(writer.metadata.maintenance_input_changes, Ordering::AcqRel);
         let activations = writer.metadata.shard_storage_activations;
         let published = self
             .shard_storage_activations_published
@@ -682,6 +698,22 @@ impl DfsMetadataAuthorityRuntime {
         }
         if let Some(host) = self.host() {
             self.report_authority_changed(host.as_ref());
+            self.report_maintenance_inputs_changed(host.as_ref());
+        }
+    }
+
+    /// Tell `host` that keys its maintenance probe reads changed in
+    /// publications since the last report. Callers hold no writer lock.
+    fn report_maintenance_inputs_changed(&self, host: &dyn DfsMetadataAuthorityHost) {
+        let published = self
+            .maintenance_input_changes_published
+            .load(Ordering::Acquire);
+        if self
+            .maintenance_input_changes_reported
+            .fetch_max(published, Ordering::AcqRel)
+            < published
+        {
+            host.maintenance_inputs_changed();
         }
     }
 
@@ -718,10 +750,11 @@ impl DfsMetadataAuthorityRuntime {
             self.publish(&writer);
             authority_changed
         };
-        if authority_changed {
-            self.host()
-                .into_iter()
-                .for_each(|host| self.report_authority_changed(host.as_ref()));
+        if let Some(host) = self.host() {
+            if authority_changed {
+                self.report_authority_changed(host.as_ref());
+            }
+            self.report_maintenance_inputs_changed(host.as_ref());
         }
         true
     }
@@ -876,10 +909,11 @@ impl DfsMetadataAuthorityRuntime {
                 anchor.observed_revision = anchor.observed_revision.max(delta.revision);
             }
         }
-        if observation.authority_changed || configuration_change {
-            self.host()
-                .into_iter()
-                .for_each(|host| self.report_authority_changed(host.as_ref()));
+        if let Some(host) = self.host() {
+            if observation.authority_changed || configuration_change {
+                self.report_authority_changed(host.as_ref());
+            }
+            self.report_maintenance_inputs_changed(host.as_ref());
         }
         if configuration_became_ready && configuration_ready {
             // A coherent pending bundle can finish on a committed delta after
@@ -1444,6 +1478,7 @@ impl DfsMetadataAuthorityRuntime {
         if authority_changed {
             self.report_authority_changed(host.as_ref());
         }
+        self.report_maintenance_inputs_changed(host.as_ref());
         match result {
             Ok(revision) => Some(revision),
             Err(error) => {
@@ -1585,10 +1620,11 @@ impl DfsMetadataAuthorityRuntime {
                             self.publish(&writer);
                             changed
                         };
-                        if authority_changed {
-                            if let Some(host) = self.host() {
+                        if let Some(host) = self.host() {
+                            if authority_changed {
                                 self.report_authority_changed(host.as_ref());
                             }
+                            self.report_maintenance_inputs_changed(host.as_ref());
                         }
                     }
                     Err(error) => tracing::warn!(
@@ -1682,10 +1718,53 @@ impl DfsMetadataAuthorityState {
             storage_generation: 1,
             shard_storage_activations: 0,
             shard_storage_activated: BTreeMap::new(),
+            maintenance_input_changes: 0,
             local_node_id: None,
             #[cfg(any(test, feature = "test-support"))]
             projection_rebuild_count: 0,
         }
+    }
+
+    /// Count one change to keys the maintenance probe reads when it can leave
+    /// work for this node: a topology key always, a placement key only when
+    /// this node is its filesystem's root primary in the current entries.
+    fn record_maintenance_input_changes<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) {
+        use crate::metadata_authority_projection::DfsMaintenanceProbeInput;
+        let mut changed = false;
+        for key in keys {
+            match crate::metadata_authority_projection::dfs_maintenance_probe_input(key) {
+                Some(DfsMaintenanceProbeInput::Topology) => changed = true,
+                Some(DfsMaintenanceProbeInput::Placement { file_system_id }) => {
+                    changed |= self.local_root_primary_of(file_system_id);
+                }
+                None => {}
+            }
+        }
+        if changed {
+            self.maintenance_input_changes = self.maintenance_input_changes.saturating_add(1);
+        }
+    }
+
+    /// Whether this node is the root primary of `file_system_id`, as the
+    /// maintenance probe decides it. A node that cannot tell counts itself.
+    fn local_root_primary_of(&self, file_system_id: &str) -> bool {
+        let Some(local_node_id) = self.local_node_id.as_ref() else {
+            return true;
+        };
+        let Some(Ok(shards)) = self.shards.get(file_system_id) else {
+            return true;
+        };
+        let Some(file_system) = shards.first().map(|shard| shard.file_system_id.clone()) else {
+            return true;
+        };
+        crate::select_metadata_shard_config_for_path_strict_default_sifs_split(
+            &file_system,
+            shards,
+            "/",
+        )
+        .map_or(true, |root| {
+            root.is_none_or(|root| root.primary_node_id == *local_node_id)
+        })
     }
 
     /// Count one change that activated `activated` shards' storage, and note
@@ -1819,6 +1898,24 @@ impl DfsMetadataAuthorityState {
                 .iter()
                 .filter(|entry| dfs_metadata_authority_key_is_exact(&entry.key))
                 .map(|entry| (&entry.key, &entry.value)));
+        let maintenance_inputs = |entries: &[KvEntry]| {
+            entries
+                .iter()
+                .filter(|entry| {
+                    crate::metadata_authority_projection::dfs_maintenance_probe_input(&entry.key)
+                        .is_some()
+                })
+                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let maintenance_inputs_before = maintenance_inputs(&self.entries);
+        let maintenance_inputs_after = maintenance_inputs(&entries);
+        let changed_maintenance_keys = maintenance_inputs_before
+            .keys()
+            .chain(maintenance_inputs_after.keys())
+            .filter(|key| maintenance_inputs_before.get(*key) != maintenance_inputs_after.get(*key))
+            .cloned()
+            .collect::<BTreeSet<_>>();
         if replaced_valid_projection || self.topology_comparison_baseline {
             if authority_changed {
                 self.generation = self.generation.saturating_add(1);
@@ -1855,6 +1952,7 @@ impl DfsMetadataAuthorityState {
             self.replace_entries(entries);
             self.projection_generation = self.projection_generation.saturating_add(1);
         }
+        self.record_maintenance_input_changes(changed_maintenance_keys.iter().map(String::as_str));
         Some(authority_changed)
     }
 
@@ -1964,11 +2062,15 @@ impl DfsMetadataAuthorityState {
         // A shard change is classified against the whole delta, because a
         // write-set shard's configuration and write-set key change together.
         let mut changed_shard_keys = Vec::new();
+        let mut changed_maintenance_keys = Vec::new();
         for state in delta.final_key_states.iter() {
             if !state.key.starts_with(DFS_METADATA_AUTHORITY_PREFIX) {
                 continue;
             }
             let authority_key = dfs_metadata_authority_key_is_exact(&state.key);
+            let maintenance_input_key =
+                crate::metadata_authority_projection::dfs_maintenance_probe_input(&state.key)
+                    .is_some();
             let current = next.as_ref().unwrap_or(self.entries.as_ref());
             let position =
                 current.binary_search_by(|entry| entry.key.as_str().cmp(state.key.as_str()));
@@ -1993,8 +2095,11 @@ impl DfsMetadataAuthorityState {
             }
             match (position, state.entry.as_ref()) {
                 (Ok(index), Some(entry)) => {
-                    if authority_key && current[index].value != entry.value {
-                        authority_changed = true;
+                    if current[index].value != entry.value {
+                        authority_changed |= authority_key;
+                        if maintenance_input_key {
+                            changed_maintenance_keys.push(state.key.as_str());
+                        }
                     }
                     if current[index] != *entry {
                         let entries = next.get_or_insert_with(|| self.entries.as_ref().clone());
@@ -2005,11 +2110,17 @@ impl DfsMetadataAuthorityState {
                     let entries = next.get_or_insert_with(|| self.entries.as_ref().clone());
                     entries.insert(index, entry.clone());
                     authority_changed |= authority_key;
+                    if maintenance_input_key {
+                        changed_maintenance_keys.push(state.key.as_str());
+                    }
                 }
                 (Ok(index), None) => {
                     let entries = next.get_or_insert_with(|| self.entries.as_ref().clone());
                     entries.remove(index);
                     authority_changed |= authority_key;
+                    if maintenance_input_key {
+                        changed_maintenance_keys.push(state.key.as_str());
+                    }
                 }
                 (Err(_), None) => {}
             }
@@ -2061,6 +2172,7 @@ impl DfsMetadataAuthorityState {
             self.replace_entries(entries);
             self.projection_generation = self.projection_generation.saturating_add(1);
         }
+        self.record_maintenance_input_changes(changed_maintenance_keys);
         DfsMetadataAuthorityDeltaObservation::accepted(authority_changed)
     }
 

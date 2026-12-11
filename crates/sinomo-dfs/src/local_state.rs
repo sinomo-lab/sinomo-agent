@@ -1403,6 +1403,24 @@ fn attach_cluster_aware_dfs_maintenance_observations(
         &data_dir.root(),
         DFS_OPERATOR_STATUS_REPAIR_ATTEMPT_SAMPLE,
     );
+    // Mounted-mutation outbox entries no event of their own unblocks wait for
+    // the operator, so the status reports them.
+    match crate::MountedSifsMutationOutboxStore::existing(data_dir)
+        .and_then(|store| store.map(|store| store.status_with_waits()).transpose())
+    {
+        Ok(Some((_, waits))) if waits.awaiting_repair > 0 => {
+            status.incomplete_reasons.push(format!(
+                "{} mounted-mutation outbox entries await an operator's repair (a malformed \
+                 entry, or a lease missing or unprovable); after repairing them, request \
+                 `sinomo dfs repair retry`",
+                waits.awaiting_repair
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => status.incomplete_reasons.push(format!(
+            "mounted-mutation outbox status unavailable: {error}"
+        )),
+    }
     Ok(())
 }
 

@@ -186,3 +186,52 @@ fn native_gained_primary_wake_alone_resumes_the_jobs_of_a_lost_primary() {
     heal_root(&runtime, &root, &u, &b);
     runtime.close().unwrap();
 }
+
+/// R's Running jobs, held by U and B as replicas, are R's alone: neither
+/// replica counts them as its pending work, and neither runs a probe, tick
+/// or jobs turn for them.
+#[test]
+fn native_replicas_holding_running_jobs_they_do_not_run_stay_quiet() {
+    use crate::maintenance::phase_runs::{FULL_TICK_LAUNCH, JOBS_TURN_LAUNCH, PROBE, count};
+    use std::time::{Duration, Instant};
+    let (runtime, root, u, b, jobs) =
+        jobs_of_a_root_about_to_be_lost("native-jobs-replicas-stay-quiet");
+    let r = root.primary_node_id.clone();
+    let pending_jobs = |node: &NodeId| {
+        crate::runtime_host::daemon_dfs_pending_maintenance_work_on_runtime(
+            &crate::runtime_host::DfsRuntimePaths::new(runtime.data_dir(node)),
+            crate::test_runtime::executor().handle(),
+        )
+        .unwrap()
+        .pending_namespace_job_count
+    };
+    assert_eq!(pending_jobs(&r), 2, "R is primary of both jobs");
+    assert_eq!(pending_jobs(&u), 0, "U only replicates them");
+    assert_eq!(pending_jobs(&b), 0, "B only replicates them");
+    let launches = |node: &NodeId| {
+        let data_root = runtime.data_dir(node).root();
+        [PROBE, FULL_TICK_LAUNCH, JOBS_TURN_LAUNCH].map(|kind| count(&data_root, kind))
+    };
+    // Let the replicas finish the catch-up's own work first.
+    let mut before = [launches(&u), launches(&b)];
+    let mut since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = [launches(&u), launches(&b)];
+        if now != before {
+            before = now;
+            since = Instant::now();
+        }
+    }
+    // Longer than any former maintenance re-probe interval.
+    std::thread::sleep(Duration::from_secs(35));
+    assert_eq!(
+        [launches(&u), launches(&b)],
+        before,
+        "replicas run no maintenance for jobs they do not run: [probes, full ticks, jobs turns]"
+    );
+    for job in &jobs {
+        assert_eq!(running(&runtime, &b, job), Some(true));
+    }
+    runtime.close().unwrap();
+}

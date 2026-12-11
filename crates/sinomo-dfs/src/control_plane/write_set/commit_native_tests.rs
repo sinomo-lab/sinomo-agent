@@ -84,7 +84,7 @@ pub(super) fn switch_services(
         let policy =
             crate::DfsPlacementPolicy::new(sinomo_core::DfsObjectPolicy::ReplicatedEventual, w, n)
                 .unwrap();
-        runtime
+        let job = runtime
             .apply_placement_policy(
                 &config.primary_node_id,
                 "/services",
@@ -92,6 +92,21 @@ pub(super) fn switch_services(
                 policy,
             )
             .unwrap();
+        // The root primary's maintenance runs the rule's job at once. The
+        // tests' own writes under `/services` start once it has finished,
+        // so its pages and repairs do not run under their steps.
+        let finished = runtime
+            .wait_placement_job_finished(
+                &runtime.root_shard().unwrap().primary_node_id,
+                &job,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert_eq!(
+            finished.state,
+            crate::DfsPlacementReconciliationState::Completed,
+            "{finished:?}"
+        );
     }
     for node in members(&config) {
         runtime
@@ -409,10 +424,13 @@ fn native_write_set_pending_add_is_required_then_released() {
     ));
 
     runtime.clear_faults();
+    // With C's acknowledgement the same body commits: by this call, or by
+    // the primary's own recovery of the change it left prepared, which runs
+    // as soon as C's path returns.
     let committed = service
-        .publish_prepared_operation(payload)
+        .publish_prepared_operation(payload.clone())
         .expect("with C's acknowledgement the same body commits");
-    assert!(committed.published);
+    assert_eq!(*committed.payload, payload);
 
     // The add applies; the next commit's fence drops the superseded add and C
     // is required through the write set itself.

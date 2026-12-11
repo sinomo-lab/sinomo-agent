@@ -170,12 +170,14 @@ impl RetryFixture {
                     | DaemonDfsPreDispatchTestPoint::AfterReport { .. }
                     | DaemonDfsPreDispatchTestPoint::PlacementPermitQuorum { .. }
                     | DaemonDfsPreDispatchTestPoint::PlacementPermitRetry
+                    | DaemonDfsPreDispatchTestPoint::ReceiptPermitHeld
                     | DaemonDfsPreDispatchTestPoint::LocalPlacementAuthorityAcquired { .. }
                     | DaemonDfsPreDispatchTestPoint::BeforeLocalPlacementIntentPublication {
                         ..
                     }
                     | DaemonDfsPreDispatchTestPoint::AfterMessageResponse { .. }
-                    | DaemonDfsPreDispatchTestPoint::BeforeMetadataEffectPrepare { .. } => {}
+                    | DaemonDfsPreDispatchTestPoint::BeforeMetadataEffectPrepare { .. }
+                    | DaemonDfsPreDispatchTestPoint::AwaitRepairProgress { .. } => {}
                     DaemonDfsPreDispatchTestPoint::PlacementRecoveryOwnerAcquired
                     | DaemonDfsPreDispatchTestPoint::ContentStoreCacheAccess
                     | DaemonDfsPreDispatchTestPoint::ExactLaneCacheAccess

@@ -517,7 +517,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             if !setup? {
                 return Ok(false);
             }
-            let recovery = self.recover_durable_namespace_prepares_pass(should_cancel)?;
+            let recovery = self
+                .recover_durable_namespace_prepares_pass_outside_pending_handoffs(should_cancel)?;
             if !recovery.completed {
                 // A live unknown prepare must be reported to the owner, not
                 // mistaken for callback cancellation (or a completed rebuild).

@@ -232,7 +232,7 @@ A requester follows its shard's record. It sends each request to the primary its
 - **Background passes park reads.** A read with no budget ends an attempt on the network's verdict, then follows the record. A background pass that runs on a requester that follows records (the attachment cleanup runs on the browser's service) does not make that wait: the read ends with `RecordWaitParked`, and the pass defers that work and goes on with the rest. The attachment cleanup tries a parked read again as soon as that shard's record changes, which it learns from the node's `dfs.configuration.published` event; its ten-second retry is only a fallback. Mutations in such a pass follow the record as everywhere else.
 - **Mounts wait unlocked.** A FUSE mount or NFS export serves every call through one service behind one lock. A path lookup, an attribute or link read, a read by path, a metadata query, a namespace mutation, a content write, an advisory-lock command or an undelivered probe there that would wait for a newer record hands the wait back instead: the call releases the service lock and its mutation admission, waits on its configuration watch until the record changes, the re-send timer is due or its budget ends, and runs again. A mutation keeps one outbox marker for the whole call: the marker is armed once, nothing is written to the outbox while the call waits, and the work of every run is handed to the daemon once, when the call ends. The next run answers each namespace call an earlier run settled with that call's answer, in the order the run makes them, and resumes the waiting call where it stopped: under its operation id, with its body, its re-send timer and its budget. A content write, a truncate, a file create, a symlink and an advisory-lock command keep one operation id for the whole syscall, so each run sends the same write or command and its primary answers a repeat with what the first attempt did. A write its primary answered `Pending` hands its wait for the commit back too, with no timer: the primary holds the write and answers when it commits, so the call runs again only when a message arrives for it, the record changes or its budget ends, and that run sends nothing for the write but takes or awaits the primary's answer. A run that has handed its wait back sends nothing more. Only a run whose changes all go under such an id, or are namespace calls, can be run again, so a run that has sent another change makes its later waits where it is.
 
-Shard membership changes retain the current primary and do not immediately activate a replacement authority. The quorum side first records a bounded pending handoff; this is not itself a write fence because the isolated retiring primary may not have observed it. After reconnecting, the retiring primary takes its publication guard, installs a durable local backend freeze, and acknowledges its exact journal head and fingerprint. That exact prefix must then reach and be acknowledged by the union of the retiring and desired assignments before the desired assignment activates. The local marker then advances to the activated epoch instead of disappearing: only the backend instance explicitly rebound after observing that exact control-plane generation may resume authoritative mutations, while independently opened stale instances remain fenced. Pending markers reject authoritative metadata mutations, and both pending and activated markers still permit replay and handoff transfer. This carries writes completed after the pending decision without putting healthy DFS operations through Raft.
+Shard membership changes retain the current primary and do not immediately activate a replacement authority. The quorum side first records a bounded pending handoff; this is not itself a write fence because the isolated retiring primary may not have observed it. After reconnecting, the retiring primary takes its publication guard, installs a durable local backend freeze, and acknowledges its exact journal head and fingerprint. That exact prefix must then reach the union of the retiring and desired assignments, and be acknowledged by both primaries and a majority of each assignment, before the desired assignment activates. The retiring primary sends each member its probe and waits for no answer: each acknowledgement is recorded as it arrives and wakes the node's maintenance, whose next tick continues the handoff with the acknowledgements recorded so far. A member the handoff adds is awaited until it acknowledges or this node has no path to it, since the handoff is how it receives the shard and its replication cursor from an earlier membership says nothing about the copy it holds now; the other members are not awaited beyond the joint quorum. An acknowledgement counts only for the handoff id and fence (the fenced journal sequence and state fingerprint) of the probe it answers, so one kept from an earlier tick never counts for another handoff or prefix. The recorded acknowledgements last only while their handoff is pending: they are dropped when it completes, or when its record is gone or names another handoff or fence. A member this node has no path to is not awaited; its path coming back sends its probe again. An attempt that ends without an answer is sent again on a timer that starts at 250 ms and doubles to the network's liveness interval; the timer only re-sends. A member behind the prefix is caught up first, and one whose copy cannot hold it (diverged, unreadable or at another prefix) is repaired from the frozen checkpoint; any other refusal, such as from a promoted primary that has not yet read the fenced record, waits for the re-send timer. The local marker then advances to the activated epoch instead of disappearing: only the backend instance explicitly rebound after observing that exact control-plane generation may resume authoritative mutations, while independently opened stale instances remain fenced. Pending markers reject authoritative metadata mutations, and both pending and activated markers still permit replay and handoff transfer. A prepare still unfinished when the shard froze travels in the frozen prefix: while the handoff is pending the retiring primary's hydration leaves it unrecovered, since that primary can no longer commit it, and the successor's prepared-change recovery decides it at the new epoch. This carries writes completed after the pending decision without putting healthy DFS operations through Raft.
 
 #### Unknown commit outcomes
 
@@ -613,6 +613,96 @@ retries. DFS does not expose transport chunk indexes, windows, or resume routes.
 - metadata-backed namespace-job maintenance through daemon ticks.
 
 `LocalContentStore` can enforce blob, logical-object, manifest, and staging-byte quotas and reports content footprint through operational metrics.
+
+### Maintenance Scheduling
+
+A node's maintenance runs on events only; a node with no work runs nothing.
+Each source of work wakes maintenance on its own event:
+
+- the repair executor's wake and its backoff timer run an executor turn;
+- a publication that changes what the maintenance probe reads asks for a
+  probe: a placement job or its queue at the root primary, which runs it, and
+  a filesystem configuration, a shard assignment, a pending membership handoff
+  or its completion proof at every node. The probe runs a tick only where the
+  change left work, such as at the retiring primary for a handoff or at the
+  promoted primary for its rebind. The executor's repair needs reaching zero
+  also asks for a probe, since a placement job may be waiting on them;
+- each acknowledgement of a pending membership handoff requests a tick at
+  the retiring primary as it arrives, as does the path coming back to a
+  member the handoff does not await; a member whose attempt ended without
+  an answer requests one when its re-send timer is due;
+- a committed mutation that leaves repair or namespace work, a requested
+  reconciliation, a mounted-mutation report that leaves a recoverable marker,
+  a handed-off read's answer or event, a job's claim release, and the reopening
+  of a shard that work is parked on request a tick directly. A job parked on a
+  shard's storage does not run until that storage activates;
+- a blocked mounted-mutation marker waits for the lease that blocks it, its
+  operation lease or a host-mount session lease. The lease's release, by its
+  holder's drop or by the OS when the holder's process ends, asks for a probe.
+
+A requested tick runs at once: ticks have no minimum spacing. Only the node's
+startup probe waits for its startup phase. Ticks run one at a time. A wake asks
+for a pass whose phases all run after it: a tick that resumes an unfinished
+pass finishes that pass first, then a fresh pass starts. The wakes that arrive
+while a tick runs coalesce into that single follow-up pass. A tick continues
+at once only after progress: a retained phase checkpoint, a pass that stopped
+at its bound while work the probe finds remains, or work due after a
+handed-off read. A tick that completes with work still pending
+without progress runs again on that work's event. An event that arrives while
+a tick runs is that event, whatever kind of work it concerns: the probe after
+the tick decides it as any probe does and runs the work it finds. A tick that
+gives way to foreground work asks for a probe when the admission it gave way
+to is released.
+
+Work whose last attempt failed is not actionable at once. A placement page
+that fails records its error on its job, which rewrites the job's record and
+so asks for a probe; the job is due again only on its failure fallback, and
+only the page that fallback runs retries it, so a failing job cannot wake
+itself into a loop. No other probe input is rewritten by a failed attempt.
+
+Apart from a handoff member's re-send and a queued placement permit release's
+re-sent delete, only a failed or deferred tick, a failed probe and a placement
+job whose last page failed keep a timer, as a fallback: it runs 5 s after the
+first failure and doubles up to the network's liveness interval, with no cap
+on attempts.
+
+A mounted-mutation outbox entry that only an operator's repair unblocks (a
+malformed entry, or a lease missing or unprovable) is never probed again: the
+DFS operator status lists it, a `dfs.mounted_mutation.repair_needed` event
+announces how many there are whenever that number changes, and the repair is
+its event: the `sinomo dfs repair retry` the operator requests after it runs
+maintenance, whose probe reads the outbox again. An outbox scan that stops at
+its bound after removing entries continues at once; one that removed nothing
+waits for the events of the entries it did classify.
+
+A placement request takes its placement permit before it waits for shard
+admission. An acquisition that finds the job or its configuration changed
+reads them again; none stops after a fixed number of attempts. Only a request
+that holds nothing and carries its requester's budget waits for a permit
+another holder has, until the release or the end of that budget. Everything
+else that finds the permit held never waits for it:
+
+- a placement page's object, which has no budget, is answered that the permit
+  is held, and the page ends as a superseded page ends, recording nothing;
+- a repair answer, at its admission or on its shard, and a repair dispatch end
+  their attempt as one awaiting authority, which records no error.
+
+The permit's release is the deletion of its KV record, which every node sees in
+its configuration publication; that publication runs each again: the waiting
+request, the next page and the executor. A permit whose holder's
+stack exited without releasing it, or whose delete did not commit, stays
+queued in the holder's process, which completes it as that exact delete,
+re-sent on a doubling timer with no attempt cap. A served file sync takes no
+permit: it waits for the executor's repair progress with its lanes and
+admission released, so a held permit delays it only through that repair.
+
+A namespace request that a served call still drives, across every phase the
+call hands to its host, is that call's: maintenance recovers it only after the
+last such call ends, which marks it due.
+
+A write is never stale by its age. A write with no recovery source waits for
+its adoption, its stage wake, or its requester's retry or abort. A namespace
+job is pending work only on its shard's primary; a replica does not run it.
 
 ## Policies
 

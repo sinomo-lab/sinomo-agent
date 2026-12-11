@@ -372,6 +372,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     }
                     // A job that waits for its handed-off read runs again when
                     // the answer, or the event its parked read waits for, comes.
+                    // A job parked on a shard's storage runs again when that
+                    // storage activates, whose event drops the park.
                     if report.resumed_job_count >= max_jobs
                         || reads.as_deref().is_some_and(|root| {
                             crate::read_handoff::waiting(
@@ -379,6 +381,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                 &crate::read_handoff::DfsReadOwner::Job(job.job_id.clone()),
                             )
                         })
+                        || !crate::maintenance::storage_waits::job_storage_waits(
+                            &self.node_id,
+                            &job,
+                        )
+                        .is_empty()
                     {
                         report.remaining_running_job_count =
                             report.remaining_running_job_count.saturating_add(1);

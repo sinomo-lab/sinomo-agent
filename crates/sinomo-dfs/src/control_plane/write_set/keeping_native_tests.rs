@@ -149,7 +149,7 @@ fn kept(
         rule.1,
     )
     .unwrap();
-    runtime
+    let job = runtime
         .apply_placement_policy(
             &config.primary_node_id,
             "/services",
@@ -157,6 +157,20 @@ fn kept(
             policy,
         )
         .unwrap();
+    // The root primary's maintenance runs the rule's job at once; the test's
+    // own writes under `/services` start once it has finished.
+    let finished = runtime
+        .wait_placement_job_finished(
+            &runtime.root_shard().unwrap().primary_node_id,
+            &job,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(
+        finished.state,
+        crate::DfsPlacementReconciliationState::Completed,
+        "{finished:?}"
+    );
     let members = configured(&config);
     for (index, node) in config.replica_node_ids.iter().enumerate() {
         if mobile.contains(&index) {
