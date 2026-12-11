@@ -331,7 +331,9 @@ pub(crate) use runtime_message::{
 };
 pub use runtime_mounted_mutation::{
     DFS_MOUNTED_MUTATION_HANDOFF_MAX_PAYLOAD_BYTES, DFS_MOUNTED_MUTATION_HANDOFF_V1_ROUTE,
-    DFS_MOUNTED_MUTATION_RPC_CATEGORY, MOUNTED_SIFS_MUTATION_REPROBE_INTERVAL,
+    DFS_MOUNTED_MUTATION_EVENT_SCHEMA_ID, DFS_MOUNTED_MUTATION_EVENT_SCHEMA_VERSION,
+    DFS_MOUNTED_MUTATION_REPAIR_NEEDED_EVENT_KIND, DFS_MOUNTED_MUTATION_RPC_CATEGORY,
+    DfsMountedMutationRepairNeeded,
     MountedSifsMutationHandoffHost, MountedSifsMutationHandoffPhase,
     MountedSifsMutationHandoffRequest, MountedSifsMutationHandoffResponse,
     MountedSifsMutationRecoveryBatch, all_mounted_sifs_mutation_committed_work,
@@ -524,7 +526,7 @@ pub use maintenance::{
     DEFAULT_DFS_MAINTENANCE_ANTI_ENTROPY_MAX_OBJECTS,
     DEFAULT_DFS_NAMESPACE_JOB_MAINTENANCE_MAX_JOBS,
     DEFAULT_DFS_NAMESPACE_JOB_MAINTENANCE_MAX_STEPS_PER_JOB,
-    DEFAULT_DFS_STALE_WRITE_INTENT_MIN_AGE, DEFAULT_DFS_WRITE_INTENT_MAINTENANCE_MAX_RECORDS,
+    DEFAULT_DFS_WRITE_INTENT_MAINTENANCE_MAX_RECORDS,
     DFS_RESIDENT_CONTENT_RESERVATION_RECONCILIATION_MAX_RECORDS,
     DFS_RESIDENT_METADATA_HISTORY_GC_KEEP_LATEST_VERSIONS,
     DFS_RESIDENT_METADATA_HISTORY_GC_MAX_RECORDS, DFS_RESIDENT_METADATA_HISTORY_GC_MIN_AGE,
@@ -563,15 +565,11 @@ pub use maintenance::{
     run_dfs_maintenance_tick_with_host, write_dfs_anti_entropy_cursor,
     write_dfs_metadata_replication_suppression_snapshot, };
 pub use maintenance_schedule::{
-    DFS_DEFERRED_WORK_REPROBE_INTERVAL, DFS_MAINTENANCE_LEASE_RETRY_DELAY,
+    DFS_MAINTENANCE_FAILURE_RETRY_INITIAL, DFS_MAINTENANCE_FAILURE_RETRY_MAX,
     DFS_MAINTENANCE_MEMBER_PHASE_SLOT, DFS_MAINTENANCE_MEMBER_PHASE_WINDOW,
-    DFS_MAINTENANCE_NETWORK_STARTUP_GRACE, DFS_MAINTENANCE_PROBE_ERROR_RETRY_INTERVAL,
-    DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL, DfsMaintenanceProbeDecision, DfsMaintenanceTickOutcome,
-    dfs_failed_maintenance_decision, dfs_initial_maintenance_delay,
-    dfs_maintenance_completion_decision, dfs_maintenance_due_in, dfs_maintenance_member_phase,
-    dfs_maintenance_notification_decision, dfs_maintenance_probe_decision,
-    dfs_maintenance_probe_is_due, dfs_maintenance_revalidation_decision,
-    dfs_maintenance_should_launch,
+    DFS_MAINTENANCE_NETWORK_STARTUP_GRACE, DfsMaintenanceFailureRetry, DfsMaintenanceProbeDecision,
+    DfsMaintenanceTickOutcome, dfs_initial_maintenance_delay, dfs_maintenance_completion_decision,
+    dfs_maintenance_member_phase, dfs_maintenance_probe_decision, dfs_maintenance_probe_is_due,
 };
 pub use message_transport::{
     AsyncDfsMessageTransport, DfsMessageTransport, DfsMessageTransportFuture,
@@ -736,21 +734,20 @@ pub use mounted_mutation_handoff::{
 };
 pub use mounted_mutation_outbox::{
     MOUNTED_SIFS_MUTATION_OUTBOX_MAX_LABEL_BYTES, MOUNTED_SIFS_MUTATION_OUTBOX_MAX_PENDING_MARKERS,
-    MOUNTED_SIFS_MUTATION_OUTBOX_MAX_STATE_BYTES,
-    MOUNTED_SIFS_MUTATION_OUTBOX_SCHEMA_VERSION, MountedSifsHostMountSessionId,
-    MountedSifsHostMountSessionLease, MountedSifsHostMountSessionMarker,
-    MountedSifsHostMountSessionPhase, MountedSifsMutationAdapter, MountedSifsMutationArmRequestId,
-    MountedSifsMutationCapturedWork, MountedSifsMutationCommittedWorkLatch,
-    MountedSifsMutationCorruptRecoveryClaim, MountedSifsMutationCorruptRecoveryReceipt,
-    MountedSifsMutationErrorObservation, MountedSifsMutationLease, MountedSifsMutationMarkerId,
-    MountedSifsMutationNonce, MountedSifsMutationOrigin,
-    MountedSifsMutationOutboxCursorRecoveryGuard,
+    MOUNTED_SIFS_MUTATION_OUTBOX_MAX_STATE_BYTES, MOUNTED_SIFS_MUTATION_OUTBOX_SCHEMA_VERSION,
+    MountedSifsHostMountSessionId, MountedSifsHostMountSessionLease,
+    MountedSifsHostMountSessionMarker, MountedSifsHostMountSessionPhase,
+    MountedSifsMutationAdapter, MountedSifsMutationArmRequestId, MountedSifsMutationBlockedWaits,
+    MountedSifsMutationBlockingLease, MountedSifsMutationCapturedWork,
+    MountedSifsMutationCommittedWorkLatch, MountedSifsMutationCorruptRecoveryClaim,
+    MountedSifsMutationCorruptRecoveryReceipt, MountedSifsMutationErrorObservation,
+    MountedSifsMutationLease, MountedSifsMutationMarkerId, MountedSifsMutationNonce,
+    MountedSifsMutationOrigin, MountedSifsMutationOutboxCursorRecoveryGuard,
     MountedSifsMutationOutboxCursorRecoveryInspection, MountedSifsMutationOutboxMarker,
     MountedSifsMutationOutboxPhase, MountedSifsMutationOutboxStatus,
     MountedSifsMutationOutboxStore, MountedSifsMutationPrepareError,
-    MountedSifsMutationRecoveryClaim,
-    MountedSifsMutationRecoveryKind, MountedSifsMutationRecoveryReceipt,
-    inspect_mounted_sifs_mutation_outbox_for_cursor_recovery,
+    MountedSifsMutationRecoveryClaim, MountedSifsMutationRecoveryKind,
+    MountedSifsMutationRecoveryReceipt, inspect_mounted_sifs_mutation_outbox_for_cursor_recovery,
 };
 pub use mounted_sifs::{
     MountedSifsCall, MountedSifsContentReadContext, MountedSifsControlPlaneKvClient,
@@ -888,7 +885,8 @@ pub use routes::{
     DFS_INSPECTION_ROUTE, DFS_MESSAGE_DATA_PLANE_ROUTES, DFS_METADATA_JOURNAL_BATCH_ROUTE,
     DFS_METADATA_SNAPSHOT_INSTALL_ROUTE, DFS_METADATA_TAKEOVER_CORROBORATION_ROUTE,
     DFS_OBJECT_RPC_ROUTES, DFS_RPC_CATEGORY, DFS_SMOKE_ROUTE,
-    DFS_STATUS_ROUTE, DfsMessageExecutionScope, decode_dfs_inspection_rpc_response,
+    DFS_STATUS_ROUTE, DfsMessageExecutionScope, DfsRequestOrigin,
+    decode_dfs_inspection_rpc_response,
     decode_dfs_message_rpc_request, decode_dfs_message_rpc_response,
     decode_dfs_metadata_journal_batch_rpc_response,
     decode_dfs_metadata_snapshot_install_rpc_response, decode_dfs_smoke_rpc_response,
@@ -900,7 +898,7 @@ pub use routes::{
     dfs_metadata_snapshot_install_execution_scope, dfs_metadata_snapshot_install_rpc_call,
     dfs_metadata_snapshot_install_rpc_request, dfs_route_is_message_data_plane,
     dfs_routed_message_rpc_request, dfs_smoke_rpc_request, dfs_status_rpc_request,
-    with_dfs_request_budget,
+    with_dfs_request_budget, with_dfs_request_origin,
 };
 pub(crate) use routes::build_dfs_routed_message;
 pub(crate) use service_content::object_content_identity;

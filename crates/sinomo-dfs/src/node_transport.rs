@@ -200,6 +200,8 @@ pub struct DfsObjectRpcSendOptions {
     /// Optional DFS semantic deadline covering routing and the full response.
     pub overall_timeout: Option<Duration>,
     pub observe_connectivity: bool,
+    /// Who the call is sent for, stamped on the request's metadata.
+    pub origin: crate::DfsRequestOrigin,
 }
 
 impl DfsObjectRpcSendOptions {
@@ -210,7 +212,14 @@ impl DfsObjectRpcSendOptions {
             connect_timeout,
             overall_timeout: None,
             observe_connectivity: true,
+            origin: crate::DfsRequestOrigin::Foreground,
         }
+    }
+
+    /// Sends the call for `origin`.
+    pub fn with_origin(mut self, origin: crate::DfsRequestOrigin) -> Self {
+        self.origin = origin;
+        self
     }
 
     pub fn with_overall_timeout(mut self, overall_timeout: Duration) -> Self {
@@ -626,6 +635,24 @@ pub trait AsyncDfsPeerTransport: Send + Sync {
     ) -> DfsPeerTransportFuture<'a, Result<ObjectRpcResult, DfsPeerTransportError>>;
 }
 
+/// A peer transport whose every call this node's maintenance sends on its own
+/// behalf: each request carries [`crate::DfsRequestOrigin::Maintenance`].
+pub(crate) struct DfsMaintenancePeerTransport(pub(crate) Arc<dyn AsyncDfsPeerTransport>);
+
+impl AsyncDfsPeerTransport for DfsMaintenancePeerTransport {
+    fn call_object_rpc_async<'a>(
+        &'a self,
+        target_node_id: &'a NodeId,
+        mut call: ObjectRpcCall,
+        options: DfsObjectRpcSendOptions,
+    ) -> DfsPeerTransportFuture<'a, Result<ObjectRpcResult, DfsPeerTransportError>> {
+        let origin = crate::DfsRequestOrigin::Maintenance;
+        call.request = crate::routes::with_dfs_request_origin(call.request, origin);
+        self.0
+            .call_object_rpc_async(target_node_id, call, options.with_origin(origin))
+    }
+}
+
 pub(crate) type AsyncDfsMessageSender = Arc<
     dyn for<'a> Fn(
             &'a NodeId,
@@ -646,7 +673,7 @@ pub(crate) fn async_dfs_message_sender_from_peer_transport(
         let native_context = crate::native_shard_trace::rpc_attempt_context();
         Box::pin(async move {
             let call = dfs_message_rpc_call(command)
-                .map(|call| dfs_rpc_call_with_request_budget(call, options))
+                .map(|call| dfs_rpc_call_with_request_metadata(call, options))
                 .map_err(|source| DfsPeerTransportError::new(source.to_string()))?;
             #[cfg(any(test, feature = "test-support"))]
             let mut native_attempt =
@@ -716,12 +743,15 @@ pub(crate) fn stamp_request_budget_for_test(budget: Option<Duration>) {
     DFS_TEST_STAMPED_REQUEST_BUDGET.with(|stamped| stamped.set(budget));
 }
 
-/// Stamps the send's whole-call deadline, which is the requester's remaining
-/// budget, on the request so the serving node ends its wait with the requester.
-fn dfs_rpc_call_with_request_budget(
+/// Stamps the send's origin and its whole-call deadline, which is the
+/// requester's remaining budget, on the request: the serving node ends its
+/// wait with the requester, and asks its maintenance to give way only to a
+/// foreground request.
+fn dfs_rpc_call_with_request_metadata(
     mut call: ObjectRpcCall,
     options: DfsObjectRpcSendOptions,
 ) -> ObjectRpcCall {
+    call.request = crate::routes::with_dfs_request_origin(call.request, options.origin);
     #[cfg(test)]
     if let Some(remaining) = DFS_TEST_STAMPED_REQUEST_BUDGET.with(std::cell::Cell::get) {
         call.request = crate::routes::with_dfs_request_budget(call.request, remaining);
@@ -905,7 +935,7 @@ pub(crate) fn dfs_message_sender_from_peer_transport(
             return result;
         }
         let call = dfs_message_rpc_call(command)
-            .map(|call| dfs_rpc_call_with_request_budget(call, options))
+            .map(|call| dfs_rpc_call_with_request_metadata(call, options))
             .map_err(|source| DfsPeerTransportError::new(source.to_string()))?;
         #[cfg(any(test, feature = "test-support"))]
         let mut native_attempt =
@@ -1324,10 +1354,12 @@ impl DfsPreparedMetadataJournalBatchRpc {
         )
     }
     fn call(&self) -> Result<ObjectRpcCall, NetworkError> {
-        Ok(match &self.upload_progress {
+        let mut call = match &self.upload_progress {
             Some(progress) => self.replayable_call.call_with_progress(progress),
             None => self.replayable_call.call(),
-        })
+        };
+        call.request = crate::routes::with_dfs_request_origin(call.request, self.options.origin);
+        Ok(call)
     }
 
     fn finish(
@@ -1460,6 +1492,8 @@ pub struct DfsNodeTransport {
     hint_to_main_in_flight: Arc<AtomicBool>,
     /// The cancellation of the caller this transport sends for.
     send_cancellation: Option<crate::DfsCancellationFlag>,
+    /// Who this transport's sends are for, stamped on each request.
+    request_origin: crate::DfsRequestOrigin,
     #[cfg(any(test, feature = "test-support"))]
     test_drain_counter: Option<Arc<std::sync::Mutex<usize>>>,
 }
@@ -1805,10 +1839,16 @@ impl DfsNodeDetachedSendWorker {
                 )
             })
             .collect::<Vec<_>>();
+        // Every call here is an executor repair: maintenance sends it on its
+        // own behalf.
+        let origin = self
+            .transport
+            .set_request_origin(crate::DfsRequestOrigin::Maintenance);
         let send_result = self.transport.send_routed_calls_bounded(
             requests.into_iter().map(|call| call.request).collect(),
             crate::service_outbound::DFS_REPLICA_BODY_FANOUT_CAP,
         );
+        self.transport.set_request_origin(origin);
         let mut first_error = None;
         let returned = match self.transport.drain_incoming_messages() {
             Ok(returned) => returned,
@@ -2096,6 +2136,7 @@ impl Clone for DfsNodeTransport {
             incoming_wait_interrupt: Arc::default(),
             hint_to_main_in_flight: Arc::default(),
             send_cancellation: None,
+            request_origin: self.request_origin,
             #[cfg(any(test, feature = "test-support"))]
             test_drain_counter: self.test_drain_counter.clone(),
         }
@@ -2544,6 +2585,7 @@ impl DfsNodeTransport {
             incoming_wait_interrupt: Arc::default(),
             hint_to_main_in_flight: Arc::default(),
             send_cancellation: None,
+            request_origin: crate::DfsRequestOrigin::Foreground,
             #[cfg(any(test, feature = "test-support"))]
             test_drain_counter: None,
         }
@@ -2555,6 +2597,14 @@ impl DfsNodeTransport {
 
     pub fn operation_deadline(&self) -> Option<Instant> {
         self.operation_deadline
+    }
+
+    /// Sends what follows for `origin`; returns the origin it replaces.
+    pub fn set_request_origin(
+        &mut self,
+        origin: crate::DfsRequestOrigin,
+    ) -> crate::DfsRequestOrigin {
+        std::mem::replace(&mut self.request_origin, origin)
     }
 
     /// Fetch one bounded content-root page from the exact metadata primary
@@ -2757,7 +2807,7 @@ impl DfsNodeTransport {
         operation: impl Into<String>,
     ) -> Result<DfsObjectRpcSendOptions, NetworkError> {
         Self::clamp_send_options_to_operation_deadline(
-            DfsObjectRpcSendOptions::new(self.connect_timeout),
+            DfsObjectRpcSendOptions::new(self.connect_timeout).with_origin(self.request_origin),
             self.operation_deadline,
             operation,
         )
@@ -2987,7 +3037,7 @@ impl DfsNodeTransport {
         let (command, call) = dfs_routed_call_rpc_call(call)?;
         let options =
             self.current_send_options(format!("send DFS attachment to {target_node_id}"))?;
-        let call = dfs_rpc_call_with_request_budget(call, options);
+        let call = dfs_rpc_call_with_request_metadata(call, options);
         #[cfg(any(test, feature = "test-support"))]
         let mut native_attempt =
             native_context.and_then(|context| context.begin(target_node_id, &command));
@@ -3227,7 +3277,7 @@ impl DfsNodeTransport {
             self.operation_deadline
         };
         let options = Self::clamp_send_options_to_operation_deadline(
-            DfsObjectRpcSendOptions::new(self.connect_timeout),
+            DfsObjectRpcSendOptions::new(self.connect_timeout).with_origin(self.request_origin),
             operation_deadline,
             format!("send detached DFS message to {target_node_id}"),
         )?;
@@ -4051,7 +4101,7 @@ impl DfsNodeTransport {
         let (command, call) = dfs_routed_call_rpc_call(call)?;
         let options =
             self.current_send_options(format!("send DFS attachment to {target_node_id}"))?;
-        let call = dfs_rpc_call_with_request_budget(call, options);
+        let call = dfs_rpc_call_with_request_metadata(call, options);
         #[cfg(any(test, feature = "test-support"))]
         let mut native_attempt =
             native_context.and_then(|context| context.begin(target_node_id, &command));
@@ -6188,6 +6238,9 @@ impl DfsMessageTransport for DfsNodeTransport {
     fn set_operation_deadline(&mut self, deadline: Option<Instant>) -> Option<Instant> {
         DfsNodeTransport::set_operation_deadline(self, deadline)
     }
+    fn set_request_origin(&mut self, origin: crate::DfsRequestOrigin) -> crate::DfsRequestOrigin {
+        DfsNodeTransport::set_request_origin(self, origin)
+    }
     fn set_send_cancellation(&mut self, cancellation: Option<crate::DfsCancellationFlag>) {
         self.send_cancellation = cancellation;
     }
@@ -6338,6 +6391,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         deadline: Option<Instant>,
     ) -> Option<Instant> {
         self.transport.set_operation_deadline(deadline)
+    }
+
+    /// Send what follows for `origin`, returning the origin it replaces.
+    pub(crate) fn set_transport_request_origin(
+        &mut self,
+        origin: crate::DfsRequestOrigin,
+    ) -> crate::DfsRequestOrigin {
+        self.transport.set_request_origin(origin)
     }
 }
 
@@ -6800,6 +6861,7 @@ mod tests {
             message_id: frame_id,
             message: DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: format!("namespace_request_{frame_id}"),
                 file_system_id: sifs_file_system_id(),
                 requesting_node_id: source.clone(),
@@ -8323,6 +8385,72 @@ mod tests {
             sinomo_core::network::DEFAULT_NETWORK_TIMEOUT
         );
         assert_eq!(DfsObjectRpcSendOptions::default().overall_timeout, None);
+    }
+
+    /// A transport's origin reaches the options of its sends and the request
+    /// metadata a send encodes. A foreground send carries no origin key, as a
+    /// node that stamps none sends it.
+    #[test]
+    fn transport_origin_is_stamped_on_its_requests() {
+        use crate::DfsRequestOrigin::{Foreground, Maintenance};
+        let local = node_id("node_origin_local");
+        let remote = node_id("node_origin_remote");
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let sender_observed = Arc::clone(&observed);
+        let sender: DfsMessageSender = Arc::new(move |_target, command, options| {
+            sender_observed
+                .lock()
+                .expect("origins")
+                .push(options.origin);
+            Ok(DfsMessageResponse {
+                request_id: command.request_id.clone(),
+                outbound_messages: Vec::new(),
+            })
+        });
+        let mut transport = DfsNodeTransport::new(local.clone(), vec![remote.clone()], sender);
+        for (frame_id, origin) in [(1, Foreground), (2, Maintenance), (3, Foreground)] {
+            transport.set_request_origin(origin);
+            transport
+                .send_routed_call(
+                    &remote,
+                    DfsRoutedCall::value(test_message(&local, &remote, frame_id)),
+                )
+                .expect("send");
+        }
+        assert_eq!(
+            observed.lock().expect("origins").as_slice(),
+            &[Foreground, Maintenance, Foreground]
+        );
+
+        let command = DfsMessageCommand {
+            request_id: "dfs_message_4".into(),
+            routed_message: test_message(&local, &remote, 4),
+        };
+        let options = DfsObjectRpcSendOptions::default();
+        let foreground =
+            dfs_rpc_call_with_request_metadata(dfs_message_rpc_call(&command).unwrap(), options)
+                .request;
+        assert!(
+            !foreground
+                .metadata
+                .contains_key("sinomo.dfs.request.origin")
+        );
+        assert_eq!(crate::routes::dfs_request_origin(&foreground), Foreground);
+        let maintenance = dfs_rpc_call_with_request_metadata(
+            dfs_message_rpc_call(&command).unwrap(),
+            options.with_origin(Maintenance),
+        )
+        .request;
+        assert_eq!(
+            maintenance
+                .metadata
+                .get("sinomo.dfs.request.origin")
+                .map(String::as_str),
+            Some("maintenance")
+        );
+        assert_eq!(crate::routes::dfs_request_origin(&maintenance), Maintenance);
+        let unknown = foreground.with_metadata("sinomo.dfs.request.origin", "operator");
+        assert_eq!(crate::routes::dfs_request_origin(&unknown), Foreground);
     }
 
     #[test]

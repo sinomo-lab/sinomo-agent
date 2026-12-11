@@ -1198,7 +1198,7 @@ impl DfsSourceAdoptionActor {
         let witness = Arc::new(DfsSourceAdoptionWitness {
             actor: self.clone(),
             offer: offer.clone(),
-            purpose: DfsSourceAdoptionPurpose::Adoption(family),
+            family,
             target_scope: scope,
             target_payload_digest: hash,
             bound_digest: OnceLock::new(),
@@ -1213,92 +1213,6 @@ impl DfsSourceAdoptionActor {
         Ok(witness)
     }
 
-    /// Borrow only the actual local original-job writer. This does not supply
-    /// source-family authority; the ordinary current kernel/guard validates
-    /// every metadata effect in the independently sealed body.
-    pub(crate) fn job_writer_lease(
-        self: &Arc<Self>,
-        offer: &DfsSourceAdoptionOffer,
-        payload: &DfsPreparedOperationPayload,
-    ) -> Result<Option<Arc<DfsSourceAdoptionWitness>>> {
-        if offer.job_offer.coordinator_node_id != self.node
-            || offer.job_offer.job_config.file_system_id != payload.file_system_id
-            || offer.job_offer.job_config.shard_id != payload.shard_id.0
-        {
-            return Ok(None);
-        }
-        self.inspect_original_job(&offer.source_node_id, &offer.job_offer)?;
-        let mut pending_requests = 0usize;
-        for effect in &payload.metadata_effects {
-            match effect {
-                crate::DfsPreparedMetadataEffect::PutNamespaceRequest { request }
-                    if request.status == crate::DfsNamespaceRequestStatus::Pending
-                        && request.file_system_id == offer.target_config.file_system_id
-                        && request.authority_shard_id == payload.shard_id
-                        && request.requester_node_id == offer.job_offer.coordinator_node_id =>
-                {
-                    match &request.operation {
-                        crate::DfsNamespaceOperation::AdoptObjectAtPath {
-                            source_offer,
-                            object,
-                            source_path,
-                            ..
-                        } if source_offer == offer && object == &offer.destination => {
-                            let job = self.original_job_session(&offer.job_offer, true)?;
-                            if source_path != &job.source_path {
-                                return Err(error("pending request changes actual source path"));
-                            }
-                        }
-                        _ => {
-                            return Err(error(
-                                "job writer lease belongs only to its exact pending adoption request",
-                            ));
-                        }
-                    }
-                    pending_requests += 1;
-                }
-                _ => {
-                    return Err(error(
-                        "job writer lease cannot change source/job/content effects",
-                    ));
-                }
-            }
-        }
-        if pending_requests != 1
-            || !payload.transaction.objects.is_empty()
-            || !payload.transaction.versions.is_empty()
-            || !payload.transaction.advisory_lock_states.is_empty()
-            || !payload.content_receipts.is_empty()
-            || payload.prepared_intent.is_some()
-            || payload.terminal_intent.is_some()
-            || payload.completed_request.is_some()
-            || payload.completed_request_completion.is_some()
-        {
-            return Err(error(
-                "job writer lease contains another effectful publication body",
-            ));
-        }
-        if offer.target_config != offer.job_offer.job_config
-            || payload.owner_epoch != offer.job_offer.job_config.epoch
-        {
-            return Err(error(
-                "metadata body cannot borrow another original-job scope",
-            ));
-        }
-        Ok(Some(Arc::new(DfsSourceAdoptionWitness {
-            actor: Arc::clone(self),
-            offer: offer.clone(),
-            purpose: DfsSourceAdoptionPurpose::JobWriterLease,
-            target_scope: DfsPreparedOperationScope {
-                file_system_id: payload.file_system_id.clone(),
-                shard_id: payload.shard_id.clone(),
-                owner_epoch: payload.owner_epoch,
-                operation_id: payload.operation_id.clone(),
-            },
-            target_payload_digest: payload.canonical_digest()?,
-            bound_digest: OnceLock::new(),
-        })))
-    }
     fn inspect_kernel_terminal(
         &self,
         offer: &DfsSourceAdoptionOffer,
@@ -1677,14 +1591,10 @@ fn validate_adoption_namespace_count(
 pub struct DfsSourceAdoptionWitness {
     actor: Arc<DfsSourceAdoptionActor>,
     offer: DfsSourceAdoptionOffer,
-    purpose: DfsSourceAdoptionPurpose,
+    family: DfsCrossShardSourceFamily,
     target_scope: DfsPreparedOperationScope,
     target_payload_digest: String,
     bound_digest: OnceLock<DfsPreparedOperationDigest>,
-}
-enum DfsSourceAdoptionPurpose {
-    Adoption(DfsCrossShardSourceFamily),
-    JobWriterLease,
 }
 impl std::fmt::Debug for DfsSourceAdoptionWitness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1744,48 +1654,29 @@ impl DfsSourceAdoptionWitness {
         if bound != digest {
             return Err(error("actual target prepare slot changed"));
         }
-        if self.supplies_source_family() {
-            if payload.completed_request.as_ref().is_some_and(|request| {
-                request.requester_node_id != self.offer.job_offer.coordinator_node_id
-            }) || payload
-                .completed_request_completion
-                .as_ref()
-                .is_some_and(|completion| {
-                    completion.requester_node_id != self.offer.job_offer.coordinator_node_id
-                })
-            {
-                return Err(error(
-                    "adoption body changes its independently verified original coordinator",
-                ));
-            }
+        if payload.completed_request.as_ref().is_some_and(|request| {
+            request.requester_node_id != self.offer.job_offer.coordinator_node_id
+        }) || payload
+            .completed_request_completion
+            .as_ref()
+            .is_some_and(|completion| {
+                completion.requester_node_id != self.offer.job_offer.coordinator_node_id
+            })
+        {
+            return Err(error(
+                "adoption body changes its independently verified original coordinator",
+            ));
         }
-        if matches!(self.purpose, DfsSourceAdoptionPurpose::JobWriterLease) {
-            self.actor
-                .inspect_original_job(&self.offer.source_node_id, &self.offer.job_offer)?;
-            let session = self
-                .actor
-                .job_sessions
-                .lock()
-                .map_err(|_| error("original jobs poisoned"))?
-                .get(&self.offer.job_offer.session_id)
-                .cloned()
-                .ok_or_else(|| error("job writer lease lost its native capture"))?;
-            if self
-                .target_writer_custody(session.capture.scope())?
-                .is_none()
-            {
-                return Err(error("job writer lease lost its actual custody"));
-            }
-            return Ok(None);
-        }
-        if let DfsSourceAdoptionPurpose::Adoption(family) = &self.purpose {
-            let original_job = self.actor.bound_original_job(
-                &self.offer, &family.source_object.path,
-            )?;
-            validate_adoption_namespace_count(
-                &original_job, &family.source_object, &self.offer.destination, payload,
-            )?;
-        }
+        let family = &self.family;
+        let original_job = self
+            .actor
+            .bound_original_job(&self.offer, &family.source_object.path)?;
+        validate_adoption_namespace_count(
+            &original_job,
+            &family.source_object,
+            &self.offer.destination,
+            payload,
+        )?;
         let reply = self.actor.call(
             &self.offer.source_node_id,
             &DfsSourceAdoptionRequest::Validate {
@@ -1799,9 +1690,6 @@ impl DfsSourceAdoptionWitness {
         {
             return Err(error("source validation response changed"));
         }
-        let DfsSourceAdoptionPurpose::Adoption(family) = &self.purpose else {
-            unreachable!()
-        };
         Ok(Some(family))
     }
     pub(crate) fn record_kernel_terminal(
@@ -1814,9 +1702,6 @@ impl DfsSourceAdoptionWitness {
         prefix: &crate::DfsMetadataPrefixProof,
         storage: crate::metadata_table_store::MetadataTableStorageGeneration,
     ) -> Result<()> {
-        if !self.supplies_source_family() {
-            return Ok(());
-        }
         commit.validate(digest)?;
         if !Arc::ptr_eq(owner, &self.actor._owner)
             || configuration != &self.offer.target_config
@@ -1895,16 +1780,10 @@ impl DfsSourceAdoptionWitness {
         });
         Ok(())
     }
-    pub(crate) fn supplies_source_family(&self) -> bool {
-        matches!(self.purpose, DfsSourceAdoptionPurpose::Adoption(_))
-    }
     pub(crate) fn offer_session_id(&self) -> &str {
         &self.offer.session_id
     }
     pub(crate) fn release_after_effect(&self, digest: &DfsPreparedOperationDigest) -> Result<()> {
-        if !self.supplies_source_family() {
-            return Ok(());
-        }
         let reply = self.actor.call(
             &self.offer.source_node_id,
             &DfsSourceAdoptionRequest::Release {
@@ -2436,6 +2315,22 @@ impl RemoteTargetNamespacePhase {
         // fresh target effect must first acquire that same session.
         if let Some(offer) = offer {
             let _ = self.actor.cancel_unclaimed(offer);
+        }
+        // A job phase's answer that decides nothing leaves the phase's
+        // outcome unknown, as a lost reply does: no outcome is recorded for
+        // it, and its job sends the same phase again.
+        if crate::service_routed_namespace::namespace_operation_is_job_phase(
+            &self.command.operation,
+        ) && !crate::service_routed_namespace::job_phase_answer_decides(&namespace.result)
+            && let crate::DfsNamespaceResult::Rejected { reason, .. } = &namespace.result
+        {
+            return Err(crate::DfsError::NetworkDelivery {
+                delivery_state: sinomo_core::network::NetworkDeliveryState::PossiblyApplied,
+                message: format!(
+                    "job phase {} at {} decided nothing: {reason}",
+                    self.command.request_id, self.pending.primary_node_id
+                ),
+            });
         }
         Ok(CompletedRemoteTargetNamespacePhase {
             target: self.pending.primary_node_id.clone(),

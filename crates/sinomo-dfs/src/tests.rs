@@ -30,6 +30,7 @@ fn test_dfs_lookup_routed_message(
         frame_id,
         DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: format!("dfs_test_lookup_{frame_id}"),
             file_system_id: sifs_file_system_id(),
             requesting_node_id: source_node_id.clone(),

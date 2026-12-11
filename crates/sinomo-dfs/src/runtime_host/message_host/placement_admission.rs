@@ -90,7 +90,21 @@ pub(super) async fn acquire(
         Some(path),
     )
     .await
-    .map(Some)
+    .map(|admission| match admission {
+        PlacementAdmissionOutcome::Admitted(dispatch) => Some(*dispatch),
+        // A namespace request carries a held permit in its cut.
+        PlacementAdmissionOutcome::ReceiptPermitHeld => None,
+    })
+}
+
+/// How the admission of a placement message ended.
+pub(super) enum PlacementAdmissionOutcome {
+    Admitted(Box<PlacementDispatch>),
+    /// Another live holder has the placement permit. A repair receipt has no
+    /// budget to wait with and holds nothing to hand back: its attempt ends as
+    /// one awaiting authority, and the publication that shows the permit
+    /// released wakes the executor, whose repair records it.
+    ReceiptPermitHeld,
 }
 
 /// Called only after the detached return was bound to its authenticated original
@@ -103,7 +117,7 @@ pub(super) async fn acquire_for_receipt(
     preflight: &DaemonDfsMetadataAuthorityPreflight,
     owner: &Arc<DaemonDataOwnerLock>,
     runtime: &tokio::runtime::Handle,
-) -> Result<Option<PlacementDispatch>, DaemonError> {
+) -> Result<Option<PlacementAdmissionOutcome>, DaemonError> {
     let crate::DfsNetworkMessage::RepairReplicaResponse(response) = &message.routed_message.message
     else {
         return Ok(None);
@@ -150,13 +164,12 @@ async fn acquire_for(
     job_id: &str,
     file_system_id: &crate::DfsFileSystemId,
     path: Option<&str>,
-) -> Result<PlacementDispatch, DaemonError> {
+) -> Result<PlacementAdmissionOutcome, DaemonError> {
     #[cfg(test)]
     let hook = daemon_dfs_pre_dispatch_test_hook(data).map(|hook| (hook, message.clone()));
     let host = registered_dfs_runtime_host(data)?.ok_or_else(|| DaemonError::Parse {
         detail: "placement admission requires a registered DFS runtime".into(),
     })?;
-    let started = std::time::Instant::now();
     // Only the local SIFS holder can release this queue. Competing scanner and
     // receipt workers otherwise repeatedly win each other's release notification
     // and a refused scan drops into the routine maintenance backoff.
@@ -185,12 +198,17 @@ async fn acquire_for(
     #[cfg(test)]
     let mut observation =
         crate::test_runtime::observe_placement_authority_call(&data.root(), owner, job_id, path);
-    let mut outcome = None;
-    for attempt in 0..crate::placement::PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
-        // Subscribe before the CAS so a release concurrent with its refusal is visible.
-        let before = publication
-            .borrow_and_update()
-            .covering_revision(&permit_key);
+    let held = || crate::DfsError::PlacementPermitBusy {
+        file_system_id: file_system_id.clone(),
+        job_id: job_id.to_owned(),
+    };
+    let mut attempt = 0usize;
+    let outcome = loop {
+        // Read before the CAS so a release concurrent with its refusal is visible.
+        let before = crate::placement::placement_permit_publication_revision(
+            &publication.borrow_and_update(),
+            &permit_key,
+        );
         let local = peer.local_node_id.clone();
         let file_system_id = file_system_id.clone();
         let job_id = job_id.to_owned();
@@ -239,10 +257,7 @@ async fn acquire_for(
             })?;
         control = next_control;
         match result {
-            Err(error) => {
-                outcome = Some(Err(error));
-                break;
-            }
+            Err(error) => break Err(error),
             Ok(crate::placement::PlacementPermitAttempt::Finished(result)) => {
                 #[cfg(test)]
                 let result = result.map(|(job, config, permit)| {
@@ -250,20 +265,19 @@ async fn acquire_for(
                         permit.with_native_observation(observation.take(), job.state.clone());
                     (job, config, permit)
                 });
-                outcome = Some(Ok(result));
-                break;
+                break Ok(result);
             }
-            Ok(crate::placement::PlacementPermitAttempt::Retry { page_budget }) => {
-                if attempt + 1 == crate::placement::PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
-                    break;
-                }
-                let Some(before) = before else { continue };
-                let Some(until) = served.deadline_within(started.checked_add(page_budget)) else {
-                    continue;
+            Ok(crate::placement::PlacementPermitAttempt::Held) => {
+                // Only a request with a budget waits here, holding nothing a
+                // holder can wait for. One without a budget never parks on a
+                // holder that may never release: its primary answers that the
+                // permit is held, and its requester runs again on the
+                // publication that shows the release.
+                let Some(until) = served.deadline() else {
+                    break Err(held());
                 };
-                // Only the asynchronous ingress may park here. The current holder can
-                // finish on the same shard. A publication schedules another ordinary
-                // CAS; it never grants the permit or releases another process's holder.
+                // A publication schedules another ordinary CAS; it never grants
+                // the permit or releases another process's holder.
                 #[cfg(test)]
                 if let Some((hook, command)) = &hook {
                     hook(
@@ -279,22 +293,24 @@ async fn acquire_for(
                     _ = host.shutting_down.cancelled() => false,
                     _ = tokio::time::sleep_until(until.into()) => false,
                     result = publication.wait_for(|current| {
-                        current.covering_revision(&permit_key).is_some_and(|rev| rev > before)
-                            && matches!(current.entry(&permit_key), Some(None))
+                        crate::placement::placement_permit_released_since(
+                            current,
+                            &permit_key,
+                            before,
+                        )
                     }) => result.is_ok(),
                 };
                 tracing::trace!(target: "sinomo.dfs.perf", stage = "dfs.placement.permit_retry",
                     ready, attempt, wait_us = waiting.elapsed().as_micros() as u64,
                     "placement permit retry wait");
                 if !ready {
-                    break;
+                    break Err(held());
                 }
+                attempt += 1;
             }
         }
-    }
-    let (job, permit) = match outcome
-        .unwrap_or_else(|| Err(crate::placement::placement_permit_unavailable(job_id)))
-    {
+    };
+    let (job, permit) = match outcome {
         Ok(Some((job, config, permit))) => (Ok(Some((job, config))), Some(permit)),
         Ok(None) => (Ok(None), None),
         Err(error) => (Err(error), None),
@@ -314,17 +330,24 @@ async fn acquire_for(
         crate::DfsNetworkMessage::RepairReplicaResponse(response) => {
             crate::placement::PlacementAdmission::RepairReceipt {
                 intent_id: response.intent_id.clone(),
-                job: job?,
+                job: match job {
+                    Err(crate::DfsError::PlacementPermitBusy { .. }) => {
+                        return Ok(PlacementAdmissionOutcome::ReceiptPermitHeld);
+                    }
+                    job => job?,
+                },
             }
         }
         _ => unreachable!("validated placement ingress"),
     };
-    Ok(PlacementDispatch {
-        #[cfg(test)]
-        hook,
-        _local_turn: local_turn,
-        cut: Some(cut),
-        control,
-        permit,
-    })
+    Ok(PlacementAdmissionOutcome::Admitted(Box::new(
+        PlacementDispatch {
+            #[cfg(test)]
+            hook,
+            _local_turn: local_turn,
+            cut: Some(cut),
+            control,
+            permit,
+        },
+    )))
 }

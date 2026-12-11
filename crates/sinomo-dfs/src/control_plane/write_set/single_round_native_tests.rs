@@ -1563,8 +1563,22 @@ fn successor_named_a_holder_without_the_content(
     let p = config.primary_node_id.clone();
     let (holder, requester) = ranked_members(&config);
     keep_with_paths(&runtime, &config, &[&holder, &requester]);
-    // The change and its content never reach the member it names.
+    // The change and its content never reach the member it names: neither
+    // the round that carries the content with the change, nor a stage of the
+    // content alone, which the primary's writes turn sends at once when the
+    // round fails.
     fail_journal_calls(&runtime, &config, &holder);
+    for _ in 0..4 {
+        runtime.install_fault(crate::test_runtime::FaultRule {
+            source: Some(p.clone()),
+            target: Some(holder.clone()),
+            route: Some(crate::DFS_DATA_STAGE_BLOB_ROUTE.into()),
+            call_id: None,
+            origin: None,
+            remaining_hits: 32,
+            action: crate::test_runtime::FaultAction::BudgetExhausted,
+        });
+    }
     let bytes: &'static [u8] = b"content its successor was named for and never received";
     let options = options(&[&p, &holder]);
     let first = write_from(
@@ -1579,7 +1593,9 @@ fn successor_named_a_holder_without_the_content(
     .recv_timeout(EVENT_BOUND)
     .expect("the caller's budget ends the first attempt");
     assert!(first.is_err(), "the named member acknowledged nothing: {first:?}");
-    runtime.clear_faults();
+    // The frames reach the member below; the content still does not.
+    runtime.clear_route_faults(crate::DFS_METADATA_JOURNAL_BATCH_ROUTE);
+    runtime.clear_route_faults(crate::DFS_DATA_METADATA_JOURNAL_BATCH_ROUTE);
     let record = change(&runtime, &p, &config, operation);
     assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
     let (holders, planned) = named(&record);

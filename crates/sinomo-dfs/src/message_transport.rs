@@ -634,6 +634,13 @@ pub trait DfsMessageTransport: DfsTransportIdentity {
         None
     }
 
+    /// Who this transport's next sends are for, stamped on each request;
+    /// returns the origin it replaces. A transport that stamps no origin
+    /// sends every request as foreground.
+    fn set_request_origin(&mut self, _origin: crate::DfsRequestOrigin) -> crate::DfsRequestOrigin {
+        crate::DfsRequestOrigin::Foreground
+    }
+
     /// The cancellation of the caller this transport sends for. A blocking
     /// send watches it and drops its call when the caller leaves, so the
     /// serving node learns of the departure from the dropped stream.

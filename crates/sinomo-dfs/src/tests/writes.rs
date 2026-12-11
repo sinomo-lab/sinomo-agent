@@ -708,13 +708,16 @@ fn restored_pending_stage_rejects_old_ack_and_commits_exact_fresh_transfer() {
         "the fresh owned transfer completes inside the unchanged default timeout"
     );
     restored.transport.set_operation_deadline(prior_deadline);
+    // The owner's own writes turn may stage the same pending write and commit
+    // it first, on its resident lane. The committed record is the shard's
+    // durable one, whichever lane wrote it.
+    let durable = runtime.node_metadata(&owner).unwrap();
     let committed = crate::test_runtime::with_recorded_writes(
-        restored.metadata_backend().unwrap(),
-        restored
-            .metadata_backend()
+        &durable,
+        durable
+            .export_shard_table_snapshot(&crate::DfsMetadataShardId::new(config.shard_id.clone()))
             .unwrap()
-            .export_table_snapshot()
-            .unwrap(),
+            .expect("the owner's shard has a current snapshot"),
     );
     let record = committed
         .tables
@@ -737,19 +740,12 @@ fn restored_pending_stage_rejects_old_ack_and_commits_exact_fresh_transfer() {
     record.validate().unwrap();
     assert_eq!(record.status, DfsPreparedOperationStatus::Committed);
     assert!(
-        restored
-            .metadata_backend()
-            .unwrap()
+        durable
             .committed_prepared_operation(&record.digest)
             .unwrap()
             .is_some()
     );
-    let current = restored
-        .metadata_backend()
-        .unwrap()
-        .get_object(&request.object_id)
-        .unwrap()
-        .unwrap();
+    let current = durable.get_object(&request.object_id).unwrap().unwrap();
     assert_eq!(current.version, version);
     assert_eq!(
         current
@@ -769,6 +765,7 @@ fn restored_pending_stage_rejects_old_ack_and_commits_exact_fresh_transfer() {
         bytes
     );
     drop(actual);
+    drop(durable);
     drop(capture);
     drop(restored);
     drop(background);

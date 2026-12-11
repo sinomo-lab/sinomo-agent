@@ -545,6 +545,14 @@ fn participant_phase(
     parts
 }
 
+/// What a node that did not answer publishes when it returns: its node
+/// status, which a daemon commits as it starts. A member the network never
+/// judged lost returns without a reachability change, so a source read that
+/// found it gone waits on that publication.
+fn member_return_keys(node: &NodeId) -> BTreeSet<String> {
+    BTreeSet::from([sinomo_core::node::cluster_node_status_key(node)])
+}
+
 /// What one source has, as read from KV.
 struct SourceState {
     shard: DfsMetadataShardConfig,
@@ -754,7 +762,7 @@ impl NativeImportAuthority {
                     Err(MetadataBackendError::StoragePreparationPending { .. }) => {
                         tracing::debug!(source=%state.shard.shard_id, node=%node,
                             "contribution source awaits its old-image node");
-                        return Err(Unanswered::Waiting(BTreeSet::new()));
+                        return Err(Unanswered::Waiting(member_return_keys(node)));
                     }
                     Err(failure) => return Err(Unanswered::Failed(failure)),
                 };
@@ -863,7 +871,7 @@ impl NativeImportAuthority {
         let unavailable = |failure: &dyn std::fmt::Display| {
             tracing::debug!(source=%state.shard.shard_id, error=%failure,
                 "contribution source awaits its current primary");
-            Unanswered::Waiting(BTreeSet::new())
+            Unanswered::Waiting(member_return_keys(&state.shard.primary_node_id))
         };
         let data_dir = self.component_context.data_dir().clone();
         let mut service =

@@ -571,6 +571,16 @@ pub struct DfsNamespaceCommand {
     /// refuse as closed a shard whose activation its sender has seen.
     #[serde(deserialize_with = "required_optional")]
     pub storage_revision: Option<sinomo_core::kv::KvRevision>,
+    /// For a phase of a namespace job, the record of the job's coordinator
+    /// shard, the shard that holds the job, as its sender holds it; `None`
+    /// for every other operation. The sender must be that shard's current
+    /// primary in the receiver's own projection. A receiver whose projection
+    /// holds the shard at an older epoch waits on its projection until it
+    /// holds the stamped epoch, within the request's budget and before the
+    /// request takes admission; a receiver whose record names another
+    /// primary refuses the phase and names its record.
+    #[serde(deserialize_with = "required_optional")]
+    pub coordinator_shard: Option<DfsMetadataShardConfig>,
     pub operation: DfsNamespaceOperation,
 }
 
@@ -1446,6 +1456,13 @@ pub enum DfsNamespacePosixError {
     PredecessorFinished {
         operation_id: String,
         predecessors: Vec<String>,
+    },
+    /// Retriable: another live holder has the placement job's permit, and the
+    /// request had no budget to wait for its release. Nothing ran; the
+    /// requester runs again on the publication that shows the permit released.
+    PlacementPermitHeld {
+        file_system_id: DfsFileSystemId,
+        job_id: String,
     },
 }
 

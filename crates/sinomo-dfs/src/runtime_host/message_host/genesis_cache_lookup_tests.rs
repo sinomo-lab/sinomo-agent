@@ -41,6 +41,7 @@ fn required_genesis_lookup_waits_for_cache_ownership(contention: u8) {
             &paths,
             &peer,
             &command,
+            crate::DfsRequestOrigin::Foreground,
             Some(&preflight),
             &runtime,
             &owner,
@@ -222,6 +223,7 @@ fn mutation_for_genesis_check(
             1,
             crate::DfsNetworkMessage::NamespaceRequest(crate::DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: format!("genesis-check-{}", sinomo_core::Id::generate()),
                 file_system_id: shard.file_system_id.clone(),
                 requesting_node_id: local.clone(),
@@ -265,6 +267,7 @@ fn genesis_preparation_and_final_fence_preserve_typed_stale_authority() {
             &paths,
             &peer,
             &command,
+            crate::DfsRequestOrigin::Foreground,
             Some(&preflight),
             &runtime,
             &owner,

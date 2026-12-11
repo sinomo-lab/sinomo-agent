@@ -444,6 +444,7 @@ fn native_incomplete_singleton_genesis_refuses_stamped_write_and_global_mutation
         ));
         let mut rename = DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: format!("incomplete-rename-{}", sinomo_core::Id::generate()),
             file_system_id: shard.file_system_id.clone(),
             requesting_node_id: primary.clone(),
@@ -764,6 +765,7 @@ fn native_held_genesis_preserves_unrelated_ready_scope_mutation_and_owner_comple
         let ready_before = actual_frames(&ready_root);
         let request = DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: format!("unrelated-ready-{}", sinomo_core::Id::generate()),
             file_system_id: target.file_system_id.clone(),
             requesting_node_id: primary.clone(),
@@ -1219,6 +1221,7 @@ fn native_component_reopen_preserves_held_genesis_until_same_owner_completion() 
             assert_eq!(stamps, vec![shard.clone()]);
             let body = DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: format!("held-reopen-mkdir-{}", sinomo_core::Id::generate()),
                 file_system_id: shard.file_system_id.clone(),
                 requesting_node_id: primary.clone(),

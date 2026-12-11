@@ -43,7 +43,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 const PLACEMENT_IMPACT_PAGE_SIZE: usize = 256;
-pub(crate) const PLACEMENT_AUTHORITY_ACQUIRE_RETRIES: usize = 4;
 const PLACEMENT_AUTHORITY_RELEASE_RETRIES: usize = 4;
 pub use sinomo_api::dfs::MAX_DFS_PLACEMENT_RECONCILIATION_ACTIVITY_PAGE_SIZE;
 pub use sinomo_api::dfs::placement::DEFAULT_DFS_PLACEMENT_RECONCILIATION_ACTIVITY_PAGE_SIZE;
@@ -3346,6 +3345,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             page_authority.as_ref(),
             started,
         );
+        // An object whose placement permit another holder has ends the page
+        // as a superseded one ends: nothing is recorded, and the page runs
+        // again once that permit is released.
+        if matches!(result, Err(DfsError::PlacementPermitBusy { .. })) {
+            return Ok(None);
+        }
         // Placement config and DFS object metadata live in separate durable
         // planes, so there is no safe crash-recoverable cross-plane lock in
         // this slice. Re-read after every bounded page: if an overlapping
@@ -3906,19 +3911,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             desired_replica_node_ids,
         };
         let shard = self.select_metadata_shard_for_object(object)?;
+        // A held placement permit keeps its type, at this node or another
+        // primary: the page hands it back.
+        let held_keeps_its_type = |error: crate::DfsPosixError| match error {
+            crate::DfsPosixError::Dfs(error @ DfsError::PlacementPermitBusy { .. }) => error,
+            error => DfsError::Distributed {
+                message: error.to_string(),
+            },
+        };
         if let Some(shard) = shard
             && shard.primary_node_id != self.node_id
         {
             return self
                 .route_namespace_operation(shard.primary_node_id, operation)
-                .map_err(|error| DfsError::Distributed {
-                    message: error.to_string(),
-                });
+                .map_err(held_keeps_its_type);
         }
         self.execute_namespace_operation_local(&operation)
-            .map_err(|error| DfsError::Distributed {
-                message: error.to_string(),
-            })
+            .map_err(held_keeps_its_type)
     }
 }
 
@@ -4420,8 +4429,13 @@ pub(crate) type AuthorizedPlacement = (
 );
 
 pub(crate) enum PlacementPermitAttempt {
+    /// The job and configuration were read and the permit taken, or the job
+    /// no longer covers this effect.
     Finished(Option<AuthorizedPlacement>),
-    Retry { page_budget: Duration },
+    /// Another live holder has the permit. Only a caller that holds nothing
+    /// waits, on the publication that shows the permit released; any other
+    /// caller hands back what it holds and runs again on that publication.
+    Held,
 }
 
 /// sinomo:kv-consistency: Order a placement effect against Apply using the current job, configuration and process-owned permit.
@@ -4432,34 +4446,43 @@ pub(crate) fn try_placement_permit(
     job_id: &str,
     scope: PlacementPermitScope<'_>,
 ) -> Result<PlacementPermitAttempt, DfsError> {
-    let Some((job, current_config)) =
-        authoritative_placement_reconciliation_for_path(control, file_system_id, job_id, scope)?
-    else {
-        return Ok(PlacementPermitAttempt::Finished(None));
-    };
-    let holder_process = control
-        .placement_authority_process_identity()
-        .ok_or_else(|| DfsError::Distributed {
-            message: format!(
-                "cannot acquire placement reconciliation job {job_id}: missing process session"
-            ),
-        })?;
-    let permit = DfsControlPlaneStore::new(control).try_acquire_placement_authority_permit(
-        &job,
-        &current_config,
-        local,
-        &holder_process,
-    )?;
-    if let Some(permit) = permit {
-        return Ok(PlacementPermitAttempt::Finished(Some((
-            job,
-            current_config,
-            permit,
-        ))));
+    loop {
+        let Some((job, current_config)) = authoritative_placement_reconciliation_for_path(
+            control,
+            file_system_id,
+            job_id,
+            scope,
+        )?
+        else {
+            return Ok(PlacementPermitAttempt::Finished(None));
+        };
+        let holder_process = control
+            .placement_authority_process_identity()
+            .ok_or_else(|| DfsError::Distributed {
+                message: format!(
+                    "cannot acquire placement reconciliation job {job_id}: missing process session"
+                ),
+            })?;
+        let permit = DfsControlPlaneStore::new(control).try_acquire_placement_authority_permit(
+            &job,
+            &current_config,
+            local,
+            &holder_process,
+        )?;
+        if let Some(permit) = permit {
+            return Ok(PlacementPermitAttempt::Finished(Some((
+                job,
+                current_config,
+                permit,
+            ))));
+        }
+        // Only a live holder makes the caller wait. Any other refusal means
+        // the job or configuration changed since this read: read them again.
+        if DfsControlPlaneStore::new(control).placement_authority_permit_held(file_system_id)? {
+            return Ok(PlacementPermitAttempt::Held);
+        }
+        control.refresh_latest()?;
     }
-    Ok(PlacementPermitAttempt::Retry {
-        page_budget: Duration::from_millis(placement_page_budget(&job, 1).max_millis_per_tick),
-    })
 }
 
 pub(crate) fn placement_permit_unavailable(job_id: &str) -> DfsError {
@@ -4470,7 +4493,36 @@ pub(crate) fn placement_permit_unavailable(job_id: &str) -> DfsError {
     }
 }
 
-/// sinomo:kv-consistency: Recheck the exact placement job, configuration and permit on a failed acquisition.
+/// The revision a caller reads from `current` before it tries `key`'s
+/// placement permit: a release after that try is published later.
+pub(crate) fn placement_permit_publication_revision(
+    current: &crate::DfsConfigurationSnapshot,
+    key: &str,
+) -> Option<sinomo_core::kv::KvRevision> {
+    current.covering_revision(key)
+}
+
+/// Whether `current` shows `key`'s placement permit released since `before`,
+/// the revision [`placement_permit_publication_revision`] gave before the
+/// caller found the permit held. When no publication covered the permit
+/// then, the next one that does lets the caller try again.
+pub(crate) fn placement_permit_released_since(
+    current: &crate::DfsConfigurationSnapshot,
+    key: &str,
+    before: Option<sinomo_core::kv::KvRevision>,
+) -> bool {
+    match before {
+        Some(before) => {
+            current
+                .covering_revision(key)
+                .is_some_and(|revision| revision > before)
+                && matches!(current.entry(key), Some(None))
+        }
+        None => current.covering_revision(key).is_some(),
+    }
+}
+
+/// sinomo:kv-consistency: Take the permit for an effect whose caller holds a shard's admission or lane; a held permit hands that caller back.
 pub(crate) fn acquire_placement_permit(
     control: &mut dyn DfsControlPlaneKvClient,
     local: &NodeId,
@@ -4479,10 +4531,8 @@ pub(crate) fn acquire_placement_permit(
     scope: PlacementPermitScope<'_>,
     #[cfg(test)] mut observation: Option<crate::test_runtime::PlacementAuthorityCallObservation>,
 ) -> Result<Option<AuthorizedPlacement>, DfsError> {
-    for attempt in 0..PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
-        if let PlacementPermitAttempt::Finished(result) =
-            try_placement_permit(control, local, file_system_id, job_id, scope)?
-        {
+    match try_placement_permit(control, local, file_system_id, job_id, scope)? {
+        PlacementPermitAttempt::Finished(result) => {
             let result = result.map(|(job, _, permit)| {
                 let config = job.accepted_config.clone();
                 (job, config, permit)
@@ -4492,13 +4542,15 @@ pub(crate) fn acquire_placement_permit(
                 let permit = permit.with_native_observation(observation.take(), job.state.clone());
                 (job, config, permit)
             });
-            return Ok(result);
+            Ok(result)
         }
-        if attempt + 1 < PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
-            control.refresh_latest()?;
-        }
+        // The holder may wait for the admission or lane this caller holds:
+        // the caller hands it back and runs again on the release.
+        PlacementPermitAttempt::Held => Err(DfsError::PlacementPermitBusy {
+            file_system_id: file_system_id.clone(),
+            job_id: job_id.to_owned(),
+        }),
     }
-    Err(placement_permit_unavailable(job_id))
 }
 
 /// sinomo:kv-consistency: Release the exact held placement permit after the shard mutation has finished.
@@ -5095,6 +5147,93 @@ fn subtree_object_page_result(
     }
 }
 
+/// Pauses of a node's next maintenance placement page, by data root.
+#[cfg(test)]
+static PLANNING_SUPERSESSION_PAUSES: std::sync::Mutex<BTreeMap<std::path::PathBuf, PlanningPause>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Where a paused page reports its authority and admitted generation, and
+/// what it waits on.
+#[cfg(test)]
+type PlanningPause = (
+    std::sync::mpsc::Sender<(std::sync::Arc<crate::DfsMetadataAuthorityRuntime>, u64)>,
+    std::sync::Arc<tokio::sync::Notify>,
+);
+
+/// Pause the next maintenance placement page of the node at `root` once its
+/// tick has admitted it under a configuration generation, before the page
+/// reads its job and configuration. The receiver gets that page's authority
+/// and admitted generation; the page goes on when the returned notify is
+/// notified.
+#[cfg(test)]
+pub(crate) fn pause_next_maintenance_placement_page(
+    root: &std::path::Path,
+) -> (
+    std::sync::mpsc::Receiver<(std::sync::Arc<crate::DfsMetadataAuthorityRuntime>, u64)>,
+    std::sync::Arc<tokio::sync::Notify>,
+) {
+    let (reached, receiver) = std::sync::mpsc::channel();
+    let proceed = std::sync::Arc::new(tokio::sync::Notify::new());
+    PLANNING_SUPERSESSION_PAUSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            root.to_path_buf(),
+            (reached, std::sync::Arc::clone(&proceed)),
+        );
+    (receiver, proceed)
+}
+
+#[cfg(test)]
+pub(crate) async fn maintenance_placement_page_test_point(
+    root: &std::path::Path,
+    planning: &DfsPlacementPageRead,
+) {
+    let pause = PLANNING_SUPERSESSION_PAUSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(root);
+    if let Some((reached, proceed)) = pause {
+        let _ = reached.send((
+            std::sync::Arc::clone(&planning.authority),
+            planning.generation,
+        ));
+        proceed.notified().await;
+    }
+}
+
+/// How a placement page run by maintenance ended.
+#[derive(Debug)]
+pub(crate) enum DfsPlacementPageOutcome {
+    /// No job was due, or the page published this job's progress.
+    Ran(Option<DfsPlacementReconciliationJob>),
+    /// A publication superseded the configuration the page was admitted
+    /// under before it planned. The page changed nothing and recorded no
+    /// error; that publication wakes the next page.
+    Superseded,
+    /// An object's primary found the filesystem's placement permit held by
+    /// another live holder. The page records nothing and no error; the
+    /// publication that shows the permit released wakes the next page.
+    PermitHeld { file_system_id: DfsFileSystemId },
+}
+
+impl DfsPlacementPageOutcome {
+    fn into_job(self) -> Option<DfsPlacementReconciliationJob> {
+        match self {
+            Self::Ran(job) => job,
+            Self::Superseded | Self::PermitHeld { .. } => None,
+        }
+    }
+}
+
+/// Whether a page planned under the configuration it was admitted under.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum DfsPlacementPagePlanning {
+    Planned,
+    /// See [`DfsPlacementPageOutcome::Superseded`].
+    Superseded,
+}
+
 /// The coordinator's existing resident tables used for bounded local planning.
 /// The page's network reads and effects never borrow these shards.
 pub(crate) struct DfsPlacementPageRead {
@@ -5103,6 +5242,9 @@ pub(crate) struct DfsPlacementPageRead {
     pub(crate) authority: std::sync::Arc<crate::DfsMetadataAuthorityRuntime>,
     pub(crate) generation: u64,
     pub(crate) storage_generation: u64,
+    /// The node's maintenance failure fallback came due: this page may run a
+    /// job whose last page failed. Otherwise such a job waits for it.
+    pub(crate) retry_failed_job: bool,
 }
 
 /// Pages a placement job's scope shard by shard in shard-id order. The caller
@@ -5566,6 +5708,7 @@ where
     ) -> Result<Option<DfsPlacementReconciliationJob>, DfsError> {
         self.run_placement_reconciliation_bounded_async_with_eligibility(max_objects, None, None)
             .await
+            .map(DfsPlacementPageOutcome::into_job)
     }
 
     pub(crate) async fn run_placement_reconciliation_bounded_async_with_pending_repairs(
@@ -5581,6 +5724,7 @@ where
             None,
         )
         .await
+        .map(DfsPlacementPageOutcome::into_job)
     }
 
     pub(crate) async fn run_placement_page_with_pending_repairs(
@@ -5589,7 +5733,7 @@ where
         pending_repair_count: usize,
         admitted_metadata_shards: &[crate::DfsMetadataShardConfig],
         planning: Option<&DfsPlacementPageRead>,
-    ) -> Result<Option<DfsPlacementReconciliationJob>, DfsError> {
+    ) -> Result<DfsPlacementPageOutcome, DfsError> {
         let Some(root) =
             crate::control_plane::select_metadata_shard_config_for_path_strict_default_sifs_split(
                 &crate::sifs_file_system_id(),
@@ -5598,12 +5742,12 @@ where
             )?
         else {
             // Missing admitted routing is deferred work, never placement permission.
-            return Ok(None);
+            return Ok(DfsPlacementPageOutcome::Ran(None));
         };
         if root.primary_node_id != self.node_id {
             // Reuse the caller's admitted configuration before entering the
             // synchronous current-read path for work owned by another Main.
-            return Ok(None);
+            return Ok(DfsPlacementPageOutcome::Ran(None));
         }
         self.run_placement_reconciliation_bounded_async_with_eligibility(
             max_objects,
@@ -5618,11 +5762,11 @@ where
         max_objects: usize,
         pending_repair_count: Option<usize>,
         planning: Option<&DfsPlacementPageRead>,
-    ) -> Result<Option<DfsPlacementReconciliationJob>, DfsError> {
+    ) -> Result<DfsPlacementPageOutcome, DfsError> {
         let file_system_id = crate::sifs_file_system_id();
         let (current_config, coordinator_node_id) = {
             let Some(control_plane) = self.control_plane.as_mut() else {
-                return Ok(None);
+                return Ok(DfsPlacementPageOutcome::Ran(None));
             };
             let store = DfsControlPlaneStore::new(control_plane.as_mut());
             // A maintenance tick may run before the default filesystem has
@@ -5637,7 +5781,7 @@ where
                         ),
                     });
                 }
-                return Ok(None);
+                return Ok(DfsPlacementPageOutcome::Ran(None));
             };
             let coordinator_node_id = store
                 .select_metadata_shard_for_path_strict_default_sifs_split(&file_system_id, "/")?
@@ -5656,19 +5800,23 @@ where
             .as_ref()
             .is_some_and(|node_id| node_id != &self.node_id)
         {
-            return Ok(None);
+            return Ok(DfsPlacementPageOutcome::Ran(None));
         }
         self.observe_adaptive_placement_and_enqueue(&current_config)?;
         let expected = {
             let Some(control_plane) = self.control_plane.as_mut() else {
-                return Ok(None);
+                return Ok(DfsPlacementPageOutcome::Ran(None));
             };
             let mut store = DfsControlPlaneStore::new(control_plane.as_mut());
             let Some(job) = store.next_placement_reconciliation_with_eligibility(
                 &file_system_id,
                 &current_config,
                 |job| {
-                    pending_repair_count.is_none_or(|count| {
+                    // A maintenance page retries a job whose last page
+                    // failed only on the failure fallback.
+                    planning.is_none_or(|planning| {
+                        planning.retry_failed_job || job.last_error.is_none()
+                    }) && pending_repair_count.is_none_or(|count| {
                         crate::maintenance::dfs_placement_reconciliation_job_can_advance(
                             job,
                             count,
@@ -5678,7 +5826,7 @@ where
                 },
             )?
             else {
-                return Ok(None);
+                return Ok(DfsPlacementPageOutcome::Ran(None));
             };
             job
         };
@@ -5693,7 +5841,7 @@ where
             desired.updated_at_unix_nanos = dfs_now_unix_nanos();
             let updated = {
                 let Some(control_plane) = self.control_plane.as_mut() else {
-                    return Ok(None);
+                    return Ok(DfsPlacementPageOutcome::Ran(None));
                 };
                 DfsControlPlaneStore::new(control_plane.as_mut())
                     .compare_and_put_placement_reconciliation_with_guards(
@@ -5702,7 +5850,7 @@ where
                         placement_supersession_config_compares(&current_config)?,
                     )?
             };
-            return Ok(updated.then_some(desired));
+            return Ok(DfsPlacementPageOutcome::Ran(updated.then_some(desired)));
         }
         // A cancelled first page can already own a committed placement intent.
         // Persist Scanning before dispatch so a newer observation cannot
@@ -5710,7 +5858,7 @@ where
         let started = Instant::now();
         let page_authority = self.prepare_placement_page_authority(&current_config)?;
         let Some(proof) = page_authority.as_ref() else {
-            return Ok(None);
+            return Ok(DfsPlacementPageOutcome::Ran(None));
         };
         let root = crate::select_metadata_shard_config_for_path_strict_default_sifs_split(
             &current_config.file_system_id,
@@ -5721,11 +5869,11 @@ where
             .as_ref()
             .is_none_or(|shard| shard.primary_node_id != self.node_id)
         {
-            return Ok(None);
+            return Ok(DfsPlacementPageOutcome::Ran(None));
         }
         let expected = if let Some(checkpoint) = placement_scanning_checkpoint(&expected) {
             let Some(control_plane) = self.control_plane.as_mut() else {
-                return Ok(None);
+                return Ok(DfsPlacementPageOutcome::Ran(None));
             };
             let guards = proof.compares.clone();
             let saved = match control_plane.async_client() {
@@ -5746,7 +5894,7 @@ where
                     )?,
             };
             if !saved {
-                return Ok(None);
+                return Ok(DfsPlacementPageOutcome::Ran(None));
             }
             checkpoint
         } else {
@@ -5766,6 +5914,15 @@ where
                 planning,
             )
             .await;
+        match result {
+            Ok(DfsPlacementPagePlanning::Superseded) => {
+                return Ok(DfsPlacementPageOutcome::Superseded);
+            }
+            Err(DfsError::PlacementPermitBusy { file_system_id, .. }) => {
+                return Ok(DfsPlacementPageOutcome::PermitHeld { file_system_id });
+            }
+            _ => {}
+        }
         // Finish this remote page's poll before any progress publication I/O.
         // Foreground cancellation keeps the prior durable cursor; completed
         // remote effects are revalidated idempotently by the next owner.
@@ -5779,7 +5936,7 @@ where
         // starve the queue indefinitely.
         let post_page_config = {
             let Some(control_plane) = self.control_plane.as_mut() else {
-                return Ok(None);
+                return Ok(DfsPlacementPageOutcome::Ran(None));
             };
             let config = match control_plane.async_client() {
                 Some(client) => {
@@ -5805,7 +5962,7 @@ where
             mark_placement_reconciliation_superseded(&mut desired);
         } else {
             match result {
-                Ok(()) => desired.last_error = None,
+                Ok(_) => desired.last_error = None,
                 Err(error) => {
                     if matches!(error, DfsError::InvalidReplicationPolicy { .. }) {
                         desired.state = DfsPlacementReconciliationState::Failed;
@@ -5817,7 +5974,7 @@ where
         }
         let updated = {
             let Some(control_plane) = self.control_plane.as_mut() else {
-                return Ok(None);
+                return Ok(DfsPlacementPageOutcome::Ran(None));
             };
             let guards = if superseded_during_page {
                 placement_supersession_config_compares(&post_page_config)?
@@ -5840,7 +5997,7 @@ where
                     )?,
             }
         };
-        Ok(updated.then_some(desired))
+        Ok(DfsPlacementPageOutcome::Ran(updated.then_some(desired)))
     }
 
     #[tracing::instrument(target = "sinomo.perf", level = "trace", name = "dfs.placement.page",
@@ -5855,7 +6012,7 @@ where
         authority: Option<&PlacementPageAuthority>,
         started: Instant,
         planning: Option<&DfsPlacementPageRead>,
-    ) -> Result<(), DfsError> {
+    ) -> Result<DfsPlacementPagePlanning, DfsError> {
         let budget = placement_page_budget(job, max_objects);
         let mut processed_objects = 0usize;
         let mut processed_bytes = 0u64;
@@ -5894,9 +6051,11 @@ where
                 .is_none()
                 || planning.authority.storage_generation() != planning.storage_generation
             {
-                return Err(DfsError::Metadata {
-                    message: "placement planning lost its admitted shard configuration".into(),
-                });
+                // A publication superseded the configuration this page was
+                // admitted under. The page changes nothing, and the
+                // publication wakes the next page, which plans under it.
+                tracing::Span::current().record("outcome", "superseded");
+                return Ok(DfsPlacementPagePlanning::Superseded);
             }
             // Only this routing shell borrows the page's tables. Read the
             // recorded version W/N and original placement intent at the same
@@ -5994,7 +6153,7 @@ where
         span.record("outcome", "ok");
         metrics::counter!("sinomo.dfs.background.items", "worker" => "placement", "kind" => "scanned")
             .increment(processed_objects as u64);
-        Ok(())
+        Ok(DfsPlacementPagePlanning::Planned)
     }
 
     async fn route_placement_reconciliation_object_async(
@@ -6043,9 +6202,13 @@ where
                     },
                 });
         }
+        // A held placement permit keeps its type: the page hands it back.
         self.execute_namespace_operation_local(&operation)
-            .map_err(|error| DfsError::Distributed {
-                message: error.to_string(),
+            .map_err(|error| match error {
+                crate::DfsPosixError::Dfs(error @ DfsError::PlacementPermitBusy { .. }) => error,
+                error => DfsError::Distributed {
+                    message: error.to_string(),
+                },
             })?;
         self.current_read_object_metadata(&object.object_id)
             .map(Some)
@@ -8884,6 +9047,195 @@ mod tests {
             MAX_DFS_PLACEMENT_RECONCILIATION_ACTIVITY_PAGE_SIZE
         );
         assert!(page.next_cursor.is_some());
+    }
+
+    /// A control client whose reads return the store as it was at its last
+    /// `refresh_latest`, while its transactions compare against the store.
+    #[derive(Debug)]
+    struct EarlierViewKv {
+        inner: InProcessKvStore,
+        view: BTreeMap<String, sinomo_core::kv::KvEntry>,
+        refreshes: usize,
+    }
+
+    impl EarlierViewKv {
+        fn new(inner: InProcessKvStore) -> Self {
+            let mut kv = Self {
+                inner,
+                view: BTreeMap::new(),
+                refreshes: 0,
+            };
+            kv.read_store();
+            kv
+        }
+
+        fn read_store(&mut self) {
+            self.view = self
+                .inner
+                .snapshot()
+                .expect("in-process snapshot")
+                .entries
+                .into_iter()
+                .map(|entry| (entry.key.clone(), entry))
+                .collect();
+        }
+    }
+
+    impl DfsControlPlaneKvClient for EarlierViewKv {
+        fn placement_authority_process_identity(
+            &self,
+        ) -> Option<crate::DfsPlacementAuthorityProcessIdentity> {
+            self.inner.placement_authority_process_identity()
+        }
+        fn refresh_latest(&mut self) -> Result<(), KvError> {
+            self.refreshes += 1;
+            self.read_store();
+            Ok(())
+        }
+        fn get(&self, key: &str) -> Result<Option<sinomo_core::kv::KvEntry>, KvError> {
+            Ok(self.view.get(key).cloned())
+        }
+        fn range_prefix(&self, prefix: &str) -> Result<Vec<sinomo_core::kv::KvEntry>, KvError> {
+            Ok(self
+                .view
+                .values()
+                .filter(|entry| entry.key.starts_with(prefix))
+                .cloned()
+                .collect())
+        }
+        fn put(
+            &mut self,
+            key: String,
+            value: Vec<u8>,
+        ) -> Result<sinomo_core::kv::KvRevision, KvError> {
+            self.inner.put(key, value, None)
+        }
+        fn txn(
+            &mut self,
+            txn: sinomo_core::kv::KvTxn,
+        ) -> Result<sinomo_core::kv::KvTxnResponse, KvError> {
+            self.inner.txn(txn)
+        }
+    }
+
+    #[test]
+    fn a_permit_refused_for_a_job_changed_since_its_read_reads_the_job_again() {
+        let owner = node("permit-read-again-owner");
+        let base = placement_config(owner.clone());
+        let mut config = base.clone();
+        upsert_placement_rule(
+            &mut config.subtree_policies,
+            normalize_placement_rule(
+                "/team",
+                DfsPlacementScope::Subtree,
+                DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 1, 1).expect("policy"),
+            )
+            .expect("rule"),
+        );
+        let mut job = reconciliation_job("/team", DfsPlacementScope::Subtree, BTreeSet::new());
+        job.accepted_config = config.clone();
+        let mut store = InProcessKvStore::new();
+        store
+            .put_serde(
+                crate::control_plane::file_system_config_key(&base.file_system_id),
+                &base,
+                None,
+            )
+            .expect("filesystem configuration");
+        let committed = DfsControlPlaneStore::new(&mut store)
+            .compare_and_put_placement_update(&base, &config, &job)
+            .expect("placement update")
+            .expect("accepted update")
+            .reconciliation;
+        let mut kv = EarlierViewKv::new(store);
+        // A page's progress commits after the caller read the job.
+        let mut progressed = committed.clone();
+        progressed.state = DfsPlacementReconciliationState::Scanning;
+        progressed.scanned_object_count = 1;
+        progressed.updated_at_unix_nanos += 1;
+        kv.inner
+            .put_serde(
+                crate::control_plane::placement_reconciliation_key(
+                    &committed.file_system_id,
+                    &committed.job_id,
+                ),
+                &progressed,
+                None,
+            )
+            .expect("job progress");
+        // The permit's compare refuses the earlier job, and nothing holds
+        // the permit: the caller reads the job again and takes the permit.
+        let attempt = try_placement_permit(
+            &mut kv,
+            &owner,
+            &committed.file_system_id,
+            &committed.job_id,
+            PlacementPermitScope::Job(Some("/team/a")),
+        )
+        .expect("permit attempt");
+        let PlacementPermitAttempt::Finished(Some((read, _, mut permit))) = attempt else {
+            panic!("a permit no holder has is taken for the current job");
+        };
+        assert_eq!(read, progressed);
+        assert_eq!(kv.refreshes, 1);
+        DfsControlPlaneStore::new(&mut kv)
+            .release_placement_authority_permit(&mut permit)
+            .expect("release");
+    }
+
+    #[test]
+    fn a_permit_wait_that_read_no_covering_publication_ends_on_the_next_that_covers() {
+        use crate::configuration_snapshot::DfsMetadataAuthorityScope;
+        use sinomo_core::kv::{KvEntry, KvRevision, KvVersion};
+        let key = crate::placement_authority_permit_key(&sifs_file_system_id());
+        let holder = |revision: u64| KvEntry {
+            key: key.clone(),
+            value: b"holder".to_vec(),
+            create_revision: KvRevision(revision),
+            modify_revision: KvRevision(revision),
+            version: KvVersion(1),
+            lease_id: None,
+        };
+        let publication = |revision: u64, entries: Vec<KvEntry>| crate::DfsConfigurationSnapshot {
+            generation: 1,
+            projection_generation: 1,
+            storage_generation: 1,
+            metadata: Some(DfsMetadataAuthorityScope {
+                revision: KvRevision(revision),
+                entries: std::sync::Arc::new(entries),
+                shards: std::sync::Arc::default(),
+                file_systems: std::sync::Arc::default(),
+            }),
+            write: None,
+        };
+        // A withdrawn filesystem scope covers no key.
+        let withdrawn = crate::DfsConfigurationSnapshot::initial();
+        assert_eq!(
+            placement_permit_publication_revision(&withdrawn, &key),
+            None
+        );
+        assert!(!placement_permit_released_since(&withdrawn, &key, None));
+        // A read that no publication covered cannot tell when the permit was
+        // released: the next publication that covers it ends the wait, and
+        // the caller tries the permit again.
+        let held = publication(5, vec![holder(4)]);
+        assert!(placement_permit_released_since(&held, &key, None));
+        // From a covered read, only a later publication without the permit
+        // ends it.
+        let before = placement_permit_publication_revision(&held, &key);
+        assert_eq!(before, Some(KvRevision(5)));
+        assert!(!placement_permit_released_since(
+            &publication(6, vec![holder(6)]),
+            &key,
+            before
+        ));
+        assert!(!placement_permit_released_since(&withdrawn, &key, before));
+        assert!(!placement_permit_released_since(&held, &key, before));
+        assert!(placement_permit_released_since(
+            &publication(7, Vec::new()),
+            &key,
+            before
+        ));
     }
 }
 

@@ -673,12 +673,37 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
     );
     let control = runtime.shared_control_plane().unwrap();
     drop(service);
-    assert!(control.with_client(|kv| {
-        DfsControlPlaneStore::new(kv.as_mut())
-            .compare_and_put_placement_update(&config, &config, &prior)
-            .unwrap()
-            .is_some()
-    }));
+    // The test publishes its own placement updates while the nodes'
+    // maintenance runs. A write that finds the placement permit held by that
+    // maintenance waits for the permit's release and runs again.
+    let put_placement_update = |job: &DfsPlacementReconciliationJob| {
+        let key = crate::placement_authority_permit_key(&config.file_system_id);
+        let release_deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut publication = runtime.authority_publication(&primary).unwrap();
+            let before = crate::placement::placement_permit_publication_revision(
+                &publication.borrow_and_update(),
+                &key,
+            );
+            match control.with_client(|kv| {
+                DfsControlPlaneStore::new(kv.as_mut())
+                    .compare_and_put_placement_update(&config, &config, job)
+            }) {
+                Err(sinomo_core::kv::KvError::Busy { path }) if path.starts_with(&key) => {
+                    assert!(
+                        runtime.wait_for_placement_permit_release(
+                            publication,
+                            before,
+                            release_deadline
+                        ),
+                        "the placement permit's holder never released it"
+                    );
+                }
+                result => break result.unwrap().is_some(),
+            }
+        }
+    };
+    assert!(put_placement_update(&prior));
     let repair_evidence = || {
         let attempts = crate::repair_executor::repair_executor_status_sample(
             &runtime.data_dir(&primary).root(),
@@ -850,12 +875,7 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
         &object,
     );
     drop(service);
-    assert!(control.with_client(|kv| {
-        DfsControlPlaneStore::new(kv.as_mut())
-            .compare_and_put_placement_update(&config, &config, &job)
-            .unwrap()
-            .is_some()
-    }));
+    assert!(put_placement_update(&job));
     let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
     while !interruption.reached() {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1976,5 +1996,740 @@ fn native_placement_replay_after_handoff_plans_from_the_committing_primary() {
         replayed.plan.desired_replica_nodes, desired,
         "the new primary recomputes the committed obligation"
     );
+    runtime.close().unwrap();
+}
+
+/// A maintenance placement page whose object's primary finds the placement
+/// permit held ends with no error recorded and no failed-tick rerun; the
+/// publication that shows the permit released runs the next page, which
+/// completes the job.
+#[test]
+fn native_placement_page_meeting_a_held_permit_records_no_error_and_resumes_on_its_release() {
+    let name = "native-placement-page-permit-held";
+    let (runtime, initial, shard) =
+        crate::test_support::current_native_metadata_service(name, 2, "/services").unwrap();
+    drop(initial);
+    let nodes = crate::test_support::DfsTestRuntime::ordered_node_ids(name, 2);
+    // The nodes' own maintenance waits while this test sets the job up.
+    let held = nodes
+        .iter()
+        .map(|node| crate::maintenance::phase_runs::hold_full_ticks(&runtime.data_dir(node).root()))
+        .collect::<Vec<_>>();
+    let coordinator = crate::select_metadata_shard_config_for_path(
+        &crate::sifs_file_system_id(),
+        &runtime.metadata_shards().unwrap(),
+        "/",
+    )
+    .unwrap()
+    .unwrap()
+    .primary_node_id;
+    let primary = shard.primary_node_id.clone();
+    let requester = nodes.iter().find(|node| **node != primary).unwrap().clone();
+    let path = format!("/services/{name}.bin");
+    let mut confirmed =
+        DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedConfirmed, 2, 2).unwrap();
+    confirmed.required_node_ids = vec![requester.clone(), primary.clone()];
+    let first = runtime
+        .apply_placement_policy(&primary, &path, DfsPlacementScope::Subtree, confirmed)
+        .unwrap();
+    let mut writer = runtime.client(&requester).unwrap();
+    writer
+        .posix_write_file(
+            &path,
+            b"held by both nodes",
+            crate::DfsWriteOptions {
+                policy: DfsReplicationPolicy::new(2, 2).unwrap(),
+                replica_candidates: vec![requester.clone(), primary.clone()],
+                wait_for_commit: true,
+                foreground_replica_repair: true,
+            },
+        )
+        .unwrap();
+    drop(writer);
+    let control = runtime.shared_control_plane().unwrap();
+    let read = |job_id: &str| {
+        control
+            .with_client(|kv| {
+                DfsControlPlaneStore::new(kv.as_mut())
+                    .placement_reconciliation(&crate::sifs_file_system_id(), job_id)
+            })
+            .unwrap()
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    // The first policy's job finishes first, so the held page below is the
+    // second job's.
+    while !matches!(
+        read(&first.job_id).state,
+        DfsPlacementReconciliationState::Completed | DfsPlacementReconciliationState::Failed
+    ) {
+        assert!(Instant::now() < deadline, "the first policy's job finishes");
+        let tick = runtime
+            .maintenance_tick(&coordinator, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
+            .unwrap();
+        assert!(tick.outcome.is_ok(), "{:?}", tick.outcome);
+    }
+    let mut eventual = DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 1, 2).unwrap();
+    eventual.required_node_ids = vec![requester.clone(), primary.clone()];
+    let job = runtime
+        .apply_placement_policy(&primary, &path, DfsPlacementScope::Subtree, eventual)
+        .unwrap();
+    let read_job = || read(&job.job_id);
+    // Another holder takes the job's permit before any page of the job runs.
+    let mut holder = runtime.client(&coordinator).unwrap();
+    let (_, _, mut permit) = holder
+        .acquire_authoritative_placement_reconciliation(
+            &job.file_system_id,
+            &job.job_id,
+            Some(&path),
+        )
+        .unwrap()
+        .unwrap();
+    // The coordinator's own maintenance runs the job's page, which its
+    // object's primary answers with the held permit.
+    let coordinator_root = runtime.data_dir(&coordinator).root();
+    let held_pages = || {
+        crate::maintenance::phase_runs::count(
+            &coordinator_root,
+            crate::maintenance::phase_runs::PLACEMENT_PAGE_PERMIT_HELD,
+        )
+    };
+    let launched = |phase| crate::maintenance::phase_runs::count(&coordinator_root, phase);
+    let held_before = held_pages();
+    drop(held);
+    // The passes this setup woke run the page, which meets the held permit.
+    // Each change of the job's record, such as the page's scanning
+    // checkpoint, asks the coordinator for a probe. Hold the coordinator's
+    // ticks once its publication shows the job's last change and every
+    // turn it launched has returned: a launch after that is one the release
+    // asks for.
+    let job_key =
+        crate::control_plane::placement_reconciliation_key(&job.file_system_id, &job.job_id);
+    let coordinator_publication = runtime.authority_publication(&coordinator).unwrap();
+    let settled = || {
+        let job_revision = control
+            .with_client(|kv| kv.get(&job_key))
+            .unwrap()
+            .map(|entry| entry.modify_revision);
+        held_pages() > held_before
+            && coordinator_publication.borrow().revision() >= job_revision
+            && crate::maintenance::phase_runs::launches(&coordinator_root).len() as u64
+                == launched(crate::maintenance::phase_runs::LAUNCH_RETURN)
+    };
+    // A launch counted before the release must have returned: a tick held
+    // here would keep the loop from launching the one the release asks for.
+    let (held, launches_before) = loop {
+        assert!(
+            Instant::now() < deadline,
+            "a page meets the held permit: {:?}",
+            read_job()
+        );
+        if settled() {
+            let held = crate::maintenance::phase_runs::hold_full_ticks(&coordinator_root);
+            let launches_before = launched(crate::maintenance::phase_runs::FULL_TICK_LAUNCH);
+            if settled() {
+                break (held, launches_before);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let waiting = read_job();
+    assert_eq!(waiting.last_error, None, "{waiting:?}");
+    assert_ne!(
+        waiting.state,
+        DfsPlacementReconciliationState::Completed,
+        "the held page changed nothing: {waiting:?}"
+    );
+    holder
+        .release_placement_authority_permit(&mut permit)
+        .unwrap();
+    let launch_deadline = Instant::now() + Duration::from_secs(30);
+    while launched(crate::maintenance::phase_runs::FULL_TICK_LAUNCH) == launches_before {
+        assert!(
+            Instant::now() < launch_deadline,
+            "the release's publication asks for a tick: {:?}",
+            read_job()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(held);
+    loop {
+        let current = read_job();
+        assert_eq!(current.last_error, None, "{current:?}");
+        if current.state == DfsPlacementReconciliationState::Completed {
+            break;
+        }
+        assert_ne!(
+            current.state,
+            DfsPlacementReconciliationState::Failed,
+            "{current:?}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the page the release woke completes the job: {current:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(holder);
+}
+
+/// A maintenance placement page plans under the configuration generation its
+/// tick was admitted under. A publication that supersedes that generation
+/// before the page plans ends the page with no error recorded, and the next
+/// page, which that publication wakes, completes the job.
+#[test]
+fn native_placement_page_superseded_before_planning_records_no_error() {
+    let name = "native-placement-page-superseded";
+    let (runtime, initial, shard) =
+        crate::test_support::current_native_metadata_service(name, 2, "/services").unwrap();
+    drop(initial);
+    let nodes = crate::test_support::DfsTestRuntime::ordered_node_ids(name, 2);
+    // The nodes' own maintenance waits; this test's ticks run the job's pages.
+    let held = nodes
+        .iter()
+        .map(|node| crate::maintenance::phase_runs::hold_full_ticks(&runtime.data_dir(node).root()))
+        .collect::<Vec<_>>();
+    let coordinator = crate::select_metadata_shard_config_for_path(
+        &crate::sifs_file_system_id(),
+        &runtime.metadata_shards().unwrap(),
+        "/",
+    )
+    .unwrap()
+    .unwrap()
+    .primary_node_id;
+    let primary = shard.primary_node_id.clone();
+    let requester = nodes.iter().find(|node| **node != primary).unwrap().clone();
+    let path = format!("/services/{name}.bin");
+    let mut confirmed =
+        DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedConfirmed, 2, 2).unwrap();
+    confirmed.required_node_ids = vec![requester.clone(), primary.clone()];
+    let first = runtime
+        .apply_placement_policy(&primary, &path, DfsPlacementScope::Subtree, confirmed)
+        .unwrap();
+    let mut writer = runtime.client(&requester).unwrap();
+    writer
+        .posix_write_file(
+            &path,
+            b"held by both nodes",
+            crate::DfsWriteOptions {
+                policy: DfsReplicationPolicy::new(2, 2).unwrap(),
+                replica_candidates: vec![requester.clone(), primary.clone()],
+                wait_for_commit: true,
+                foreground_replica_repair: true,
+            },
+        )
+        .unwrap();
+    drop(writer);
+    let control = runtime.shared_control_plane().unwrap();
+    let read = |job_id: &str| {
+        control
+            .with_client(|kv| {
+                DfsControlPlaneStore::new(kv.as_mut())
+                    .placement_reconciliation(&crate::sifs_file_system_id(), job_id)
+            })
+            .unwrap()
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    // The first policy's job finishes first, so the paused page below is the
+    // second job's.
+    while !matches!(
+        read(&first.job_id).state,
+        DfsPlacementReconciliationState::Completed | DfsPlacementReconciliationState::Failed
+    ) {
+        assert!(Instant::now() < deadline, "the first policy's job finishes");
+        let tick = runtime
+            .maintenance_tick(&coordinator, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
+            .unwrap();
+        assert!(tick.outcome.is_ok(), "{:?}", tick.outcome);
+    }
+    let mut eventual = DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 1, 2).unwrap();
+    eventual.required_node_ids = vec![requester.clone(), primary.clone()];
+    let job = runtime
+        .apply_placement_policy(&primary, &path, DfsPlacementScope::Subtree, eventual)
+        .unwrap();
+    let read_job = || read(&job.job_id);
+    let (reached, proceed) = crate::placement::pause_next_maintenance_placement_page(
+        &runtime.data_dir(&coordinator).root(),
+    );
+    let pause_reached = std::sync::atomic::AtomicBool::new(false);
+    // An unrelated Apply publishes a new configuration generation after the
+    // tick admitted the page and before the page reads its job. It is
+    // prepared here, as the fixture's Apply prepares one, and committed from
+    // the thread that handles the pause.
+    let unrelated = {
+        let mut policy =
+            DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 1, 2).unwrap();
+        policy.required_node_ids = vec![requester.clone(), primary.clone()];
+        let rule = crate::normalize_placement_rule(
+            &format!("/services/{name}-unrelated.bin"),
+            DfsPlacementScope::SelfOnly,
+            policy,
+        )
+        .unwrap();
+        let expected = control
+            .with_client(|kv| {
+                DfsControlPlaneStore::new(kv.as_mut())
+                    .get_file_system_config(&crate::sifs_file_system_id())
+            })
+            .unwrap()
+            .unwrap();
+        let mut planner = runtime.client(&primary).unwrap();
+        let candidates = planner.placement_content_candidates().unwrap();
+        let snapshot = planner
+            .placement_snapshot_cache
+            .snapshot()
+            .map(|snapshot| (*snapshot).clone());
+        drop(planner);
+        let mut desired = expected.clone();
+        crate::upsert_placement_rule(&mut desired.subtree_policies, rule.clone());
+        let job = crate::control_plane::build_placement_reconciliation_job(
+            sinomo_core::Id::generate().to_string(),
+            &desired,
+            rule.path_prefix,
+            DfsPlacementScope::SelfOnly,
+            BTreeSet::new(),
+            candidates,
+            snapshot,
+            dfs_now_unix_nanos(),
+        )
+        .unwrap();
+        (expected, desired, job)
+    };
+    let mut publisher = runtime.configuration_publisher(&primary);
+    std::thread::scope(|scope| {
+        let pause_reached = &pause_reached;
+        let proceed = &proceed;
+        let publication = scope.spawn(move || {
+            let (authority, admitted) = reached
+                .recv_timeout(Duration::from_secs(60))
+                .expect("a maintenance placement page is admitted");
+            pause_reached.store(true, std::sync::atomic::Ordering::SeqCst);
+            let (expected, desired, job) = unrelated;
+            assert!(
+                DfsControlPlaneStore::new(publisher.as_mut())
+                    .compare_and_put_placement_update(&expected, &desired, &job)
+                    .unwrap()
+                    .is_some()
+            );
+            while authority.generation() == admitted {
+                assert!(
+                    Instant::now() < deadline,
+                    "the coordinator's authority publishes the Apply"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            proceed.notify_one();
+        });
+        // A tick admits a placement page once the coordinator's tables are
+        // resident; the paused page ends its tick.
+        loop {
+            let tick = runtime
+                .maintenance_tick(&coordinator, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
+                .unwrap();
+            assert!(tick.outcome.is_ok(), "{:?}", tick.outcome);
+            if pause_reached.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a placement page is admitted");
+        }
+        publication.join().unwrap();
+    });
+    let superseded = read_job();
+    assert_eq!(superseded.last_error, None, "{superseded:?}");
+    assert_ne!(
+        superseded.state,
+        DfsPlacementReconciliationState::Completed,
+        "the superseded page planned nothing: {superseded:?}"
+    );
+    // The nodes' own maintenance runs the pages the publications woke.
+    drop(held);
+    loop {
+        let current = read_job();
+        assert_eq!(current.last_error, None, "{current:?}");
+        if current.state == DfsPlacementReconciliationState::Completed {
+            break;
+        }
+        assert_ne!(
+            current.state,
+            DfsPlacementReconciliationState::Failed,
+            "{current:?}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the woken page completes the job: {current:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Where the executor's repair of a withdrawn receipt meets a held placement
+/// permit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeldPermitMeets {
+    /// The primary's own receipt: the repair's dispatch publishes it.
+    Dispatch,
+    /// Another replica's receipt: the repair's reply publishes it.
+    Reply,
+}
+
+/// A daemon-served file sync whose write's placement permit another holder
+/// has waits for the repair executor, not for the permit. A placement job
+/// raised the file's desired replicas, so its placement intent is the only
+/// owner the sync certifies against, and a file sync needs every desired
+/// replica's receipt. The executor's repair of the primary's withdrawn
+/// receipt meets the held permit at its dispatch, waits and runs again on
+/// its release; the sync then certifies, and nothing records an error.
+#[test]
+fn native_served_file_sync_waits_for_the_executor_behind_a_held_permit() {
+    served_file_sync_waits_for_the_executor_behind_a_held_permit(
+        "native-served-sync-held-permit",
+        HeldPermitMeets::Dispatch,
+    );
+}
+
+/// The same, where the repair of another replica's withdrawn receipt meets
+/// the held permit on its reply.
+#[test]
+fn native_served_file_sync_waits_for_a_repair_reply_behind_a_held_permit() {
+    served_file_sync_waits_for_the_executor_behind_a_held_permit(
+        "native-served-sync-held-permit-reply",
+        HeldPermitMeets::Reply,
+    );
+}
+
+fn served_file_sync_waits_for_the_executor_behind_a_held_permit(
+    label: &str,
+    meets: HeldPermitMeets,
+) {
+    use crate::runtime_host::DaemonDfsPreDispatchTestPoint as Point;
+    let (runtime, mut service, object, _) = native_current_policy_fixture_with_nodes(label, 4);
+    let primary = service.node_id().clone();
+    let coordinator = service
+        .current_placement_file_system_config()
+        .unwrap()
+        .owner_node_id;
+    let written = service
+        .metadata_backend()
+        .unwrap()
+        .get_version(&object.object_id, &object.version)
+        .unwrap()
+        .unwrap()
+        .content_durability
+        .unwrap();
+    drop(service);
+    let desired_replicas = 4;
+    assert!(written.policy.desired_replicas < desired_replicas);
+    let job = runtime
+        .apply_placement_policy(
+            &primary,
+            &object.path,
+            DfsPlacementScope::SelfOnly,
+            DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 2, desired_replicas)
+                .unwrap(),
+        )
+        .unwrap();
+    let intent_id = format!(
+        "placement:{}:{}:{}",
+        job.job_id, object.object_id, object.version
+    );
+    let control = runtime.shared_control_plane().unwrap();
+    let read_job = || {
+        control.with_client(|kv| {
+            DfsControlPlaneStore::new(kv.as_mut())
+                .placement_reconciliation(&object.file_system_id, &job.job_id)
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let shard_id = crate::DfsMetadataShardId::new(
+        crate::select_metadata_shard_config_for_path(
+            &object.file_system_id,
+            &runtime.metadata_shards().unwrap(),
+            &object.path,
+        )
+        .unwrap()
+        .unwrap()
+        .shard_id,
+    );
+    let objects = BTreeSet::from([object.object_id.clone()]);
+    // A repair reply whose processing meets an advance of the primary's
+    // metadata authority (each page's commit and each permit release is one)
+    // is kept and processed again on the detached-send retry, 5 s doubling.
+    // The waits below end on their events; their deadlines only name a stuck
+    // run, so they leave room for that fallback.
+    let stuck = Duration::from_secs(60);
+    let deadline = Instant::now() + stuck;
+    // Drive the job to completion: the executor owns its copies, the
+    // coordinator and the primary run its pages.
+    loop {
+        let current = read_job();
+        if current.state == DfsPlacementReconciliationState::Completed {
+            break;
+        }
+        assert_ne!(
+            current.state,
+            DfsPlacementReconciliationState::Failed,
+            "{current:?}"
+        );
+        assert!(Instant::now() < deadline, "the job completes: {current:?}");
+        if current.state == DfsPlacementReconciliationState::Repairing {
+            let seen = runtime
+                .repair_executor_progress(&primary)
+                .unwrap_or_default();
+            let index = runtime
+                .node_metadata(&primary)
+                .unwrap()
+                .repair_index_objects(&shard_id, &objects)
+                .unwrap();
+            if index
+                .needs
+                .iter()
+                .any(|(_, need)| need.owner_intent_id.as_deref() == Some(intent_id.as_str()))
+            {
+                assert!(
+                    runtime.wait_for_repair_executor_progress(&primary, seen, deadline),
+                    "the job's repair made no progress: {current:?}"
+                );
+                continue;
+            }
+        }
+        for owner in
+            std::iter::once(&coordinator).chain((primary != coordinator).then_some(&primary))
+        {
+            let tick = runtime
+                .maintenance_tick(
+                    owner,
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT),
+                )
+                .unwrap();
+            assert!(tick.outcome.is_ok(), "{owner}: {:?}", tick.outcome);
+        }
+    }
+    let mut holder = runtime.metadata_primary_service(&object.path).unwrap();
+    let owners = holder
+        .metadata_backend()
+        .unwrap()
+        .intents_for_object(&object.object_id)
+        .unwrap()
+        .into_iter()
+        .filter(|owner| {
+            owner.target_version == object.version
+                && owner.status == crate::DfsWriteIntentStatus::Committed
+                && owner.publication.is_current()
+                && owner.policy.desired_replicas == desired_replicas
+        })
+        .map(|owner| owner.intent_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        owners,
+        std::slice::from_ref(&intent_id),
+        "the job's placement intent is the object's only owner at its N"
+    );
+    let executor_root = runtime.data_dir(&primary).root();
+    let failed_attempts = || {
+        crate::repair_executor::repair_executor_status_sample(&executor_root, 64)
+            .into_iter()
+            .filter(|attempt| attempt.object_id == object.object_id && attempt.last_error.is_some())
+            .collect::<Vec<_>>()
+    };
+    // The served sync's hand-back to the executor is observed.
+    let (events, seen) = std::sync::mpsc::channel();
+    let handed_back = std::sync::Mutex::new(events.clone());
+    let awaited = (object.object_id.clone(), object.version.clone());
+    let hook = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        runtime.data_dir(&primary),
+        std::sync::Arc::new(move |point, _, _| {
+            if let Point::AwaitRepairProgress { object_id, version } = point
+                && (object_id, version) == (&awaited.0, &awaited.1)
+            {
+                let _ = handed_back.lock().unwrap().send(None);
+            }
+            Ok(())
+        }),
+    );
+    // Another holder takes the job's placement permit, once the nodes' own
+    // maintenance has released it.
+    let permit_key = crate::placement_authority_permit_key(&object.file_system_id);
+    let permit = loop {
+        let mut publication = runtime.authority_publication(&primary).unwrap();
+        let before = crate::placement::placement_permit_publication_revision(
+            &publication.borrow_and_update(),
+            &permit_key,
+        );
+        match holder.acquire_authoritative_placement_reconciliation(
+            &object.file_system_id,
+            &job.job_id,
+            Some(&object.path),
+        ) {
+            Ok(Some((_, _, permit))) => break permit,
+            Err(DfsError::PlacementPermitBusy { .. }) => assert!(
+                runtime.wait_for_placement_permit_release(publication, before, deadline),
+                "the nodes' maintenance released the placement permit"
+            ),
+            other => panic!("the completed job's placement permit: {other:?}"),
+        }
+    };
+    let nodes = crate::test_support::DfsTestRuntime::ordered_node_ids(label, 4);
+    if meets == HeldPermitMeets::Reply {
+        // A reply that reaches the shard without ingress admission takes the
+        // permit on the shard: it meets the held permit there and waits for
+        // its release, recording no error.
+        let replica = nodes.iter().find(|node| **node != primary).unwrap().clone();
+        let event = holder
+            .handle_repair_replica_response(
+                replica.clone(),
+                crate::DfsRepairReplicaResponse {
+                    request_id: "in-shard-reply-behind-a-held-permit".into(),
+                    intent_id: intent_id.clone(),
+                    file_system_id: object.file_system_id.clone(),
+                    object_id: object.object_id.clone(),
+                    version: object.version.clone(),
+                    replica_node_id: replica,
+                    result: crate::DfsBlobTransferResult::Durable {
+                        content_hash: object.content_hash.clone().unwrap(),
+                    },
+                    receipt_generation: 0,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(&event, crate::NetworkedDfsServiceEvent::RepairRejected { reason, .. }
+                if reason.contains("placement permit is held")),
+            "{event:?}"
+        );
+        let errors = failed_attempts();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    // Withdraw a receipt: the executor's repair of it meets the held permit
+    // and waits for its release, recording no error.
+    let withdrawn = match meets {
+        HeldPermitMeets::Dispatch => primary.clone(),
+        HeldPermitMeets::Reply => nodes.iter().find(|node| **node != primary).unwrap().clone(),
+    };
+    let repairs_sent = || {
+        runtime
+            .rpc_observations()
+            .into_iter()
+            .filter(|call| {
+                call.route == crate::DFS_DATA_REPAIR_REPLICA_ROUTE
+                    && call.source == primary
+                    && call.target == withdrawn
+                    && matches!(call.phase, crate::test_runtime::RpcPhase::BeforeDispatch)
+            })
+            .count()
+    };
+    let repairs_before = repairs_sent();
+    holder
+        .mark_remote_read_location_missing(
+            &object.object_id,
+            &object.version,
+            &object.content_hash,
+            &withdrawn,
+        )
+        .unwrap();
+    let wait_deadline = Instant::now() + stuck;
+    assert!(
+        crate::repair_executor::wait_for_repair_executor_pass_until(
+            &executor_root,
+            wait_deadline,
+            || crate::repair_executor::repair_executor_work(&executor_root).awaiting_authority,
+        ),
+        "the executor's repair waits for the permit's release: {:?}",
+        crate::repair_executor::repair_executor_status_sample(&executor_root, 64)
+    );
+    // A repair to another replica takes no permit to send; only its reply
+    // can have met it.
+    assert_eq!(
+        repairs_sent() > repairs_before,
+        meets == HeldPermitMeets::Reply,
+        "{meets:?}"
+    );
+    // Operator status shows the wait as a need only an edge releases.
+    assert!(
+        crate::repair_executor::wait_for_repair_executor_pass_until(
+            &executor_root,
+            wait_deadline,
+            || {
+                crate::repair_executor::repair_executor_status_sample(&executor_root, 64)
+                    .iter()
+                    .any(|attempt| {
+                        attempt.object_id == object.object_id
+                            && attempt.missing_replica_node_id == withdrawn
+                            && !attempt.in_flight
+                            && attempt.next_retry_unix_nanos == u64::MAX
+                    })
+            },
+        ),
+        "operator status shows the repair's wait: {:?}",
+        crate::repair_executor::repair_executor_status_sample(&executor_root, 64)
+    );
+    let errors = failed_attempts();
+    assert!(errors.is_empty(), "{errors:?}");
+    // A served sync from another node waits for the executor.
+    let requester = nodes.iter().find(|node| **node != primary).unwrap().clone();
+    let mut client = runtime.client(&requester).unwrap();
+    let path = object.path.clone();
+    let sync = std::thread::spawn(move || {
+        let result = client.posix_sync_file(&path, crate::DfsPosixSyncKind::File);
+        drop(client);
+        let _ = events.send(Some(result));
+    });
+    let first = seen
+        .recv_timeout(stuck)
+        .expect("the served sync neither handed back nor returned");
+    assert!(
+        first.is_none(),
+        "the served sync returned while the permit was held: {first:?}"
+    );
+    let errors = failed_attempts();
+    assert!(errors.is_empty(), "{errors:?}");
+    // The holder releases the permit: it wakes the executor, whose repair
+    // records the receipt, and the sync certifies.
+    drop(permit);
+    let certificate = loop {
+        if let Some(result) = seen
+            .recv_timeout(stuck)
+            .expect("the served sync returns after the release")
+        {
+            break result;
+        }
+    }
+    .expect("the served sync certifies after the release");
+    sync.join().unwrap();
+    drop(hook);
+    assert!(
+        crate::repair_executor::wait_for_repair_executor_pass_until(
+            &executor_root,
+            Instant::now() + stuck,
+            || !crate::repair_executor::repair_executor_work(&executor_root).awaiting_authority,
+        ),
+        "the release's publication ends the executor's wait: {:?}",
+        crate::repair_executor::repair_executor_status_sample(&executor_root, 64)
+    );
+    assert_eq!(certificate.content_evidence.intent_id, intent_id);
+    assert_eq!(
+        certificate.content_evidence.required_receipts,
+        desired_replicas
+    );
+    assert_eq!(
+        certificate.content_evidence.receipt_node_ids.len(),
+        desired_replicas
+    );
+    assert!(
+        certificate
+            .content_evidence
+            .receipt_node_ids
+            .contains(&withdrawn)
+    );
+    let completed = read_job();
+    assert_eq!(completed.last_error, None, "{completed:?}");
+    assert_eq!(completed.state, DfsPlacementReconciliationState::Completed);
+    let errors = failed_attempts();
+    assert!(errors.is_empty(), "{errors:?}");
+    drop(holder);
+    drop(control);
     runtime.close().unwrap();
 }

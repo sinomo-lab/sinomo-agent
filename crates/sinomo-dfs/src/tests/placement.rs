@@ -1120,3 +1120,137 @@ fn placement_reconciliation_resumes_durable_phase_and_updates_existing_file() {
     drop(control_plane);
     runtime.close().unwrap();
 }
+
+/// A sync placement page whose object finds the job's placement permit held
+/// by another holder ends as a superseded page ends: nothing is recorded on
+/// the job. The page run after the permit's release completes the job with
+/// no error.
+#[test]
+fn sync_placement_page_hands_a_held_permit_back_and_completes_after_its_release() {
+    let name = "native-sync-page-permit-hand-back";
+    let local = crate::test_runtime::DfsTestRuntime::ordered_node_ids(name, 1).remove(0);
+    let mut runtime = crate::test_runtime::DfsTestRuntime::new(name, local.clone()).unwrap();
+    runtime.start_nodes().unwrap();
+    let file_system = runtime.file_system();
+    let control_plane = runtime.shared_control_plane().unwrap();
+    let mut service = runtime.client(&local).unwrap();
+    let path = "/services/sync-page-permit.txt";
+    service.posix_mkdir_all("/services").expect("services");
+    service
+        .posix_write_file(
+            path,
+            b"placement content behind a held permit",
+            DfsWriteOptions::replicated_eventual(vec![local.clone()]),
+        )
+        .expect("existing file");
+    drop(service);
+    // Keep Main's own lifecycle work out of this test's explicit pages.
+    let data = runtime.data_dir(&local);
+    crate::runtime_host::daemon_dfs_mutation_scheduler(data)
+        .unwrap()
+        .request_foreground_admission();
+    let lifecycle = crate::runtime_host::daemon_default_dfs_lifecycle_gate(&data.root()).unwrap();
+    let _lifecycle_owner = runtime.runtime_handle().block_on(async {
+        tokio::time::timeout(
+            sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+            lifecycle.lock_owned(),
+        )
+        .await
+        .expect("normal lifecycle admission before publishing the job")
+    });
+    let now = dfs_now_unix_nanos();
+    let job = control_plane.with_client(|kv| {
+        let mut store = DfsControlPlaneStore::new(kv.as_mut());
+        let expected = store
+            .get_file_system_config(&file_system.file_system_id)
+            .unwrap()
+            .unwrap();
+        let mut desired = expected.clone();
+        upsert_placement_rule(
+            &mut desired.subtree_policies,
+            normalize_placement_rule(
+                path,
+                DfsPlacementScope::SelfOnly,
+                DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedConfirmed, 1, 1).unwrap(),
+            )
+            .unwrap(),
+        );
+        let job = DfsPlacementReconciliationJob {
+            schema_version: crate::DFS_PLACEMENT_RECONCILIATION_SCHEMA_VERSION,
+            job_id: "placement-sync-page-permit".to_string(),
+            file_system_id: file_system.file_system_id.clone(),
+            path: path.to_string(),
+            scope: DfsPlacementScope::SelfOnly,
+            unavailable_node_ids: BTreeSet::new(),
+            candidate_snapshot: vec![DfsNodeAdvertisement::content(local.clone())],
+            placement_snapshot: None,
+            adaptive: false,
+            adaptive_budget: None,
+            processed_content_bytes: 0,
+            accepted_config: desired.clone(),
+            state: DfsPlacementReconciliationState::Pending,
+            cursor: None,
+            total_object_count: 0,
+            scanned_object_count: 0,
+            matched_object_count: 0,
+            updated_object_count: 0,
+            scheduled_repair_count: 0,
+            completed_repair_count: 0,
+            pending_repair_count: 0,
+            revision: 0,
+            created_at_unix_nanos: now,
+            updated_at_unix_nanos: now,
+            last_error: None,
+        };
+        assert!(
+            store
+                .compare_and_put_placement_update(&expected, &desired, &job)
+                .unwrap()
+                .is_some()
+        );
+        job
+    });
+    let recorded = || {
+        control_plane
+            .with_client(|kv| {
+                DfsControlPlaneStore::new(kv.as_mut())
+                    .placement_reconciliation(&file_system.file_system_id, &job.job_id)
+            })
+            .unwrap()
+            .unwrap()
+    };
+    // Another holder takes the job's placement permit.
+    let mut holder = runtime.metadata_primary_service(path).unwrap();
+    let (_, _, permit) = holder
+        .acquire_authoritative_placement_reconciliation(
+            &file_system.file_system_id,
+            &job.job_id,
+            Some(path),
+        )
+        .unwrap()
+        .expect("the job's placement permit");
+    let mut driver = runtime.metadata_primary_service(path).unwrap();
+    let handed_back = driver.run_placement_reconciliation_bounded(1).unwrap();
+    assert!(handed_back.is_none(), "{handed_back:?}");
+    let waiting = recorded();
+    assert_eq!(waiting.last_error, None, "{waiting:?}");
+    assert_ne!(waiting.state, DfsPlacementReconciliationState::Completed);
+    // The holder releases the permit; the page runs again and completes.
+    drop(permit);
+    drop(holder);
+    for _ in 0..32 {
+        let Some(page) = driver.run_placement_reconciliation_bounded(2).unwrap() else {
+            break;
+        };
+        assert_eq!(page.last_error, None, "{page:?}");
+        if page.state.is_terminal() {
+            break;
+        }
+    }
+    let completed = recorded();
+    assert_eq!(completed.last_error, None, "{completed:?}");
+    assert_eq!(completed.state, DfsPlacementReconciliationState::Completed);
+    drop(driver);
+    drop(control_plane);
+    runtime.close().unwrap();
+}

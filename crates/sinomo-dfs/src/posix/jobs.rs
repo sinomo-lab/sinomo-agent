@@ -372,6 +372,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     }
                     // A job that waits for its handed-off read runs again when
                     // the answer, or the event its parked read waits for, comes.
+                    // A job parked on a shard's storage runs again when that
+                    // storage activates, whose event drops the park.
                     if report.resumed_job_count >= max_jobs
                         || reads.as_deref().is_some_and(|root| {
                             crate::read_handoff::waiting(
@@ -379,6 +381,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                 &crate::read_handoff::DfsReadOwner::Job(job.job_id.clone()),
                             )
                         })
+                        || !crate::maintenance::storage_waits::job_storage_waits(
+                            &self.node_id,
+                            &job,
+                        )
+                        .is_empty()
                     {
                         report.remaining_running_job_count =
                             report.remaining_running_job_count.saturating_add(1);
@@ -431,6 +438,25 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .map(|shard| crate::DfsMetadataShardId::new(shard.shard_id.clone()))
             .collect();
         Some(DfsJobResumeScope::Primary { shards, primaries })
+    }
+
+    /// Run the job `job_id` again once the phase its step handed to the host
+    /// completed, when no origin request pending on this node carries it.
+    pub(crate) fn resume_namespace_job_continuation(
+        &mut self,
+        job_id: &str,
+        max_steps_per_job: usize,
+    ) -> Result<DfsNamespaceJobMaintenanceReport> {
+        let mut report = DfsNamespaceJobMaintenanceReport::default();
+        let Some(job) = self.namespace_job(job_id)? else {
+            return Ok(report);
+        };
+        if job.status != DfsNamespaceJobStatus::Running {
+            return Ok(report);
+        }
+        let reads = self.handed_off_reads_root();
+        self.resume_namespace_job_in_pass(job, max_steps_per_job, reads.as_deref(), &mut report)?;
+        Ok(report)
     }
 
     /// Run one job of a maintenance pass and record its outcome in `report`.
@@ -503,32 +529,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Err(error) => {
                 if self.remote_namespace_phase.is_some() {
                     // Stop at this actual phase; a later job must not
-                    // replace its owned source custody. Join its durable
-                    // origin using the existing exact request predicate.
-                    let origin = job.origin.as_ref().ok_or_else(|| {
-                        DfsPosixError::Dfs(crate::DfsError::Metadata {
-                            message: "remote job recovery has no durable request origin".into(),
-                        })
-                    })?;
-                    let request = self
-                        .metadata_backend
-                        .as_ref()
-                        .expect("metadata backend checked above")
-                        .get_namespace_request(&origin.requester_node_id, &origin.request_id)?
-                        .ok_or_else(|| {
-                            DfsPosixError::Dfs(crate::DfsError::Metadata {
-                                message: "remote job recovery lost its durable request".into(),
-                            })
-                        })?;
-                    if request.file_system_id != job.file_system_id
-                        || !origin.matches_request(&request)
-                        || request.status != crate::DfsNamespaceRequestStatus::Pending
-                    {
-                        return Err(DfsPosixError::Dfs(crate::DfsError::Metadata {
-                            message: "remote job recovery differs from its durable request".into(),
-                        }));
-                    }
-                    self.pending_namespace_request_recovery = Some(Box::new(request));
+                    // replace its owned source custody. The phase continues
+                    // through the job's origin request when that request is
+                    // pending here, and through the job itself otherwise.
+                    let request = match job.origin.as_ref() {
+                        Some(origin) => self
+                            .metadata_backend
+                            .as_ref()
+                            .expect("metadata backend checked above")
+                            .get_namespace_request(&origin.requester_node_id, &origin.request_id)?
+                            .filter(|request| {
+                                request.file_system_id == job.file_system_id
+                                    && origin.matches_request(request)
+                                    && request.status == crate::DfsNamespaceRequestStatus::Pending
+                            }),
+                        None => None,
+                    };
+                    self.pending_namespace_request_recovery = request.map(Box::new);
                     self.pending_namespace_job_continuation = Some(job.job_id.clone());
                     return Err(error);
                 }
@@ -945,7 +962,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     &job.file_system_id, &job.root_path, &job.job_id,
                 )
                 .map_err(DfsPosixError::from)?;
-            self.sync_metadata_shard_to_quorum(&target, None)
+            self.sync_metadata_checkpoint_to_commit_rule(&target, None)
                 .map_err(DfsPosixError::from)?;
         }
         if ended {

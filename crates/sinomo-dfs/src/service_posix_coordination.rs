@@ -175,6 +175,61 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         ),
                     }));
                 }
+                // A re-sent adoption is answered from its own recorded
+                // adoption, whatever has happened at the destination since.
+                // One still prepared is finished below, through the claim of
+                // the live source custody the publication of its transaction
+                // needs.
+                if self.cross_shard_adoption_committed(object, false)? {
+                    let advisory_lock_state_fingerprint = advisory_lock_state
+                        .as_ref()
+                        .map(|state| {
+                            crate::advisory_lock::prepare_advisory_lock_state_for_migration(state)
+                                .map(|(_, fingerprint)| fingerprint)
+                                .map_err(|source| {
+                                    DfsPosixError::Dfs(DfsError::Serialization {
+                                        message: format!(
+                                            "encode migrated advisory-lock state for {}: {source}",
+                                            object.object_id
+                                        ),
+                                    })
+                                })
+                        })
+                        .transpose()?;
+                    let pin_transfer_active = self
+                        .metadata_backend
+                        .as_ref()
+                        .map(|backend| {
+                            backend.cross_shard_pin_transfers_for_object(&object.object_id)
+                        })
+                        .transpose()?
+                        .is_some_and(|transfers| {
+                            transfers
+                                .iter()
+                                .any(|transfer| &transfer.transfer_id == pin_transfer_id)
+                        });
+                    let metadata_target = self
+                        .capture_metadata_quorum_sync_target(object)
+                        .map_err(DfsPosixError::from)?;
+                    self.sync_metadata_checkpoint_to_commit_rule(&metadata_target, None)
+                        .map_err(DfsPosixError::from)?;
+                    return Ok(Some(DfsPosixCoordinationResult::ObjectFamilyAdoption {
+                        object_id: object.object_id.clone(),
+                        target_version: object.version.clone(),
+                        pin_transfer_id: pin_transfer_id.clone(),
+                        pin_transfer_active,
+                        version_pin_set_fingerprint: canonical_pin_fingerprint,
+                        advisory_lock_state_fingerprint,
+                        content_reference_outcome_fingerprint:
+                            crate::protocol::content_reference_outcome_family_fingerprint(
+                                object,
+                                content_reference_outcomes,
+                                content_reference_outcome_retention.as_ref(),
+                            )
+                            .map_err(DfsPosixError::from)?,
+                        durable_through_sequence: metadata_target.journal_sequence,
+                    }));
+                }
                 let pin_transfer_active = self.adopt_object_at_path_local(
                     object,
                     source_path,
@@ -261,7 +316,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 let metadata_target = self
                     .capture_metadata_quorum_sync_target(object)
                     .map_err(DfsPosixError::from)?;
-                self.sync_metadata_shard_to_quorum(&metadata_target, None)
+                self.sync_metadata_checkpoint_to_commit_rule(&metadata_target, None)
                     .map_err(DfsPosixError::from)?;
                 Ok(Some(DfsPosixCoordinationResult::ObjectFamilyAdoption {
                     object_id: object.object_id.clone(),
@@ -302,20 +357,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             .to_string(),
                     })
                 })?;
-                let current = backend.get_object(&object.object_id)?.ok_or_else(|| {
-                    DfsPosixError::Dfs(DfsError::Metadata {
-                        message: format!(
-                            "cross-shard adoption proof target object {} is missing",
-                            object.object_id
-                        ),
-                    })
-                })?;
-                if current.kind == DfsObjectKind::Tombstone
-                    || current.file_system_id != object.file_system_id
-                    || crate::metadata_keys::normalize_path(&current.path)
-                        != crate::metadata_keys::normalize_path(&object.path)
-                    || current.version != object.version
-                {
+                let current = backend.get_object(&object.object_id)?;
+                let live = current.as_ref().is_some_and(|current| {
+                    current.kind != DfsObjectKind::Tombstone
+                        && current.file_system_id == object.file_system_id
+                        && crate::metadata_keys::normalize_path(&current.path)
+                            == crate::metadata_keys::normalize_path(&object.path)
+                        && current.version == object.version
+                });
+                // The adoption's own recorded commit proves it as the live
+                // generation did, whatever has happened at the destination
+                // since.
+                if !live && !self.cross_shard_adoption_committed(object, false)? {
                     return Err(DfsPosixError::Dfs(DfsError::Metadata {
                         message: format!(
                             "cross-shard adoption proof target {} is not the exact live generation at {} version {}",
@@ -323,8 +376,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         ),
                     }));
                 }
-                let active_transfers =
-                    backend.cross_shard_pin_transfers_for_object(&object.object_id)?;
+                let active_transfers = self
+                    .metadata_backend
+                    .as_ref()
+                    .expect("metadata backend checked above")
+                    .cross_shard_pin_transfers_for_object(&object.object_id)?;
                 if !active_transfers.is_empty() {
                     return Err(DfsPosixError::Dfs(DfsError::Metadata {
                         message: format!(
@@ -395,7 +451,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 let metadata_target = self
                     .capture_metadata_quorum_sync_target(&transfer_object)
                     .map_err(DfsPosixError::from)?;
-                self.sync_metadata_shard_to_quorum(&metadata_target, None)
+                self.sync_metadata_checkpoint_to_commit_rule(&metadata_target, None)
                     .map_err(DfsPosixError::from)?;
                 Ok(Some(
                     DfsPosixCoordinationResult::ObjectFamilyAdoptionFinalized {
@@ -448,7 +504,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 let metadata_target = self
                     .capture_metadata_quorum_sync_target(object)
                     .map_err(DfsPosixError::from)?;
-                self.sync_metadata_shard_to_quorum(&metadata_target, None)
+                self.sync_metadata_checkpoint_to_commit_rule(&metadata_target, None)
                     .map_err(DfsPosixError::from)?;
                 Ok(Some(DfsPosixCoordinationResult::AdvisoryLockMigration {
                     object_id: object.object_id.clone(),

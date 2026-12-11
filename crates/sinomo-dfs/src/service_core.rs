@@ -72,6 +72,7 @@ impl<T: DfsTransportIdentity> NetworkedDfsService<T> {
             pending_namespace_request_recovery: None,
             pending_namespace_job_continuation: None,
             completed_remote_namespace_phases: BTreeMap::new(),
+            job_phase_coordinator_shard: None,
             awaited_namespace_job: None,
             namespace_job_step_parked: false,
             answered_remote_reads: BTreeMap::new(),
@@ -103,6 +104,7 @@ impl<T: DfsTransportIdentity> NetworkedDfsService<T> {
             attribute_read_resend: None,
             node_data_dir: None,
             stage_wake_data_dir: None,
+            handoff_ack_service: crate::service_sync::handoff_acks::next_service_owner(),
             held_write: None,
             unclaimed_answers: None,
         }

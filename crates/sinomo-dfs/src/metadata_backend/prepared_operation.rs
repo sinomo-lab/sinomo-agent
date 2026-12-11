@@ -680,7 +680,7 @@ impl LocalSobjMetadataBackend {
         if let Some(entry) = &record.committed_entry {
             if commit_owner
                 .source_witness()
-                .is_some_and(|source| source.supplies_source_family())
+                .is_some()
             {
                 let prefix = self.prefix_proof.as_ref().ok_or_else(|| {
                     MetadataBackendError::Serde(
@@ -881,7 +881,7 @@ impl LocalSobjMetadataBackend {
         self.checkpoint_local_materialization_cursor_if_due(entry.sequence)?;
         if commit_owner
             .source_witness()
-            .is_some_and(|source| source.supplies_source_family())
+            .is_some()
         {
             let prefix = self.prefix_proof.as_ref().ok_or_else(|| {
                 MetadataBackendError::Serde(

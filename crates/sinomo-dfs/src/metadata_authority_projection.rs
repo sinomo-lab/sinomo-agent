@@ -83,6 +83,49 @@ pub(crate) fn metadata_shard_storage_activated(
     ))
 }
 
+/// A key the node's maintenance probe reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DfsMaintenanceProbeInput<'a> {
+    /// A placement job of the filesystem, or its queue: work for the
+    /// filesystem's root primary only.
+    Placement { file_system_id: &'a str },
+    /// A filesystem's configuration, or a shard's assignment, pending
+    /// membership handoff or handoff completion proof: work for any node.
+    Topology,
+}
+
+/// Whether `key` is read by the node's maintenance probe, and whose work its
+/// change can leave.
+pub(crate) fn dfs_maintenance_probe_input(key: &str) -> Option<DfsMaintenanceProbeInput<'_>> {
+    let (file_system_id, rest) = key
+        .strip_prefix("/dfs/filesystems/")
+        .and_then(|suffix| suffix.split_once('/'))?;
+    if file_system_id.is_empty() {
+        return None;
+    }
+    let placement = DfsMaintenanceProbeInput::Placement { file_system_id };
+    match rest {
+        "config" => Some(DfsMaintenanceProbeInput::Topology),
+        "placement-reconciliation-queue-v1" => Some(placement),
+        _ => match rest.split_once('/') {
+            Some(("placement-reconciliations-v1", job_id))
+                if !job_id.is_empty() && !job_id.contains('/') =>
+            {
+                Some(placement)
+            }
+            Some((
+                "metadata-shards"
+                | "metadata-membership-handoffs"
+                | "metadata-membership-handoff-proofs",
+                shard_id,
+            )) if !shard_id.is_empty() && !shard_id.contains('/') => {
+                Some(DfsMaintenanceProbeInput::Topology)
+            }
+            _ => None,
+        },
+    }
+}
+
 pub(crate) fn dfs_metadata_file_system_config_key_is_exact(key: &str) -> bool {
     key.strip_prefix("/dfs/filesystems/")
         .and_then(|suffix| suffix.strip_suffix("/config"))

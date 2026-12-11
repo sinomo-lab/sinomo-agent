@@ -45,6 +45,9 @@ struct NativePlacementFixture {
     objects: Vec<DfsObjectMetadata>,
     job: DfsPlacementReconciliationJob,
     primary: NodeId,
+    /// Held full maintenance ticks, for a test that drives the published
+    /// job's pages by hand: the nodes' own maintenance would run them too.
+    maintenance: Vec<crate::maintenance::phase_runs::FullTickHold>,
 }
 impl NativePlacementFixture {
     fn new(label: &str, remote: bool, count: usize) -> Self {
@@ -53,12 +56,27 @@ impl NativePlacementFixture {
     fn with_nodes(label: &str, remote: bool, count: usize, total: usize) -> Self {
         Self::with_nodes_and_initial_job(label, remote, count, total, true)
     }
+    /// A fixture whose nodes' full maintenance ticks are held from the job's
+    /// publication on, for a test that drives those ticks by hand.
+    fn with_held_maintenance(label: &str, remote: bool, count: usize) -> Self {
+        Self::build(label, remote, count, if remote { 2 } else { 1 }, true, true)
+    }
     fn with_nodes_and_initial_job(
         label: &str,
         remote: bool,
         count: usize,
         total: usize,
         publish_initial_job: bool,
+    ) -> Self {
+        Self::build(label, remote, count, total, publish_initial_job, false)
+    }
+    fn build(
+        label: &str,
+        remote: bool,
+        count: usize,
+        total: usize,
+        publish_initial_job: bool,
+        hold_maintenance: bool,
     ) -> Self {
         let nodes = DfsTestRuntime::ordered_node_ids(label, total);
         let root_primary = nodes[0].clone();
@@ -188,6 +206,16 @@ impl NativePlacementFixture {
             candidates,
             format!("native-noop-{label}"),
         );
+        let maintenance = if hold_maintenance {
+            nodes
+                .iter()
+                .map(|node| {
+                    crate::maintenance::phase_runs::hold_full_ticks(&runtime.data_dir(node).root())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         if publish_initial_job {
             assert!(control.with_client(|kv| {
                 DfsControlPlaneStore::new(kv.as_mut())
@@ -204,6 +232,7 @@ impl NativePlacementFixture {
             objects,
             job,
             primary,
+            maintenance,
         }
     }
     fn namespace_calls(&self) -> usize {
@@ -223,6 +252,7 @@ impl NativePlacementFixture {
         self.runtime.node_metadata(self.service.node_id()).unwrap()
     }
     fn close(self) {
+        drop(self.maintenance);
         drop(self.service);
         self.runtime.close().unwrap();
     }
@@ -774,7 +804,9 @@ async fn native_remote_noop_delivery_failure_produces_no_authority() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn native_remote_noop_pages_resume_at_exact_backend_cursor_without_mutation() {
-    let mut case = NativePlacementFixture::new("native-remote-noop-pages", true, 4);
+    // The test drives the job's pages by hand and counts their lookups.
+    let mut case =
+        NativePlacementFixture::with_held_maintenance("native-remote-noop-pages", true, 4);
     let config = case.job.accepted_config.clone();
     let directory = case.service.posix_stat_distributed(&case.job.path).unwrap();
     let directory = case
@@ -1175,12 +1207,31 @@ fn native_placement_retirement(retain: bool, replay_after_handoff: bool) {
             "an exact terminal receipt cannot be revived as current placement DATA"
         );
     }
-    // History collection runs on each current store-backed shard owner.
-    case.runtime
-        .gc_metadata_history_on_current_primaries(
+    // History collection runs on each current store-backed shard owner. The
+    // nodes' maintenance completes a shard's membership handoff on its
+    // acknowledgements, and the primary rebinds its store on the completion
+    // proof; a shard still frozen for its handoff is driven there by the
+    // nodes' ticks before collection runs again.
+    let gc_deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    loop {
+        match case.runtime.gc_metadata_history_on_current_primaries(
             crate::DfsMetadataHistoryGcOptions::delete_eligible(Duration::ZERO, 0),
-        )
-        .unwrap();
+        ) {
+            Ok(()) => break,
+            Err(error) if error.contains("frozen for pending membership handoff") => {
+                for node in &nodes {
+                    let remaining = gc_deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !remaining.is_zero(),
+                        "the membership handoff completes: {error}"
+                    );
+                    let tick = case.runtime.maintenance_tick(node, remaining).unwrap();
+                    assert!(tick.outcome.is_ok(), "{node}: {:?}", tick.outcome);
+                }
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
     let store = case.node_store();
     let retained = store
         .get_version(&object.object_id, &object.version)
@@ -1645,7 +1696,12 @@ async fn native_remote_page_cancellation_preserves_durable_cursor_and_replays_on
 #[test]
 fn native_served_placement_keeps_the_root_available_while_its_remote_page_is_pending() {
     use crate::test_runtime::{FaultAction, FaultRule};
-    let mut case = NativePlacementFixture::new("native-placement-foreground-preemption", true, 1);
+    // The test drives the served page's tick by hand.
+    let mut case = NativePlacementFixture::with_held_maintenance(
+        "native-placement-foreground-preemption",
+        true,
+        1,
+    );
     let root_node = case.service.node_id().clone();
     let scheduler =
         crate::runtime_host::daemon_dfs_mutation_scheduler(case.runtime.data_dir(&root_node))
@@ -1679,11 +1735,42 @@ fn native_served_placement_keeps_the_root_available_while_its_remote_page_is_pen
         .max()
         .unwrap_or(0);
     let observe = case.runtime.rpc_observation_reader();
+    let worker_observe = case.runtime.rpc_observation_reader();
+    let primary = case.primary.clone();
     let native = case.runtime;
     let native = std::thread::scope(|scope| {
         let worker_node = root_node.clone();
         let worker = scope.spawn(move || {
-            let outcome = native.maintenance_tick(&worker_node, Duration::from_secs(5));
+            // The pass's earlier phases run first, a bounded page per tick;
+            // the tick that reaches the placement page holds at its paused
+            // remote lookup.
+            let continued = |outcome: &Result<_, String>| {
+                matches!(
+                    outcome,
+                    Ok(crate::test_runtime::DfsTestMaintenanceObservation {
+                        outcome: Ok(crate::DfsMaintenanceTickOutcome::Continued
+                            | crate::DfsMaintenanceTickOutcome::Completed {
+                                reached_limit: true
+                            }),
+                        ..
+                    })
+                )
+            };
+            let reached_page = || {
+                worker_observe().iter().any(|call| {
+                    call.call_id > first_call
+                        && call.source == worker_node
+                        && call.target == primary
+                        && call.route == crate::DFS_DATA_NAMESPACE_ROUTE
+                })
+            };
+            let mut outcome = native.maintenance_tick(&worker_node, Duration::from_secs(5));
+            for _ in 0..32 {
+                if !continued(&outcome) || reached_page() {
+                    break;
+                }
+                outcome = native.maintenance_tick(&worker_node, Duration::from_secs(5));
+            }
             (native, outcome)
         });
         let page_call = handle.block_on(async {
@@ -1730,6 +1817,227 @@ fn native_served_placement_keeps_the_root_available_while_its_remote_page_is_pen
     case.close();
 }
 
+/// A page that fails records its error and so rewrites its job record, which
+/// asks the root primary for a probe. That job is due again only on the
+/// maintenance failure fallback (5 s first): over a shorter window its pages
+/// do not wake themselves into a loop.
+#[test]
+fn native_failing_placement_page_waits_for_the_failure_fallback() {
+    use crate::test_runtime::{FaultAction, FaultRule};
+    let mut case =
+        NativePlacementFixture::with_held_maintenance("native-placement-failing-page", true, 1);
+    let root = case.service.node_id().clone();
+    assert_ne!(
+        root, case.primary,
+        "the page routes its object to another primary"
+    );
+    // Every placement request from the root primary to the object's primary
+    // fails before dispatch, so every page of the job records an error.
+    for _ in 0..8 {
+        case.runtime.install_fault(FaultRule {
+            source: Some(root.clone()),
+            target: Some(case.primary.clone()),
+            route: Some(crate::DFS_DATA_NAMESPACE_ROUTE.into()),
+            call_id: None,
+            origin: None,
+            remaining_hits: 32,
+            action: FaultAction::TransientRouteFailureBeforeDispatch,
+        });
+    }
+    let read = || {
+        case.control.with_client(|kv| {
+            DfsControlPlaneStore::new(kv.as_mut())
+                .placement_reconciliation(&case.job.file_system_id, &case.job.job_id)
+                .unwrap()
+                .unwrap()
+        })
+    };
+    case.maintenance.clear();
+    crate::runtime_host::notify_daemon_dfs_maintenance_work(case.runtime.data_dir(&root));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let failed = loop {
+        let job = read();
+        if job.last_error.is_some() {
+            break job;
+        }
+        assert!(Instant::now() < deadline, "a page fails: {job:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    std::thread::sleep(Duration::from_secs(3));
+    let later = read();
+    case.runtime.clear_faults();
+    case.close();
+    assert!(
+        later.revision <= failed.revision + 1,
+        "a failing page runs again only on the fallback: revision {} -> {} in 3 s",
+        failed.revision,
+        later.revision
+    );
+}
+
+/// A served placement request with a budget that finds the permit held waits
+/// for the publication that shows the permit released, and applies once the
+/// holder releases it.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_routed_placement_parked_on_a_held_permit_applies_on_its_release() {
+    let mut case = NativePlacementFixture::new("native-routed-placement-release", false, 1);
+    let object = case.objects[0].clone();
+    let config = case.job.accepted_config.clone();
+    let (resolved, replication, placement) =
+        reconciliation_placement_for_object(&config, &case.job, &object).unwrap();
+    let operation = DfsNamespaceOperation::ReconcilePlacement {
+        job_id: case.job.job_id.clone(),
+        path: object.path.clone(),
+        object_id: object.object_id.clone(),
+        expected_version: object.version.clone(),
+        object_policy: resolved.policy.consistency,
+        replication_policy: replication,
+        desired_replica_node_ids: placement.plan.desired_replica_nodes,
+    };
+    let (_, _, mut permit) = case
+        .service
+        .acquire_authoritative_placement_reconciliation_for_path(
+            &case.job.file_system_id,
+            &case.job.job_id,
+            &object.path,
+        )
+        .unwrap()
+        .unwrap();
+    let (parked, parked_seen) = tokio::sync::oneshot::channel();
+    let parked = std::sync::Mutex::new(Some(parked));
+    let hook = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        case.runtime.data_dir(&case.primary),
+        std::sync::Arc::new(move |point, _, _| {
+            if matches!(
+                point,
+                crate::runtime_host::DaemonDfsPreDispatchTestPoint::PlacementPermitRetry
+            ) && let Some(parked) = parked.lock().unwrap().take()
+            {
+                let _ = parked.send(());
+            }
+            Ok(())
+        }),
+    );
+    let control = case.control.clone();
+    let release = async move {
+        tokio::time::timeout(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT, parked_seen)
+            .await
+            .expect("the routed request waits for the held permit")
+            .unwrap();
+        // The local request's served wait runs on this test's task: release
+        // from another thread.
+        tokio::task::spawn_blocking(move || {
+            control
+                .with_client(|kv| {
+                    DfsControlPlaneStore::new(kv.as_mut())
+                        .release_placement_authority_permit(&mut permit)
+                })
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    };
+    let (routed, ()) = tokio::join!(
+        case.service
+            .route_placement_namespace_operation_to_metadata_primary_with_request_id_and_options(
+                "native-routed-placement-release".into(),
+                object.file_system_id.clone(),
+                case.primary.clone(),
+                operation,
+                sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+                true,
+                true,
+            ),
+        release,
+    );
+    drop(hook);
+    assert_eq!(
+        routed.unwrap().result,
+        crate::DfsNamespaceResult::Applied,
+        "the release's publication ends the wait and the request applies"
+    );
+    case.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_permit_dropped_without_release_wakes_a_waiter_on_another_node() {
+    // The holder's process completes a release its stack never made as the
+    // exact KV delete of the holder's record. That delete's publication is
+    // what ends the wait of a request parked at another node.
+    let mut case =
+        NativePlacementFixture::with_held_maintenance("native-dropped-permit-release", true, 1);
+    let object = case.objects[0].clone();
+    let config = case.job.accepted_config.clone();
+    let (resolved, replication, placement) =
+        reconciliation_placement_for_object(&config, &case.job, &object).unwrap();
+    let operation = DfsNamespaceOperation::ReconcilePlacement {
+        job_id: case.job.job_id.clone(),
+        path: object.path.clone(),
+        object_id: object.object_id.clone(),
+        expected_version: object.version.clone(),
+        object_policy: resolved.policy.consistency,
+        replication_policy: replication,
+        desired_replica_node_ids: placement.plan.desired_replica_nodes,
+    };
+    assert_ne!(
+        case.service.node_id(),
+        &case.primary,
+        "the holder and the waiting request's primary are different nodes"
+    );
+    let (_, _, permit) = case
+        .service
+        .acquire_authoritative_placement_reconciliation_for_path(
+            &case.job.file_system_id,
+            &case.job.job_id,
+            &object.path,
+        )
+        .unwrap()
+        .unwrap();
+    let (parked, parked_seen) = tokio::sync::oneshot::channel();
+    let parked = std::sync::Mutex::new(Some(parked));
+    let hook = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        case.runtime.data_dir(&case.primary),
+        std::sync::Arc::new(move |point, _, _| {
+            if matches!(
+                point,
+                crate::runtime_host::DaemonDfsPreDispatchTestPoint::PlacementPermitRetry
+            ) && let Some(parked) = parked.lock().unwrap().take()
+            {
+                let _ = parked.send(());
+            }
+            Ok(())
+        }),
+    );
+    let dropped = async move {
+        tokio::time::timeout(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT, parked_seen)
+            .await
+            .expect("the routed request waits for the held permit")
+            .unwrap();
+        // The holder's stack exits without releasing its permit.
+        drop(permit);
+    };
+    let (routed, ()) = tokio::join!(
+        case.service
+            .route_placement_namespace_operation_to_metadata_primary_with_request_id_and_options(
+                "native-dropped-permit-1".into(),
+                object.file_system_id.clone(),
+                case.primary.clone(),
+                operation,
+                sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+                true,
+                true,
+            ),
+        dropped,
+    );
+    drop(hook);
+    assert_eq!(
+        routed.unwrap().result,
+        crate::DfsNamespaceResult::Applied,
+        "the queued release's delete ends the other node's wait"
+    );
+    case.close();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_routed_noop_revalidates_live_permit_without_namespace_journal_churn() {
     let mut case = NativePlacementFixture::new("native-routed-placement-noop", false, 1);
@@ -1770,6 +2078,10 @@ async fn native_routed_noop_revalidates_live_permit_without_namespace_journal_ch
         );
         assert_eq!(case.node_store().journal_last_sequence().unwrap(), before);
     }
+    // A routed request with a budget holds nothing while it waits: its
+    // primary parks it on the publication that shows the permit released.
+    // An old no-op reply never authorizes through the held permit; the
+    // request authorizes anew once the holder releases it.
     let (_, _, mut permit) = case
         .service
         .acquire_authoritative_placement_reconciliation_for_path(
@@ -1779,23 +2091,72 @@ async fn native_routed_noop_revalidates_live_permit_without_namespace_journal_ch
         )
         .unwrap()
         .unwrap();
-    let rejected = case
-        .service
-        .route_placement_namespace_operation_to_metadata_primary_with_request_id_and_options(
-            "native-routed-noop-2".into(),
-            object.file_system_id.clone(),
-            case.primary.clone(),
-            operation,
-            Duration::from_secs(5),
-            true,
-            true,
-        )
+    let (parked, parked_seen) = tokio::sync::oneshot::channel();
+    let parked = std::sync::Mutex::new(Some(parked));
+    let hook = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        case.runtime.data_dir(&case.primary),
+        std::sync::Arc::new(move |point, _, _| {
+            if matches!(
+                point,
+                crate::runtime_host::DaemonDfsPreDispatchTestPoint::PlacementPermitRetry
+            ) && let Some(parked) = parked.lock().unwrap().take()
+            {
+                let _ = parked.send(());
+            }
+            Ok(())
+        }),
+    );
+    let control = case.control.clone();
+    let release = async move {
+        tokio::time::timeout(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT, parked_seen)
+            .await
+            .expect("the routed request waits for the held permit")
+            .unwrap();
+        // The local request's served wait runs on this test's task: release
+        // from another thread.
+        tokio::task::spawn_blocking(move || {
+            control
+                .with_client(|kv| {
+                    DfsControlPlaneStore::new(kv.as_mut())
+                        .release_placement_authority_permit(&mut permit)
+                })
+                .unwrap();
+        })
         .await
         .unwrap();
-    assert!(
-        matches!(rejected.result, crate::DfsNamespaceResult::Rejected { .. }),
-        "an old no-op reply cannot authorize through a currently held real consistency permit"
+    };
+    let (routed, ()) = tokio::join!(
+        case.service
+            .route_placement_namespace_operation_to_metadata_primary_with_request_id_and_options(
+                "native-routed-noop-3".into(),
+                object.file_system_id.clone(),
+                case.primary.clone(),
+                operation,
+                sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+                true,
+                true,
+            ),
+        release,
     );
+    drop(hook);
+    assert_eq!(
+        routed.unwrap().result,
+        crate::DfsNamespaceResult::Applied,
+        "once the permit is released the waiting request authorizes anew"
+    );
+    assert_eq!(case.node_store().journal_last_sequence().unwrap(), before);
+    // A page holds no budget: an object whose primary finds the permit held
+    // ends the page with the typed refusal, and the object stays ahead of
+    // the cursor.
+    let (_, _, mut permit) = case
+        .service
+        .acquire_authoritative_placement_reconciliation_for_path(
+            &case.job.file_system_id,
+            &case.job.job_id,
+            &object.path,
+        )
+        .unwrap()
+        .unwrap();
     let mut page = case.job.clone();
     page.state = DfsPlacementReconciliationState::Scanning;
     page.path = object.path.clone();
@@ -1819,7 +2180,10 @@ async fn native_routed_noop_revalidates_live_permit_without_namespace_journal_ch
         )
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("permit"), "{error}");
+    assert!(
+        matches!(error, DfsError::PlacementPermitBusy { .. }),
+        "{error}"
+    );
     assert_eq!(
         page, before_retry,
         "the failed object is still ahead of the cursor"

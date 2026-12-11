@@ -737,6 +737,16 @@ fn adopt_dangling_alias(cluster: &Cluster) -> sinomo_dfs::DfsObjectId {
     };
     {
         let mut services = cluster.native.client(&cluster.nodes[1]).unwrap();
+        // The adopt step is a phase of the link's job on the services shard,
+        // stamped with that shard as its coordinator holds it.
+        services.stamp_job_phases_for_test(
+            cluster
+                .native
+                .metadata_shards()
+                .unwrap()
+                .into_iter()
+                .find(|shard| shard.shard_id == "services"),
+        );
         let reply = services
             .route_namespace_operation_to_metadata_primary_with_timeout_and_options(
                 cluster.fs.clone(),

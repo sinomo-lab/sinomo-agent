@@ -1436,7 +1436,6 @@ fn opening_recovery_finishes_the_writes_own_prepared_commit() {
         )],
         &final_body,
     );
-    runtime.clear_faults();
     let path = runtime
         .node_metadata(&primary)
         .unwrap()
@@ -1446,7 +1445,12 @@ fn opening_recovery_finishes_the_writes_own_prepared_commit() {
         .path;
     let mut owner = runtime.metadata_primary_service(&path).unwrap();
     assert_eq!(owner.node_id(), &primary);
+    // The refused stage keeps the write short of its receipts, so no path can
+    // prepare its final commit yet and the hydration meets none. Once the
+    // route is back, the primary's own maintenance may complete the write
+    // before this owner does; the hold catches the commit either way.
     owner.hydrate_from_metadata_backend().unwrap();
+    runtime.clear_faults();
     let prepared = |owner: &NetworkedDfsService<DfsNodeTransport>| {
         owner
             .metadata_backend()
@@ -1987,6 +1991,7 @@ fn dfs_peer_rpc_helpers_preserve_route_contracts() {
             message_id: 7,
             message: DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: "namespace-mkdir".to_string(),
                 file_system_id: sifs_file_system_id(),
                 requesting_node_id: local.clone(),

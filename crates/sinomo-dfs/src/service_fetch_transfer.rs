@@ -696,6 +696,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         {
             pending.size_bytes = size_bytes;
         }
+        // Only pending writes fetch; placement intents are created committed.
         self.record_local_pending_write_receipt_if_desired(
             &intent_id,
             &object_id,

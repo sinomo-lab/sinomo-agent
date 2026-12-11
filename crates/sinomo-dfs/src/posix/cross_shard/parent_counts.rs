@@ -22,20 +22,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // A write-set shard certifies against its write set, as a directory
         // sync does: a configured member outside it, such as a lost primary,
         // is not waited for.
-        match self.sync_metadata_shard_to_write_set(&target, None)? {
-            Some(crate::service_sync::DfsWriteSetSync::Certified(_)) => Ok(()),
-            Some(crate::service_sync::DfsWriteSetSync::BelowFloor { write_set, floor }) => {
-                Err(DfsPosixError::Dfs(DfsError::Distributed {
-                    message: format!(
-                        "parent participant's write set of {write_set} is below its floor {floor}"
-                    ),
-                }))
-            }
-            None => {
-                self.sync_metadata_shard_to_quorum(&target, None)?;
-                Ok(())
-            }
-        }
+        self.sync_metadata_checkpoint_to_commit_rule(&target, None)?;
+        Ok(())
     }
 
     pub(crate) fn execute_parent_count_participant(
@@ -579,7 +567,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 self.execute_posix_coordination_operation_local(&command)
             } else {
                 self.route_cross_shard_job_phase_with_result(
-                    Some(job),
+                    job,
                     &participant.operation_id(&action),
                     current.primary_node_id.clone(),
                     command,

@@ -1,12 +1,10 @@
 //! Current prepared-operation recovery and verified local-content reconciliation.
 use crate::*;
-use std::time::Duration;
 
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn reconcile_stale_write_intents_bounded(
         &mut self,
         max_records: usize,
-        _stale_min_age: Duration,
     ) -> Result<DfsWriteIntentMaintenanceReport, DfsError> {
         let page = self.active_write_intent_maintenance_candidates(max_records)?;
         let mut report = DfsWriteIntentMaintenanceReport {

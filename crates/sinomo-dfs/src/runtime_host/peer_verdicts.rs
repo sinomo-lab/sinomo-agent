@@ -500,6 +500,48 @@ pub(crate) fn watch_peer_path_back(
     peer: NodeId,
     on_path_back: Weak<dyn Fn() + Send + Sync>,
 ) -> Option<DfsPeerPathBackWatch> {
+    watch_peer_path_back_since(data_dir, peer, on_path_back, false)
+}
+
+/// Start a [`DfsPeerPathBackWatch`] of `peer` for a requester that has just
+/// read a no-path verdict for it: the first path the watch reads calls back,
+/// even one that came back before the watch first read the verdict.
+pub(crate) fn watch_peer_path_back_from_no_path(
+    data_dir: &SinomoDataDir,
+    peer: NodeId,
+    on_path_back: Weak<dyn Fn() + Send + Sync>,
+) -> Option<DfsPeerPathBackWatch> {
+    watch_peer_path_back_since(data_dir, peer, on_path_back, true)
+}
+
+/// This node's settled reach of each of `peers`, from the verdicts the
+/// write-set roles read. Without readable cluster state every peer is
+/// unsettled.
+pub(crate) fn dfs_peer_reach(
+    data_dir: &SinomoDataDir,
+    peers: &[NodeId],
+) -> BTreeMap<NodeId, DfsWriteSetMemberReach> {
+    let cluster_paths = ClusterPaths::new(data_dir);
+    let snapshot =
+        sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(&cluster_paths)
+            .map(|state| {
+                let mut verdicts = DfsPeerVerdicts::new(data_dir, &cluster_paths, &state);
+                verdicts.retain(true);
+                verdicts.current()
+            })
+            .unwrap_or_default();
+    peers
+        .iter()
+        .map(|peer| (peer.clone(), snapshot.reach(peer)))
+        .collect()
+}
+
+fn watch_peer_path_back_since(
+    data_dir: &SinomoDataDir,
+    peer: NodeId,
+    on_path_back: Weak<dyn Fn() + Send + Sync>,
+    unreachable_at_start: bool,
+) -> Option<DfsPeerPathBackWatch> {
     let cluster_paths = ClusterPaths::new(data_dir);
     let state =
         sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(&cluster_paths).ok()?;
@@ -518,7 +560,7 @@ pub(crate) fn watch_peer_path_back(
             runtime.block_on(async move {
                 let mut verdicts = DfsPeerVerdicts::new(&data_dir, &cluster_paths, &state);
                 verdicts.retain(true);
-                let mut unreachable = false;
+                let mut unreachable = unreachable_at_start;
                 loop {
                     match settled_path(verdicts.current().entry(&peer)) {
                         Some(true) if unreachable => {

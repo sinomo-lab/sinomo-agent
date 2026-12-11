@@ -946,10 +946,8 @@ impl DfsSourceAdoptionContextSlot {
             .is_some_and(|actual| Arc::ptr_eq(actual, witness))
         {
             current.witness = None;
-            if witness.supplies_source_family() {
-                current.released_session = Some(witness.offer_session_id().to_owned());
-                current.offer = None;
-            }
+            current.released_session = Some(witness.offer_session_id().to_owned());
+            current.offer = None;
         }
     }
     fn clear_body_witness(&self, offer: &crate::DfsSourceAdoptionOffer) {
@@ -1079,10 +1077,7 @@ impl DfsPublicationCommitGuard {
         prefix: &crate::DfsMetadataPrefixProof,
         storage: crate::metadata_table_store::MetadataTableStorageGeneration,
     ) -> Result<()> {
-        let Some(witness) = self
-            .source_witness()
-            .filter(|source| source.supplies_source_family())
-        else {
+        let Some(witness) = self.source_witness() else {
             return Ok(());
         };
         let Some(expected) = self._guard.authority.expected_shard() else {
@@ -1593,7 +1588,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             let witness = if adopts {
                 Some(actor.claim(&offer, &payload)?)
             } else {
-                actor.job_writer_lease(&offer, &payload)?
+                None
             };
             if let Some(witness) = witness.as_ref() {
                 self.source_adoption.bind(&offer, Arc::clone(witness))?;

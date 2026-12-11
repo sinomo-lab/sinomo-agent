@@ -193,6 +193,51 @@ fn queue_placement_authority_record_release(
     });
 }
 
+/// Counts the requests to complete queued releases. A permit whose
+/// mutation's stack exited without releasing it, or whose release's delete
+/// did not commit, stays queued in its holder's process; that process
+/// completes it as the exact KV delete, re-sent until it commits, so the
+/// delete's publication reaches every node's waiters.
+static QUEUED_PLACEMENT_AUTHORITY_RELEASE_REQUESTS: OnceLock<tokio::sync::watch::Sender<u64>> =
+    OnceLock::new();
+
+fn queued_placement_authority_release_requests() -> &'static tokio::sync::watch::Sender<u64> {
+    QUEUED_PLACEMENT_AUTHORITY_RELEASE_REQUESTS.get_or_init(|| tokio::sync::watch::Sender::new(0))
+}
+
+fn request_queued_placement_authority_release_completion() {
+    queued_placement_authority_release_requests()
+        .send_modify(|requests| *requests = requests.wrapping_add(1));
+}
+
+/// Changes each time a queued release is to be completed.
+pub(crate) fn subscribe_queued_placement_authority_release_requests()
+-> tokio::sync::watch::Receiver<u64> {
+    queued_placement_authority_release_requests().subscribe()
+}
+
+/// A release queued in its holder's process.
+#[derive(Clone, Debug)]
+pub(crate) struct DfsQueuedPlacementAuthorityRelease(DfsPlacementAuthorityPendingRelease);
+
+/// The releases queued for permits that `node_id` of `cluster_id` holds.
+pub(crate) fn queued_placement_authority_releases(
+    cluster_id: &str,
+    node_id: &NodeId,
+) -> Vec<DfsQueuedPlacementAuthorityRelease> {
+    with_pending_placement_authority_releases(|releases| {
+        releases
+            .iter()
+            .filter(|pending| {
+                pending.record.holder_cluster_id == cluster_id
+                    && pending.record.holder_node_id == *node_id
+            })
+            .cloned()
+            .map(DfsQueuedPlacementAuthorityRelease)
+            .collect()
+    })
+}
+
 fn placement_authority_release_is_pending(
     file_system_id: &DfsFileSystemId,
     record: &DfsPlacementAuthorityPermitRecord,
@@ -220,8 +265,10 @@ impl Drop for DfsPlacementAuthorityPermit {
         if !self.released {
             // A panic or early unwind after acquisition is positive evidence
             // that this bounded mutation's stack has exited. Preserve the
-            // exact handle process-wide so a fresh service can finish release.
+            // exact handle process-wide so a fresh service can finish release,
+            // and have this process complete it.
             queue_placement_authority_release(self);
+            request_queued_placement_authority_release_completion();
         }
     }
 }
@@ -682,11 +729,21 @@ fn validate_placement_reconciliation_queue(
 /// Classify the executor's compact active queue from the same sorted authority
 /// projection used for root-primary ownership. Full job history remains durable
 /// for recovery and audit; it is read only for the existing pre-queue fallback.
+/// The placement jobs a maintenance probe counts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DfsPlacementPendingWork {
+    /// Jobs a page can advance at once.
+    pub(crate) actionable: usize,
+    /// Jobs a page could advance but whose last page failed: due again on
+    /// the maintenance failure fallback.
+    pub(crate) failed: usize,
+}
+
 pub(crate) fn placement_reconciliation_pending_work_from_authority_entries(
     file_system_id: &DfsFileSystemId,
     authority_entries: &[KvEntry],
     pending_repair_count: usize,
-) -> Result<usize, KvError> {
+) -> Result<DfsPlacementPendingWork, KvError> {
     let queue_key = placement_reconciliation_queue_key(file_system_id);
     let queue_entry = authority_entries
         .binary_search_by(|entry| entry.key.as_str().cmp(&queue_key))
@@ -701,11 +758,12 @@ pub(crate) fn placement_reconciliation_pending_work_from_authority_entries(
             .filter(|entry| entry.key.starts_with(&prefix))
             .map(|entry| entry.decode::<DfsPlacementReconciliationJob>())
             .collect::<Result<Vec<_>, _>>()?;
-        return placement_reconciliation_projected_eligibility_count(
+        return placement_reconciliation_pending_work(
             file_system_id,
             &jobs,
             authority_entries,
             pending_repair_count,
+            false,
         );
     };
     let queue = placement_reconciliation_queue_from_entry(file_system_id, queue_entry)?;
@@ -730,12 +788,42 @@ pub(crate) fn placement_reconciliation_pending_work_from_authority_entries(
         }
         jobs.push(job);
     }
-    Ok(placement_reconciliation_projected_eligibility_count(
+    placement_reconciliation_pending_work(
         file_system_id,
         &jobs,
         authority_entries,
         pending_repair_count,
-    )? + usize::from(queue_repair_pending))
+        queue_repair_pending,
+    )
+}
+
+/// A job whose last page failed is counted apart from the jobs a page can
+/// advance at once.
+fn placement_reconciliation_pending_work(
+    file_system_id: &DfsFileSystemId,
+    jobs: &[DfsPlacementReconciliationJob],
+    authority_entries: &[KvEntry],
+    pending_repair_count: usize,
+    queue_repair_pending: bool,
+) -> Result<DfsPlacementPendingWork, KvError> {
+    let (failed, ready): (Vec<_>, Vec<_>) = jobs
+        .iter()
+        .cloned()
+        .partition(|job| job.last_error.is_some());
+    Ok(DfsPlacementPendingWork {
+        actionable: placement_reconciliation_projected_eligibility_count(
+            file_system_id,
+            &ready,
+            authority_entries,
+            pending_repair_count,
+        )? + usize::from(queue_repair_pending),
+        failed: placement_reconciliation_projected_eligibility_count(
+            file_system_id,
+            &failed,
+            authority_entries,
+            pending_repair_count,
+        )?,
+    })
 }
 
 fn placement_reconciliation_projected_eligibility_count(
@@ -2764,6 +2852,21 @@ impl<'a> DfsControlPlaneStore<'a> {
         Ok(Some(permit))
     }
 
+    /// Whether a live holder owns the filesystem's placement permit. A holder
+    /// whose exact release is already pending is recovered here, as an
+    /// acquisition would, and does not count.
+    /// sinomo:kv-consistency: Tell a refused placement permit acquisition whether a live holder owns the permit.
+    pub(crate) fn placement_authority_permit_held(
+        &mut self,
+        file_system_id: &DfsFileSystemId,
+    ) -> Result<bool, KvError> {
+        match self.placement_authority_permit_missing_compare(file_system_id) {
+            Ok(_) => Ok(false),
+            Err(KvError::Busy { .. }) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     /// sinomo:kv-consistency: Release only the exact globally owned placement permit after its mutation completes.
     pub(crate) fn release_placement_authority_permit(
         &mut self,
@@ -2780,16 +2883,48 @@ impl<'a> DfsControlPlaneStore<'a> {
         let value = sinomo_core::kv::encode_kv_value(&permit.record)?;
         // A false compare means the exact holder is already gone. Never delete
         // a different holder's permit from a delayed finally/retry path.
-        self.kv.txn(KvTxn {
+        if let Err(error) = self.kv.txn(KvTxn {
             compares: vec![KvCompare::ValueEquals {
                 key: key.clone(),
                 value,
             }],
             success: vec![KvOp::Delete { key }],
             failure: Vec::new(),
-        })?;
+        }) {
+            // The release stays queued; this process completes it.
+            request_queued_placement_authority_release_completion();
+            return Err(error);
+        }
         clear_pending_placement_authority_release(&permit.file_system_id, &permit.record);
         permit.released = true;
+        Ok(())
+    }
+
+    /// sinomo:kv-consistency: Complete a release its holder's process queued, as the exact compare-and-delete of that holder's permit record.
+    pub(crate) fn complete_queued_placement_authority_release(
+        &mut self,
+        queued: &DfsQueuedPlacementAuthorityRelease,
+    ) -> Result<(), KvError> {
+        let DfsPlacementAuthorityPendingRelease {
+            file_system_id,
+            record,
+        } = &queued.0;
+        if !placement_authority_release_is_pending(file_system_id, record) {
+            // Another release or a recovering acquisition completed it.
+            return Ok(());
+        }
+        let key = placement_authority_permit_key(file_system_id);
+        // A false compare means the exact holder is already gone. Never delete
+        // a different holder's permit.
+        self.kv.txn(KvTxn {
+            compares: vec![KvCompare::ValueEquals {
+                key: key.clone(),
+                value: sinomo_core::kv::encode_kv_value(record)?,
+            }],
+            success: vec![KvOp::Delete { key }],
+            failure: Vec::new(),
+        })?;
+        clear_pending_placement_authority_release(file_system_id, record);
         Ok(())
     }
 
@@ -10182,10 +10317,28 @@ mod tests {
         drop(gate);
         let configurations = runtime.metadata_shards().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let reconciliation = source.reconcile_pending_metadata_shard_membership_handoffs(
-            &configurations,
-            deadline.saturating_duration_since(std::time::Instant::now()),
-        );
+        // Each call sends the probes that are due and returns. The call, or
+        // the mounted reconciler's tick, that finds the acknowledgements
+        // recorded so far safe activates the transfer.
+        let reconciliation = loop {
+            let reconciliation = source.reconcile_pending_metadata_shard_membership_handoffs(
+                &configurations,
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+            let activated =
+                DfsControlPlaneStore::new(source.control_plane.as_mut().unwrap().as_mut())
+                    .get_metadata_shard(&current.file_system_id, &current.shard_id)
+                    .unwrap()
+                    .is_some_and(|active| active == desired);
+            if !matches!(reconciliation, Ok(0)) || activated {
+                break reconciliation;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the handoff activates within its deadline"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         if let Err(error) = reconciliation {
             // The mounted reconciler may already have activated this exact
             // transfer. The original retiring lane then correctly loses authority.

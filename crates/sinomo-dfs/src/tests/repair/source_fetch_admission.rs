@@ -15,6 +15,11 @@ struct NativeSourceFetch {
     core: NetworkedDfsService<DfsNodeTransport>,
     caller: NetworkedDfsService<DfsNodeTransport>,
     holds: Vec<crate::runtime_host::DaemonDfsPreDispatchTestHookGuard>,
+    /// The test drives placement and the executor by hand under its own
+    /// admission; the nodes' maintenance, which runs the published job's
+    /// placement page at once, would be a second driver whose receiver
+    /// waits for that admission.
+    maintenance: Vec<crate::maintenance::phase_runs::FullTickHold>,
     native: crate::test_runtime::DfsTestRuntime,
 }
 
@@ -71,6 +76,12 @@ impl NativeSourceFetch {
             remaining_hits: 32,
             action: crate::test_runtime::FaultAction::TransientRouteFailureBeforeDispatch,
         });
+        let maintenance = [&primary, &target, &holder]
+            .into_iter()
+            .map(|node| {
+                crate::maintenance::phase_runs::hold_full_ticks(&native.data_dir(node).root())
+            })
+            .collect::<Vec<_>>();
         let mut placement =
             DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 1, 1).unwrap();
         placement.required_node_ids = vec![target.clone()];
@@ -205,6 +216,7 @@ impl NativeSourceFetch {
             core,
             caller,
             holds,
+            maintenance,
             native,
         }
     }
@@ -295,9 +307,11 @@ impl NativeSourceFetch {
             core,
             caller,
             holds,
+            maintenance,
             native,
             ..
         } = self;
+        drop(maintenance);
         drop(execution);
         drop(core);
         drop(caller);

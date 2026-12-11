@@ -458,6 +458,13 @@ pub(crate) fn namespace_posix_error_for(error: &DfsPosixError) -> Option<DfsName
             operation_id: operation_id.clone(),
             predecessors: predecessors.clone(),
         }),
+        DfsPosixError::Dfs(DfsError::PlacementPermitBusy {
+            file_system_id,
+            job_id,
+        }) => Some(DfsNamespacePosixError::PlacementPermitHeld {
+            file_system_id: file_system_id.clone(),
+            job_id: job_id.clone(),
+        }),
         error @ (DfsPosixError::Dfs(_) | DfsPosixError::Metadata(_)) => {
             closed_shard_storage_refusal(error)
         }
@@ -525,6 +532,13 @@ pub(crate) fn posix_error_for_namespace_rejection(
             operation_id,
             predecessors,
         }),
+        Some(DfsNamespacePosixError::PlacementPermitHeld {
+            file_system_id,
+            job_id,
+        }) => DfsPosixError::Dfs(DfsError::PlacementPermitBusy {
+            file_system_id,
+            job_id,
+        }),
         Some(DfsNamespacePosixError::CommitOutcomeUnknown {
             file_system_id,
             shard_id,
@@ -569,6 +583,22 @@ mod commit_outcome_unknown_tests {
                 DfsPosixError::Dfs(DfsError::PredecessorFinished { .. })
             ));
         }
+    }
+
+    #[test]
+    fn routed_namespace_rejection_keeps_a_held_placement_permit_typed() {
+        let refused = DfsPosixError::Dfs(DfsError::PlacementPermitBusy {
+            file_system_id: crate::sifs_file_system_id(),
+            job_id: "placement-job".into(),
+        });
+        let wire = namespace_posix_error_for(&refused).expect("typed on the wire");
+        let encoded = serde_json::to_vec(&wire).unwrap();
+        let decoded = serde_json::from_slice::<DfsNamespacePosixError>(&encoded).unwrap();
+        assert_eq!(decoded, wire);
+        assert!(matches!(
+            posix_error_for_namespace_rejection(refused.to_string(), Some(decoded)),
+            DfsPosixError::Dfs(DfsError::PlacementPermitBusy { job_id, .. }) if job_id == "placement-job"
+        ));
     }
 
     #[test]

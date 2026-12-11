@@ -358,11 +358,9 @@ pub(super) fn daemon_dfs_pending_work_from_records(
     offline_node_ids: &BTreeSet<NodeId>,
     local_node_id: &NodeId,
     pending_local_membership_handoff_count: usize,
-    now_unix_nanos: u64,
 ) -> DaemonDfsPendingMaintenanceWork {
-    // Keep offline repair state durable, but do not let it select the short
-    // triggered-maintenance cadence. Reachability changes notify the scheduler,
-    // while the deferred-work projection retains a bounded read-only re-probe.
+    // Keep offline repair state durable, but do not let it trigger
+    // maintenance: a reachability change notifies the scheduler.
     let mut receipts_by_version = BTreeMap::<
         (
             &DfsFileSystemId,
@@ -390,38 +388,14 @@ pub(super) fn daemon_dfs_pending_work_from_records(
             )
         })
         .collect::<Vec<_>>();
-    let stale_write_intent_min_age_nanos =
-        daemon_dfs_duration_nanos(sinomo_dfs::DEFAULT_DFS_STALE_WRITE_INTENT_MIN_AGE);
-    let stale_write_intent_deadlines = active_write_intents
-        .iter()
-        .filter(|intent| intents_without_recovery_source.contains(&intent.intent_id))
-        .map(|intent| {
-            intent
-                .updated_at
-                .unwrap_or(intent.created_at)
-                .unix_timestamp_nanos()
-                .try_into()
-                .unwrap_or(0_u64)
-                .saturating_add(stale_write_intent_min_age_nanos)
-        })
-        .collect::<Vec<_>>();
-    let projected_stale_write_intent_count = stale_write_intent_deadlines.len();
-    let due_stale_write_intent_count = stale_write_intent_deadlines
-        .iter()
-        .filter(|deadline| **deadline <= now_unix_nanos)
-        .count();
-    let next_stale_write_intent_deadline_unix_nanos = stale_write_intent_deadlines
-        .into_iter()
-        .filter(|deadline| *deadline > now_unix_nanos)
-        .min();
     let eligible_pending_write_count = active_write_intents
         .iter()
         .filter(|intent| {
             if intents_without_recovery_source.contains(&intent.intent_id) {
-                // A fresh abandoned intent has no executable short-cadence
-                // action when its object, receipts, and readable hash blob are
-                // all absent. Keep it durable until its exact stale-intent
-                // deadline or a state-change notification makes it actionable.
+                // A write is never stale by its age. One whose object,
+                // receipts, and readable hash blob are all absent waits for
+                // its own events: its adoption, its stage wake, or its
+                // requester's retry or abort.
                 return false;
             }
             let desired_replica_node_ids = intent
@@ -506,7 +480,6 @@ pub(super) fn daemon_dfs_pending_work_from_records(
         .count();
     let deferred_work_count = pending_write_count
         .saturating_sub(eligible_pending_write_count)
-        .saturating_sub(projected_stale_write_intent_count)
         .saturating_add(
             pending_repair_count
                 .saturating_sub(due_repair_attempt_count.saturating_add(unattempted_repair_count)),
@@ -520,8 +493,6 @@ pub(super) fn daemon_dfs_pending_work_from_records(
         due_repair_attempt_count,
         unattempted_repair_count,
         next_repair_retry_unix_nanos,
-        due_time_based_maintenance_count: due_stale_write_intent_count,
-        next_time_based_maintenance_unix_nanos: next_stale_write_intent_deadline_unix_nanos,
         deferred_work_count,
         pending_namespace_job_count,
 
@@ -854,6 +825,9 @@ pub(super) fn daemon_dfs_content_gc_projection(
 #[cfg(test)]
 pub(super) struct DaemonDfsMaintenanceMetadataObservation {
     pub(super) summary: DfsMetadataSummary,
+    /// Running namespace jobs of the shards this node is primary of: a
+    /// replica does not run the jobs it holds.
+    pub(super) primary_pending_namespace_job_count: usize,
     pub(super) metadata_shard_statuses: Vec<DfsMetadataShardStatus>,
     pub(super) write_intents: Vec<DfsWriteIntentRecord>,
     pub(super) repair_views: Vec<DfsOperatorRepairView>,
@@ -870,6 +844,9 @@ pub(super) fn daemon_dfs_maintenance_metadata_observation(
 ) -> Result<DaemonDfsMaintenanceMetadataObservation, DaemonError> {
     let inspect = |metadata: &dyn crate::DfsMetadataBackend| -> Result<DaemonDfsMaintenanceMetadataObservation, crate::DfsError> {
             let summary = metadata.metadata_summary()?;
+            let primary_pending_namespace_job_count = metadata
+                .metadata_summary_for_local_primary_shards()?
+                .pending_namespace_job_count;
             let metadata_shard_statuses = metadata.metadata_shard_statuses()?;
             let write_intents = if summary.pending_write_count > 0 {
                 metadata.all_intents()?
@@ -930,6 +907,7 @@ pub(super) fn daemon_dfs_maintenance_metadata_observation(
 
             Ok(DaemonDfsMaintenanceMetadataObservation {
                 summary,
+                primary_pending_namespace_job_count,
                 metadata_shard_statuses,
                 write_intents,
                 repair_views,

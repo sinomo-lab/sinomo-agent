@@ -37,6 +37,12 @@ mod replica_progress_boundaries;
 #[path = "tests/maintenance_cancellation.rs"]
 mod maintenance_cancellation;
 
+#[path = "tests/maintenance_wakes.rs"]
+mod maintenance_wakes;
+
+#[path = "tests/handoff_acknowledgements.rs"]
+mod handoff_acknowledgements;
+
 #[test]
 fn daemon_dfs_peer_transport_traits_share_one_adapter() {
     let root = temp_root("daemon-dfs-shared-peer-transport");
@@ -199,7 +205,15 @@ fn mounted_mutation_classifier_fences_live_work_and_recovery_retains_bounded_pas
     assert_eq!(live.mounted_mutation_recoverable_exact_count, 0);
     assert_eq!(live.mounted_mutation_recoverable_full_count, 0);
     assert_eq!(live.deferred_work_count, 1);
-    assert!(live.next_mounted_mutation_reprobe_unix_nanos.is_some());
+    assert_eq!(
+        live.mounted_mutation_blocking_leases.len(),
+        1,
+        "the live marker waits on its operation lease"
+    );
+    assert_eq!(
+        live.next_mounted_mutation_reprobe_unix_nanos, None,
+        "the lease's release, not a timer, is the marker's event"
+    );
     assert_eq!(
         daemon_dfs_pending_reactive_maintenance_work_on_runtime(&paths, runtime.handle())
             .expect("production startup classifier")
@@ -342,7 +356,14 @@ fn mounted_mutation_classifier_reports_pending_overflow_without_unbounded_scan_r
     assert_eq!(pending.mounted_mutation_overflow_count, 1);
     assert!(pending.mounted_mutation_live_count <= 64);
     assert!(pending.deferred_work_count > 0);
-    assert!(pending.next_mounted_mutation_reprobe_unix_nanos.is_some());
+    assert!(
+        !pending.mounted_mutation_blocking_leases.is_empty(),
+        "the classified markers wait on their leases"
+    );
+    assert_eq!(
+        pending.next_mounted_mutation_reprobe_unix_nanos, None,
+        "an overflowing marker comes into view when a classified one is released"
+    );
     drop(live_mutations);
 }
 
@@ -1947,6 +1968,7 @@ fn placement_and_promotions_wait_for_repairs_but_user_requests_still_preempt() {
     let mut message =
         sinomo_dfs::DfsNetworkMessage::NamespaceRequest(sinomo_dfs::DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: "placement-poll".into(),
             file_system_id: sinomo_dfs::sifs_file_system_id(),
             requesting_node_id: node.clone(),
@@ -1981,7 +2003,10 @@ fn placement_and_promotions_wait_for_repairs_but_user_requests_still_preempt() {
         for background_message in [&message, &promotion] {
             let held = scheduler.admit(&scope).await.unwrap();
             let priority =
-                super::message_host::daemon_dfs_message_preempts_maintenance(background_message);
+                super::message_host::daemon_dfs_message_preempts_maintenance(
+                    background_message,
+                    sinomo_dfs::DfsRequestOrigin::Foreground,
+                );
             assert!(!priority);
             let mut background = Box::pin(admit_daemon_dfs_message(&scheduler, &scope, priority));
             assert!(
@@ -2007,7 +2032,10 @@ fn placement_and_promotions_wait_for_repairs_but_user_requests_still_preempt() {
         command.operation = sinomo_dfs::DfsNamespaceOperation::MkdirAll {
             path: "/foreground".into(),
         };
-        let priority = super::message_host::daemon_dfs_message_preempts_maintenance(&message);
+        let priority = super::message_host::daemon_dfs_message_preempts_maintenance(
+            &message,
+            sinomo_dfs::DfsRequestOrigin::Foreground,
+        );
         assert!(priority);
         let held = scheduler.admit(&scope).await.unwrap();
         let mut foreground = Box::pin(admit_daemon_dfs_message(&scheduler, &scope, priority));
@@ -2085,6 +2113,7 @@ fn background_repair_admission_waits_while_explicit_foreground_repairs_preempt()
             let held = scheduler.admit(&scope).await.unwrap();
             let priority = super::message_host::daemon_dfs_message_preempts_maintenance(
                 &command.routed_message.message,
+                sinomo_dfs::DfsRequestOrigin::Foreground,
             );
             assert_eq!(priority, preempts, "incorrect priority for {label} repair");
             let mut admission = Box::pin(admit_daemon_dfs_message(&scheduler, &scope, priority));
@@ -2107,6 +2136,92 @@ fn background_repair_admission_waits_while_explicit_foreground_repairs_preempt()
             );
         }
     });
+}
+
+/// A subtree read that a node's maintenance sends on its own behalf (a
+/// placement page) carries the maintenance origin in its request metadata:
+/// the receiver answers it without asking its own maintenance to give way.
+/// The same read without the origin, as a history or browser caller or an
+/// older node sends it, still does.
+#[test]
+fn maintenance_origin_subtree_read_does_not_make_maintenance_yield() {
+    let (native, nodes) =
+        crate::test_support::DfsTestRuntime::start_cluster("maintenance-origin-subtree-read", 1)
+            .unwrap();
+    let local = nodes[0].clone();
+    let root = native.root_shard().unwrap();
+    assert_eq!(root.primary_node_id, local);
+    let data_dir = native.data_dir(&local).clone();
+    let scheduler = daemon_dfs_mutation_scheduler(&data_dir).unwrap();
+    let mut client = native.client(&local).unwrap();
+    for (label, origin, yields) in [
+        ("maintenance", Some("maintenance"), false),
+        ("foreground", None, true),
+    ] {
+        let request_id = client.next_request_id();
+        let query = sinomo_dfs::DfsMetadataShardQuery {
+            file_system_id: root.file_system_id.clone(),
+            shard_id: sinomo_dfs::DfsMetadataShardId::new(root.shard_id.clone()),
+            epoch: root.epoch,
+            selection: sinomo_dfs::DfsMetadataSelection::SubtreeObjectPageV1 {
+                path: "/".into(),
+                after: None,
+                limit: 8,
+            },
+        };
+        let (namespace, _pending) = client
+            .prepare_routed_namespace_request(
+                &request_id,
+                root.file_system_id.clone(),
+                &local,
+                DfsNamespaceOperation::MetadataQuery { query },
+                false,
+                false,
+            )
+            .unwrap();
+        let routed =
+            client.next_dfs_routed_message(&local, DfsNetworkMessage::NamespaceRequest(namespace));
+        let command = sinomo_dfs::DfsMessageCommand {
+            request_id: format!("dfs_message_{}", routed.frame_id),
+            routed_message: routed,
+        };
+        let mut request = sinomo_dfs::dfs_message_rpc_request(&command).unwrap();
+        if let Some(origin) = origin {
+            request = request.with_metadata("sinomo.dfs.request.origin", origin);
+        }
+        let interest = scheduler.begin_maintenance_interest();
+        let response = native
+            .rpc_request(
+                &local,
+                &local,
+                request,
+                sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+            )
+            .unwrap();
+        let requested = interest.is_requested();
+        drop(interest);
+        let response = sinomo_dfs::decode_dfs_message_rpc_response(&response).unwrap();
+        assert!(
+            response.outbound_messages.iter().any(|message| matches!(
+                &message.message,
+                DfsNetworkMessage::NamespaceResponse(response)
+                    if response.result == sinomo_dfs::DfsNamespaceResult::Applied
+                        && matches!(
+                            response.posix_coordination_result,
+                            Some(sinomo_dfs::DfsPosixCoordinationResult::MetadataQuery(_))
+                        )
+            )),
+            "{label} subtree read was not answered: {response:?}"
+        );
+        assert_eq!(
+            requested,
+            yields,
+            "a {label} subtree read must{} make maintenance yield",
+            if yields { "" } else { " not" }
+        );
+    }
+    drop(client);
+    native.close().unwrap();
 }
 
 struct OwnedBackgroundRepairTestReader {
@@ -2607,7 +2722,10 @@ fn background_repair_dispatch_releases_source_for_reciprocal_routine_admission()
             .is_err()
         );
         assert!(
-            super::message_host::daemon_dfs_message_preempts_maintenance(&message.message),
+            super::message_host::daemon_dfs_message_preempts_maintenance(
+                &message.message,
+                sinomo_dfs::DfsRequestOrigin::Foreground,
+            ),
             "ordinary unsolicited repair replies retain foreground classification"
         );
         let admission = sink_runtime.block_on(async {
@@ -4058,6 +4176,7 @@ fn test_dfs_lookup_routed_message(
 ) -> DfsRoutedMessage {
     let message = DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
         storage_revision: None,
+        coordinator_shard: None,
         request_id: format!("daemon_dfs_lookup_{frame_id}"),
         file_system_id: sinomo_dfs::sifs_file_system_id(),
         requesting_node_id: source_node_id.clone(),
@@ -4560,7 +4679,7 @@ fn daemon_dfs_explicit_recovery_uses_bounds_and_routine_work_skips_inventory() {
     );
     assert_eq!(
         daemon_dfs_metadata_publish_schedule_options().retry_delay,
-        DAEMON_DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL
+        DAEMON_DFS_METADATA_PUBLISH_RETRY_INITIAL_DELAY
     );
     assert_eq!(
         daemon_dfs_metadata_publish_schedule_options().max_retry_delay,
@@ -4589,14 +4708,14 @@ fn daemon_dfs_pending_probe_does_not_schedule_unprotected_content_gc() {
         crate::test_runtime::executor().handle(),
     )
     .unwrap();
-    assert_eq!(before.due_time_based_maintenance_count, 0);
+    assert_eq!(before.next_maintenance_deadline_unix_nanos(), None);
     assert!(client.content().has_blob(&orphan.content_hash).unwrap());
     let after = daemon_dfs_pending_reactive_maintenance_work_on_runtime(
         &paths,
         crate::test_runtime::executor().handle(),
     )
     .unwrap();
-    assert_eq!(after.due_time_based_maintenance_count, 0);
+    assert_eq!(after.next_maintenance_deadline_unix_nanos(), None);
     assert_eq!(
         after.should_trigger_background_maintenance(),
         before.should_trigger_background_maintenance(),
@@ -5257,7 +5376,8 @@ fn daemon_dfs_content_gc_projection_requires_complete_catalog_coverage() {
     let paths = DaemonPaths::with_root(data_dir.root().join("daemon"));
     let pending = daemon_dfs_pending_maintenance_work(&paths).expect("pending maintenance");
     assert_eq!(
-        pending.due_time_based_maintenance_count, 0,
+        pending.next_maintenance_deadline_unix_nanos(),
+        None,
         "routine scheduling must not import a content-inventory deadline"
     );
     assert!(
@@ -6533,7 +6653,6 @@ fn daemon_dfs_explicitly_offline_replica_backlog_stays_durable_without_triggerin
         &BTreeSet::from([offline_node_id]),
         &local_node_id,
         0,
-        3,
     );
 
     assert_eq!(pending.pending_write_count, 0);
@@ -6609,7 +6728,6 @@ fn daemon_dfs_non_offline_replica_backlog_still_triggers() {
         &BTreeSet::new(),
         &local_node_id,
         0,
-        3,
     );
 
     assert_eq!(pending.pending_write_count, 1);
@@ -6684,7 +6802,6 @@ fn daemon_dfs_missing_orphan_does_not_hide_valid_repair_trigger() {
         &BTreeSet::new(),
         &local_node_id,
         0,
-        3,
     );
 
     assert_eq!(pending.pending_write_count, 0);
@@ -6716,15 +6833,14 @@ fn daemon_dfs_missing_orphan_does_not_hide_valid_repair_trigger() {
         &BTreeSet::new(),
         &local_node_id,
         0,
-        3,
     );
     assert!(!orphan_only.should_trigger_background_maintenance());
 }
 
 #[test]
-fn source_less_write_intent_projects_exact_stale_deadline() {
+fn source_less_write_intent_is_never_stale_by_its_age() {
     let local_node_id = NodeId::from_legacy_named("node_pending_stale_local").expect("local node");
-    let intent = pending_write_intent_for_test(
+    let mut intent = pending_write_intent_for_test(
         "intent-pending-stale",
         sinomo_dfs::sifs_file_system_id(),
         DfsObjectId::from_legacy_named("object_pending_stale").expect("object"),
@@ -6734,14 +6850,13 @@ fn source_less_write_intent_projects_exact_stale_deadline() {
         1,
     );
     let source_less = BTreeSet::from([intent.intent_id.clone()]);
-    let stale_at = daemon_dfs_duration_nanos(sinomo_dfs::DEFAULT_DFS_STALE_WRITE_INTENT_MIN_AGE);
-    let project = |now_unix_nanos| {
+    let project = |intent: &DfsWriteIntentRecord| {
         daemon_dfs_pending_work_from_records(
             1,
             0,
             0,
             0,
-            std::slice::from_ref(&intent),
+            std::slice::from_ref(intent),
             &[],
             &[],
             &[],
@@ -6750,25 +6865,23 @@ fn source_less_write_intent_projects_exact_stale_deadline() {
             &BTreeSet::new(),
             &local_node_id,
             0,
-            now_unix_nanos,
         )
     };
-
-    let future = project(stale_at.saturating_sub(1));
-    assert_eq!(future.pending_write_count, 0);
-    assert_eq!(
-        future.next_time_based_maintenance_unix_nanos,
-        Some(stale_at)
-    );
-    assert!(!future.should_trigger_background_maintenance());
-    assert!(
-        !future.has_deferred_work(),
-        "an exact stale deadline is scheduled work, not parked work"
-    );
-
-    let due = project(stale_at);
-    assert_eq!(due.due_time_based_maintenance_count, 1);
-    assert!(due.should_trigger_background_maintenance());
+    intent.created_at = OffsetDateTime::now_utc();
+    intent.updated_at = Some(intent.created_at);
+    let fresh = project(&intent);
+    // However long ago it was last updated, a write without a recovery
+    // source waits for its own events: its adoption, its stage wake, or its
+    // requester's retry or abort.
+    intent.created_at = OffsetDateTime::UNIX_EPOCH;
+    intent.updated_at = Some(OffsetDateTime::UNIX_EPOCH);
+    let ancient = project(&intent);
+    for pending in [fresh, ancient] {
+        assert_eq!(pending.pending_write_count, 0);
+        assert!(!pending.should_trigger_background_maintenance());
+        assert!(pending.has_deferred_work(), "it waits on its events");
+        assert_eq!(pending.next_maintenance_deadline_unix_nanos(), None);
+    }
 }
 
 #[test]
@@ -6809,7 +6922,6 @@ fn daemon_dfs_offline_only_receipt_below_quorum_is_not_executable_work() {
         &offline,
         &replica,
         0,
-        3,
     );
     assert_eq!(pending.pending_write_count, 0);
     assert!(!pending.should_trigger_background_maintenance());
@@ -6872,7 +6984,6 @@ fn daemon_dfs_stale_local_quorum_receipt_without_content_is_parked() {
                 &BTreeSet::new(),
                 primary,
                 0,
-                3,
             );
             assert_eq!(pending.pending_write_count, 0);
             assert!(!pending.should_trigger_background_maintenance());
@@ -6965,7 +7076,6 @@ fn daemon_dfs_quorum_ready_write_still_triggers_when_remaining_replica_is_offlin
                 &offline,
                 primary,
                 0,
-                3,
             );
             assert_eq!(pending.pending_write_count, 1);
             assert!(pending.should_trigger_background_maintenance());
@@ -7011,7 +7121,6 @@ fn daemon_dfs_wrong_hash_receipt_does_not_hide_actionable_pending_write() {
         &BTreeSet::from([offline_node_id]),
         &local_node_id,
         0,
-        3,
     );
 
     assert_eq!(pending.pending_write_count, 1);
@@ -7787,7 +7896,6 @@ fn daemon_dfs_status_reads_configured_sharded_metadata_backend() {
         "only the explicitly counted deferred publisher remains"
     );
     assert_eq!(pending.pending_local_membership_handoff_count, 0);
-    assert_eq!(pending.due_time_based_maintenance_count, 0);
     assert!(
         !pending.should_trigger_background_maintenance(),
         "metadata lag is owned by retained exact-shard publishers: {pending:#?}"
@@ -9154,8 +9262,6 @@ fn daemon_dfs_lookup_message_reuses_resident_service_without_full_hydrate() {
         assert!(!remaining.is_zero(), "the unrelated write's repair settles");
         let _ = native.maintenance_tick(&local, remaining).unwrap().outcome;
     }
-    assert!(evict_daemon_dfs_message_service_cache(&data_dir).unwrap());
-    let opens_before = daemon_dfs_test_message_service_lane_open_count(&data_dir);
     let lookup = |request_id: &str, frame_id, path: &str| {
         let command = test_dfs_message_command(
             request_id,
@@ -9171,24 +9277,67 @@ fn daemon_dfs_lookup_message_reuses_resident_service_without_full_hydrate() {
             .expect("actual authenticated Main lookup");
         crate::decode_dfs_message_rpc_response(&response).unwrap()
     };
-    let response = lookup("dfs_message_warm_cache_1", 1, "/services/warm-cache-1.txt");
-    assert_eq!(response.request_id, "dfs_message_warm_cache_1");
     let cache_key = data_dir.root();
-    let read_service = {
-        let cache_slot = daemon_dfs_message_service_cache()
-            .root(&cache_key)
-            .expect("actual root cache slot");
-        let cache = cache_slot.lock().expect("cache lock");
-        let entry = cache.as_ref().expect("cache entry");
-        Arc::clone(
-            entry
-                .primary_service
-                .as_ref()
-                .expect("lookup opens the resident metadata lane"),
+    // The primary's own maintenance turns open the resident cache this test
+    // evicts, so a turn running across the eviction or the first lookups
+    // hands them a warm or fully hydrated lane. Evict under the Main
+    // admission with no launched turn still to return, and repeat if a turn
+    // launched before the lookups returned.
+    let launched_turns = || crate::maintenance::phase_runs::launches(&cache_key).len() as u64;
+    let returned_turns = || {
+        crate::maintenance::phase_runs::count(
+            &cache_key,
+            crate::maintenance::phase_runs::LAUNCH_RETURN,
         )
     };
-    let response = lookup("dfs_message_warm_cache_2", 2, "/services/warm-cache-2.txt");
-    assert_eq!(response.request_id, "dfs_message_warm_cache_2");
+    let turns_deadline = Instant::now() + Duration::from_secs(60);
+    let mut attempt = 0;
+    let (opens_before, read_service) = loop {
+        let quiet_primary = native
+            .hold_main_mutation_admission(&local)
+            .expect("the primary's actual Main admission");
+        // The returned turns are read first: a turn that returns between
+        // the two reads counts as still running, which only repeats the step.
+        let returned = returned_turns();
+        let turns = launched_turns();
+        if returned != turns {
+            drop(quiet_primary);
+            while returned_turns() < turns {
+                assert!(
+                    Instant::now() < turns_deadline,
+                    "the primary's maintenance never left a moment without a turn in flight"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            continue;
+        }
+        assert!(evict_daemon_dfs_message_service_cache(&data_dir).unwrap());
+        drop(quiet_primary);
+        let opens_before = daemon_dfs_test_message_service_lane_open_count(&data_dir);
+        let first = format!("dfs_message_warm_cache_1_{attempt}");
+        let response = lookup(&first, 1, "/services/warm-cache-1.txt");
+        assert_eq!(response.request_id, first);
+        let read_service = {
+            let cache_slot = daemon_dfs_message_service_cache()
+                .root(&cache_key)
+                .expect("actual root cache slot");
+            let cache = cache_slot.lock().expect("cache lock");
+            let entry = cache.as_ref().expect("cache entry");
+            entry.primary_service.as_ref().map(Arc::clone)
+        };
+        let second = format!("dfs_message_warm_cache_2_{attempt}");
+        let response = lookup(&second, 2, "/services/warm-cache-2.txt");
+        assert_eq!(response.request_id, second);
+        if launched_turns() == turns {
+            let read_service = read_service.expect("lookup opens the resident metadata lane");
+            break (opens_before, read_service);
+        }
+        attempt += 1;
+        assert!(
+            attempt < 8,
+            "the primary's maintenance kept launching turns across the lookups"
+        );
+    };
 
     // Change routing DATA for an actual committed member. Identity, role and
     // capabilities remain its normal native values, and no health is seeded.
@@ -9784,6 +9933,7 @@ fn daemon_dfs_exact_service_lane_requires_complete_single_shard_state() {
                 message_id: 1,
                 message: DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                     storage_revision: None,
+                    coordinator_shard: None,
                     request_id: "dfs-exact-scope-namespace".to_string(),
                     file_system_id: file_system_id.clone(),
                     requesting_node_id: source.clone(),
@@ -15659,41 +15809,34 @@ fn reactive_placement_probe_wakes_only_the_current_root_primary() {
 }
 
 #[test]
-fn deferred_reconciliation_retries_without_unrelated_placement_work() {
+fn deferred_reconciliation_runs_again_on_its_probe_without_spacing() {
     let root = temp_root("deferred-reconciliation-retry");
     let paths = DaemonPaths::new(&SinomoDataDir::new(root.path()));
     let generation = schedule_daemon_dfs_startup_reconciliation(&paths).unwrap();
     let now = Instant::now();
-    let idle = crate::dfs_maintenance_completion_decision(
+    let idle = DaemonDfsPendingMaintenanceWork::default();
+    let deferred = crate::dfs_maintenance_completion_decision(
         DaemonDfsMaintenanceTickOutcome::Deferred,
         now,
         daemon_dfs_now_unix_nanos(),
-        Some(Default::default()),
-        false,
+        &idle,
+        true,
     );
-    assert!(!idle.trigger_maintenance);
-    let retry = super::component_runtime::retain_requested_reconciliation(&paths, idle);
-    assert!(retry.trigger_maintenance);
     assert!(
-        !retry.immediate_continuation,
-        "preemption keeps the existing retry delay"
+        !deferred.trigger_maintenance,
+        "a deferred tick waits for the admission release it gave way to, or its fallback"
     );
-    assert_eq!(
-        crate::dfs_maintenance_due_in(
-            now,
-            now,
-            now - (crate::DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL
-                - crate::DFS_MAINTENANCE_LEASE_RETRY_DELAY),
-            retry.trigger_maintenance,
-            retry.immediate_continuation,
-        ),
-        Some(crate::DFS_MAINTENANCE_LEASE_RETRY_DELAY)
-    );
+    // That release's probe finds the request still retained and runs the
+    // tick at once, however recently the last one ran.
+    let probe = |now| {
+        super::component_runtime::retain_requested_reconciliation(
+            &paths,
+            crate::dfs_maintenance_probe_decision(now, daemon_dfs_now_unix_nanos(), &idle),
+        )
+    };
+    assert!(probe(now).trigger_maintenance);
     complete_daemon_dfs_maintenance_reconciliation(&paths, generation).unwrap();
-    assert!(
-        !super::component_runtime::retain_requested_reconciliation(&paths, idle)
-            .trigger_maintenance
-    );
+    assert!(!probe(now).trigger_maintenance);
 }
 
 #[test]
@@ -16395,21 +16538,90 @@ fn daemon_dfs_stamped_lookup_is_cold_global_warm_exact_and_read_only() {
         )
         .unwrap();
     let cold_poll_paths = DaemonPaths::new(native.data_dir(&new_users_primary));
-    assert!(evict_daemon_dfs_message_service_cache(native.data_dir(&new_users_primary)).unwrap());
     let data_dir = native.data_dir(&new_users_primary).clone();
-    let lane_opens_before_cold_poll = daemon_dfs_test_message_service_lane_open_count(&data_dir);
-    let exact_lanes_before_cold_poll = 0usize;
-    let cold_poll_result = runtime.block_on(handle_daemon_dfs_message_async(
+    // The promoted primary's maintenance rebinds the shard on the handoff's
+    // completion proof, opening its own lane; wait for that rebind. Its turns
+    // open the resident cache this step evicts, as the primary's do in the
+    // cold step above, so the counts below are the poll's own only when the
+    // eviction ran with no launched turn still to return and no turn
+    // launched before the poll returned. Otherwise the step repeats.
+    let rebind_deadline = Instant::now() + Duration::from_secs(20);
+    while daemon_dfs_pending_reactive_maintenance_work_on_runtime(
         &cold_poll_paths,
-        test_dfs_message_command("dfs_namespace_poll_cold_nonresident", {
-            let mut message = stamped_poll(50, users_shard);
-            message.target_node_id = new_users_primary.clone();
-            message
-        }),
-        None,
-        None,
         runtime.handle(),
-    ));
+    )
+    .map_or(1, |work| work.completed_local_primary_handoff_rebind_count)
+        != 0
+    {
+        assert!(
+            Instant::now() < rebind_deadline,
+            "the promoted primary completes its rebind"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let launched_promoted_turns =
+        || crate::maintenance::phase_runs::launches(&data_dir.root()).len() as u64;
+    let returned_promoted_turns = || {
+        crate::maintenance::phase_runs::count(
+            &data_dir.root(),
+            crate::maintenance::phase_runs::LAUNCH_RETURN,
+        )
+    };
+    let promoted_turns_deadline = Instant::now() + Duration::from_secs(60);
+    let mut poll_attempt = 0;
+    let (lane_opens_before_cold_poll, cold_poll_result) = loop {
+        let quiet_promoted = native
+            .hold_main_mutation_admission(&new_users_primary)
+            .expect("the promoted primary's actual Main admission");
+        let returned = returned_promoted_turns();
+        let turns = launched_promoted_turns();
+        if returned != turns {
+            drop(quiet_promoted);
+            loop {
+                assert!(
+                    Instant::now() < promoted_turns_deadline,
+                    "the promoted primary's maintenance never left a moment without a turn in flight"
+                );
+                if returned_promoted_turns() >= turns {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            continue;
+        }
+        // A repeated step follows a poll that may have left no cache entry.
+        let evicted = evict_daemon_dfs_message_service_cache(&data_dir).unwrap();
+        assert!(
+            evicted || poll_attempt > 0,
+            "the promoted primary holds a resident cache to evict"
+        );
+        let lane_opens_before_cold_poll =
+            daemon_dfs_test_message_service_lane_open_count(&data_dir);
+        drop(quiet_promoted);
+        let cold_poll_result = runtime.block_on(handle_daemon_dfs_message_async(
+            &cold_poll_paths,
+            test_dfs_message_command(
+                format!("dfs_namespace_poll_cold_nonresident_{poll_attempt}"),
+                {
+                    let mut message = stamped_poll(50, users_shard.clone());
+                    message.target_node_id = new_users_primary.clone();
+                    message
+                },
+            ),
+            None,
+            None,
+            runtime.handle(),
+        ));
+        if launched_promoted_turns() == turns {
+            break (lane_opens_before_cold_poll, cold_poll_result);
+        }
+        poll_attempt += 1;
+        assert!(
+            poll_attempt < 8,
+            "the promoted primary's maintenance kept launching turns across the cold poll"
+        );
+    };
+    let exact_lanes_before_cold_poll = 0usize;
     let cold_poll_rejected = match cold_poll_result {
         Ok(_) => false,
         Err(error) => {

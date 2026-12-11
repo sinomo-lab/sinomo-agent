@@ -834,6 +834,9 @@ pub struct NetworkedDfsService<T> {
     /// failure of that phase runs the job again.
     pub(crate) pending_namespace_job_continuation: Option<String>,
     pub(crate) completed_remote_namespace_phases: BTreeMap<String, PendingRoutedNamespaceResult>,
+    /// While a job phase is being sent: the record of the job's coordinator
+    /// shard as this node holds it, which the phase's request carries.
+    pub(crate) job_phase_coordinator_shard: Option<DfsMetadataShardConfig>,
     /// The job whose step claim this run's request waited for another
     /// driver to release: its re-run answers from that job's final state.
     pub(crate) awaited_namespace_job: Option<String>,
@@ -908,6 +911,9 @@ pub struct NetworkedDfsService<T> {
     /// (see `maintenance/stage_wakes.rs`). `None` for a service that serves
     /// no routed write on a shard lane.
     pub(crate) stage_wake_data_dir: Option<sinomo_core::local::SinomoDataDir>,
+    /// Names this service's own membership-handoff acknowledgements when it
+    /// names no node to share them with (see `service_sync/handoff_acks.rs`).
+    pub(crate) handoff_ack_service: u64,
     /// The routed write a settle that is not a mounted call holds, and what
     /// watches it (see [`crate::held_write_watch`]).
     pub(crate) held_write: Option<(String, crate::held_write_watch::DfsHeldWriteWatch)>,

@@ -632,6 +632,54 @@ pub fn dfs_request_budget(request: &ObjectRpcRequest) -> Option<std::time::Durat
         .map(std::time::Duration::from_millis)
 }
 
+/// Request metadata key naming who a request was sent for.
+///
+/// A node's maintenance stamps [`DfsRequestOrigin::Maintenance`] on the
+/// requests it sends on its own behalf. A request without the key, including
+/// every request from a node that does not stamp it, is foreground.
+pub const DFS_REQUEST_ORIGIN_METADATA_KEY: &str = "sinomo.dfs.request.origin";
+const DFS_REQUEST_ORIGIN_MAINTENANCE: &str = "maintenance";
+
+/// Who a DFS request was sent for, as its sender stamped it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DfsRequestOrigin {
+    /// A client, a served request, the browser or an operator. The receiver
+    /// asks its maintenance to give way to the request, as its message kind
+    /// decides.
+    #[default]
+    Foreground,
+    /// The sending node's maintenance, on its own behalf. The receiver admits
+    /// it on the same scope and lanes, and never asks its own maintenance to
+    /// give way to it.
+    Maintenance,
+}
+
+/// Stamps `origin` on `request`. A foreground request carries no key.
+pub fn with_dfs_request_origin(
+    request: ObjectRpcRequest,
+    origin: DfsRequestOrigin,
+) -> ObjectRpcRequest {
+    match origin {
+        DfsRequestOrigin::Foreground => request,
+        DfsRequestOrigin::Maintenance => request.with_metadata(
+            DFS_REQUEST_ORIGIN_METADATA_KEY,
+            DFS_REQUEST_ORIGIN_MAINTENANCE,
+        ),
+    }
+}
+
+/// The origin `request` carries. A missing or unknown value is foreground.
+pub fn dfs_request_origin(request: &ObjectRpcRequest) -> DfsRequestOrigin {
+    match request
+        .metadata
+        .get(DFS_REQUEST_ORIGIN_METADATA_KEY)
+        .map(String::as_str)
+    {
+        Some(DFS_REQUEST_ORIGIN_MAINTENANCE) => DfsRequestOrigin::Maintenance,
+        _ => DfsRequestOrigin::Foreground,
+    }
+}
+
 fn prepare_dfs_message_request(
     mut request: ObjectRpcRequest,
     command: &DfsMessageCommand,
@@ -900,6 +948,7 @@ mod tests {
         let file_system_id = fs_id("scope-namespace-fs");
         let command = message_command(DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
             storage_revision: None,
+            coordinator_shard: None,
             request_id: "scope-rename".to_string(),
             file_system_id: file_system_id.clone(),
             requesting_node_id: node_id("scope-source"),
@@ -928,6 +977,7 @@ mod tests {
         let mkdir_all = |authority_shards| {
             message_command(DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: "scope-mkdir-all".into(),
                 file_system_id: file_system_id.clone(),
                 requesting_node_id: node_id("scope-source"),
@@ -960,6 +1010,7 @@ mod tests {
         let empty_lookup =
             message_command(DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: "scope-empty-lookup".to_string(),
                 file_system_id: fs_id("scope-empty-fs"),
                 requesting_node_id: node_id("scope-source"),
@@ -981,6 +1032,7 @@ mod tests {
         let namespace_command = |authority_shards| {
             message_command(DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: "scope-stamped-mkdir".to_string(),
                 file_system_id: file_system_id.clone(),
                 requesting_node_id: node_id("scope-source"),
@@ -1003,6 +1055,7 @@ mod tests {
         let lookup_command = |authority_shards| {
             message_command(DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: "scope-stamped-lookup".to_string(),
                 file_system_id: file_system_id.clone(),
                 requesting_node_id: node_id("scope-source"),
@@ -1032,6 +1085,7 @@ mod tests {
         let poll_command = |authority_shards| {
             message_command(DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                 storage_revision: None,
+                coordinator_shard: None,
                 request_id: "scope-stamped-namespace-poll".to_string(),
                 file_system_id: file_system_id.clone(),
                 requesting_node_id: node_id("scope-source"),
@@ -1109,6 +1163,7 @@ mod tests {
                 let canonical_mutation =
                     message_command(DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
                         storage_revision: None,
+                        coordinator_shard: None,
                         request_id: "scope-canonical-mutation".into(),
                         file_system_id: file_system_id.clone(),
                         requesting_node_id: node_id("scope-source"),
