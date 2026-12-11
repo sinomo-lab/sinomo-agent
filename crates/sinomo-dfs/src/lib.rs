@@ -888,7 +888,8 @@ pub use routes::{
     DFS_INSPECTION_ROUTE, DFS_MESSAGE_DATA_PLANE_ROUTES, DFS_METADATA_JOURNAL_BATCH_ROUTE,
     DFS_METADATA_SNAPSHOT_INSTALL_ROUTE, DFS_METADATA_TAKEOVER_CORROBORATION_ROUTE,
     DFS_OBJECT_RPC_ROUTES, DFS_RPC_CATEGORY, DFS_SMOKE_ROUTE,
-    DFS_STATUS_ROUTE, DfsMessageExecutionScope, decode_dfs_inspection_rpc_response,
+    DFS_STATUS_ROUTE, DfsMessageExecutionScope, DfsRequestOrigin,
+    decode_dfs_inspection_rpc_response,
     decode_dfs_message_rpc_request, decode_dfs_message_rpc_response,
     decode_dfs_metadata_journal_batch_rpc_response,
     decode_dfs_metadata_snapshot_install_rpc_response, decode_dfs_smoke_rpc_response,
@@ -900,7 +901,7 @@ pub use routes::{
     dfs_metadata_snapshot_install_execution_scope, dfs_metadata_snapshot_install_rpc_call,
     dfs_metadata_snapshot_install_rpc_request, dfs_route_is_message_data_plane,
     dfs_routed_message_rpc_request, dfs_smoke_rpc_request, dfs_status_rpc_request,
-    with_dfs_request_budget,
+    with_dfs_request_budget, with_dfs_request_origin,
 };
 pub(crate) use routes::build_dfs_routed_message;
 pub(crate) use service_content::object_content_identity;

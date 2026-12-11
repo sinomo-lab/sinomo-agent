@@ -8,6 +8,7 @@ pub(super) async fn prepare_stage_answer(
     data_dir: &SinomoDataDir,
     peer: &DaemonDfsMessagePeerSnapshot,
     command: &DfsMessageCommand,
+    preempt_maintenance: bool,
     preflight: Option<&DaemonDfsMetadataAuthorityPreflight>,
     data_owner: Arc<DaemonDataOwnerLock>,
     runtime: &tokio::runtime::Handle,
@@ -52,7 +53,7 @@ pub(super) async fn prepare_stage_answer(
         shard_id: key.shard_id.clone(),
     };
     let scheduler = daemon_dfs_mutation_scheduler(data_dir)?;
-    let admission = admit_daemon_dfs_peer_answer(&scheduler, &scope, true).await?;
+    let admission = admit_daemon_dfs_peer_answer(&scheduler, &scope, preempt_maintenance).await?;
     let data_dir = data_dir.clone();
     let peer = peer.clone();
     let stage = stage.clone();

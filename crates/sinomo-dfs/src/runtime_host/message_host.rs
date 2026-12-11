@@ -901,11 +901,17 @@ pub(crate) async fn admit_daemon_dfs_foreground_message(
 
 pub(super) fn daemon_dfs_message_preempts_maintenance(
     message: &sinomo_dfs::DfsNetworkMessage,
+    origin: sinomo_dfs::DfsRequestOrigin,
 ) -> bool {
-    // Placement polls and detached post-commit notifications must not cancel
-    // the repairs they are waiting for. CommitVersion is sent only after the
-    // write's commit boundary; no foreground durability barrier awaits it.
-    // Scope, admission and all live authority/content checks remain unchanged.
+    // What another node's maintenance sends on its own behalf never asks this
+    // node's maintenance to give way. Placement polls and detached
+    // post-commit notifications must not cancel the repairs they are waiting
+    // for. CommitVersion is sent only after the write's commit boundary; no
+    // foreground durability barrier awaits it. Scope, admission and all live
+    // authority/content checks remain unchanged.
+    if origin == sinomo_dfs::DfsRequestOrigin::Maintenance {
+        return false;
+    }
     match message {
         sinomo_dfs::DfsNetworkMessage::CommitVersion(_) => false,
         sinomo_dfs::DfsNetworkMessage::RepairReplica(command) => !command.background_repair,
@@ -4843,6 +4849,7 @@ pub(crate) async fn handle_daemon_dfs_message_async(
         traceparent,
         u64::try_from(encoded_value_bytes).ok(),
         None,
+        sinomo_dfs::DfsRequestOrigin::Foreground,
         runtime,
     )
     .await
@@ -5066,11 +5073,13 @@ fn reject_daemon_dfs_incomplete_genesis_before_effects(
 
 /// Prepare only the existing strict resident owners, before the request owns
 /// content or a mutation lane. Storage replay cannot logically finish genesis.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_daemon_dfs_genesis_ingress(
     data_dir: &SinomoDataDir,
     cluster_paths: &ClusterPaths,
     peer_snapshot: &DaemonDfsMessagePeerSnapshot,
     command: &DfsMessageCommand,
+    origin: sinomo_dfs::DfsRequestOrigin,
     preflight: Option<&DaemonDfsMetadataAuthorityPreflight>,
     runtime: &tokio::runtime::Handle,
     data_owner: &Arc<DaemonDataOwnerLock>,
@@ -5134,9 +5143,10 @@ async fn prepare_daemon_dfs_genesis_ingress(
                 message: error.to_string(),
             }
         })?;
-        let admission = admit_daemon_dfs_foreground_message(
+        let admission = admit_daemon_dfs_message(
             &scheduler,
             &DfsMessageExecutionScope::GlobalExclusive,
+            origin != sinomo_dfs::DfsRequestOrigin::Maintenance,
         )
         .await
         .map_err(|error| sinomo_dfs::DfsError::Metadata {
@@ -5205,7 +5215,7 @@ async fn prepare_daemon_dfs_genesis_ingress(
             }
             // No root-cache mutex, shard lease or mutation admission survives
             // this existing async owner wait. Caller cancellation stops waiting.
-            if daemon_dfs_message_preempts_maintenance(&command.routed_message.message) {
+            if daemon_dfs_message_preempts_maintenance(&command.routed_message.message, origin) {
                 let scheduler = daemon_dfs_mutation_scheduler(data_dir).map_err(|error| {
                     sinomo_dfs::DfsError::Metadata {
                         message: error.to_string(),
@@ -5275,6 +5285,7 @@ fn hear_daemon_dfs_primary_verification_hint(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_daemon_dfs_message_with_encoded_size_async(
     paths: &DaemonPaths,
     command: DfsMessageCommand,
@@ -5282,6 +5293,7 @@ pub(crate) async fn handle_daemon_dfs_message_with_encoded_size_async(
     traceparent: Option<String>,
     encoded_value_bytes: Option<u64>,
     budget: Option<Duration>,
+    origin: sinomo_dfs::DfsRequestOrigin,
     runtime: &tokio::runtime::Handle,
 ) -> Result<DfsDataPlaneResponse, DaemonError> {
     // The requester's budget is measured from here, and this future's drop is
@@ -5307,6 +5319,7 @@ pub(crate) async fn handle_daemon_dfs_message_with_encoded_size_async(
             traceparent,
             encoded_value_bytes,
             &served,
+            origin,
             runtime,
         ))
         .await
@@ -5585,6 +5598,7 @@ async fn served_write_continuation(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_served_daemon_dfs_message(
     paths: &DaemonPaths,
     mut command: DfsMessageCommand,
@@ -5592,6 +5606,7 @@ async fn handle_served_daemon_dfs_message(
     traceparent: Option<String>,
     encoded_value_bytes: Option<u64>,
     served: &sinomo_dfs::DfsServedRequestScope,
+    origin: sinomo_dfs::DfsRequestOrigin,
     runtime: &tokio::runtime::Handle,
 ) -> Result<DfsDataPlaneResponse, DaemonError> {
     let data_owner_lock = require_daemon_dfs_data_owner_lock(paths)?;
@@ -5738,7 +5753,7 @@ async fn handle_served_daemon_dfs_message(
     let mut authority_refresh_retries = 0;
     loop {
         match prepare_daemon_dfs_genesis_ingress(
-            &data_dir, &cluster_paths, &peer_snapshot, &command,
+            &data_dir, &cluster_paths, &peer_snapshot, &command, origin,
             metadata_authority_preflight.as_ref(), runtime, &data_owner_lock,
         ).await {
             Ok(()) => break,
@@ -5866,6 +5881,7 @@ async fn handle_served_daemon_dfs_message(
             &data_dir,
             &peer_snapshot,
             &command,
+            origin != sinomo_dfs::DfsRequestOrigin::Maintenance,
             metadata_authority_preflight.as_ref(),
             Arc::clone(&data_owner_lock),
             runtime,
@@ -5984,7 +6000,7 @@ async fn handle_served_daemon_dfs_message(
         let admission_started = Instant::now();
         let scheduler_started = admission_trace.start();
         let preempt_maintenance =
-            daemon_dfs_message_preempts_maintenance(&command.routed_message.message);
+            daemon_dfs_message_preempts_maintenance(&command.routed_message.message, origin);
         let multi_shard_lanes = if uses_content_read_lane
             || exact_service_lane_candidate
             || stage_admission.is_some()
@@ -6693,6 +6709,7 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
         let ingress_owner = require_daemon_dfs_data_owner_lock(paths)?;
         runtime.block_on(prepare_daemon_dfs_genesis_ingress(
             &data_dir, &cluster_paths, &peer_snapshot, &command,
+            sinomo_dfs::DfsRequestOrigin::Foreground,
             metadata_authority_preflight.as_ref(), runtime, &ingress_owner,
         )).map_err(DaemonDfsAuthorityPreExecutionError::into_dfs_error)?;
     }

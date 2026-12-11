@@ -333,6 +333,9 @@ async fn run_placement_page_without_admission(
         storage_generation,
     };
     let mut caller = open_dfs_runtime_service(data, Some(runtime))?;
+    // The page is maintenance's own and holds no admission: its reads and
+    // its reconciliation ask no node's maintenance to give way.
+    caller.set_transport_request_origin(crate::DfsRequestOrigin::Maintenance);
     let pending = crate::repair_executor::repair_executor_work(&data.root()).need_count;
     let page = caller
         .run_placement_page_with_pending_repairs(budget, pending, &shards, Some(&planning))
@@ -1409,6 +1412,12 @@ impl DaemonDfsMaintenanceServiceReturn<'_> {
         // A foreground generation belongs to this maintenance turn. Never
         // leave its already-triggered cancellation source on the reused lane.
         retained.lane.service.set_cancellation(self.previous_cancellation.take());
+        // The lane serves foreground requests next, whichever pass of this
+        // turn ended early.
+        retained
+            .lane
+            .service
+            .set_transport_request_origin(crate::DfsRequestOrigin::Foreground);
         // This consumes the lane only at the existing checked handback. A
         // changed owner, storage generation or freeze still refuses reuse.
         restore_daemon_dfs_message_mutation_service_after_maintenance(

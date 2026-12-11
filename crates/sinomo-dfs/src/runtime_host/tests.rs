@@ -1981,7 +1981,10 @@ fn placement_and_promotions_wait_for_repairs_but_user_requests_still_preempt() {
         for background_message in [&message, &promotion] {
             let held = scheduler.admit(&scope).await.unwrap();
             let priority =
-                super::message_host::daemon_dfs_message_preempts_maintenance(background_message);
+                super::message_host::daemon_dfs_message_preempts_maintenance(
+                    background_message,
+                    sinomo_dfs::DfsRequestOrigin::Foreground,
+                );
             assert!(!priority);
             let mut background = Box::pin(admit_daemon_dfs_message(&scheduler, &scope, priority));
             assert!(
@@ -2007,7 +2010,10 @@ fn placement_and_promotions_wait_for_repairs_but_user_requests_still_preempt() {
         command.operation = sinomo_dfs::DfsNamespaceOperation::MkdirAll {
             path: "/foreground".into(),
         };
-        let priority = super::message_host::daemon_dfs_message_preempts_maintenance(&message);
+        let priority = super::message_host::daemon_dfs_message_preempts_maintenance(
+            &message,
+            sinomo_dfs::DfsRequestOrigin::Foreground,
+        );
         assert!(priority);
         let held = scheduler.admit(&scope).await.unwrap();
         let mut foreground = Box::pin(admit_daemon_dfs_message(&scheduler, &scope, priority));
@@ -2085,6 +2091,7 @@ fn background_repair_admission_waits_while_explicit_foreground_repairs_preempt()
             let held = scheduler.admit(&scope).await.unwrap();
             let priority = super::message_host::daemon_dfs_message_preempts_maintenance(
                 &command.routed_message.message,
+                sinomo_dfs::DfsRequestOrigin::Foreground,
             );
             assert_eq!(priority, preempts, "incorrect priority for {label} repair");
             let mut admission = Box::pin(admit_daemon_dfs_message(&scheduler, &scope, priority));
@@ -2107,6 +2114,92 @@ fn background_repair_admission_waits_while_explicit_foreground_repairs_preempt()
             );
         }
     });
+}
+
+/// A subtree read that a node's maintenance sends on its own behalf (a
+/// placement page) carries the maintenance origin in its request metadata:
+/// the receiver answers it without asking its own maintenance to give way.
+/// The same read without the origin, as a history or browser caller or an
+/// older node sends it, still does.
+#[test]
+fn maintenance_origin_subtree_read_does_not_make_maintenance_yield() {
+    let (native, nodes) =
+        crate::test_support::DfsTestRuntime::start_cluster("maintenance-origin-subtree-read", 1)
+            .unwrap();
+    let local = nodes[0].clone();
+    let root = native.root_shard().unwrap();
+    assert_eq!(root.primary_node_id, local);
+    let data_dir = native.data_dir(&local).clone();
+    let scheduler = daemon_dfs_mutation_scheduler(&data_dir).unwrap();
+    let mut client = native.client(&local).unwrap();
+    for (label, origin, yields) in [
+        ("maintenance", Some("maintenance"), false),
+        ("foreground", None, true),
+    ] {
+        let request_id = client.next_request_id();
+        let query = sinomo_dfs::DfsMetadataShardQuery {
+            file_system_id: root.file_system_id.clone(),
+            shard_id: sinomo_dfs::DfsMetadataShardId::new(root.shard_id.clone()),
+            epoch: root.epoch,
+            selection: sinomo_dfs::DfsMetadataSelection::SubtreeObjectPageV1 {
+                path: "/".into(),
+                after: None,
+                limit: 8,
+            },
+        };
+        let (namespace, _pending) = client
+            .prepare_routed_namespace_request(
+                &request_id,
+                root.file_system_id.clone(),
+                &local,
+                DfsNamespaceOperation::MetadataQuery { query },
+                false,
+                false,
+            )
+            .unwrap();
+        let routed =
+            client.next_dfs_routed_message(&local, DfsNetworkMessage::NamespaceRequest(namespace));
+        let command = sinomo_dfs::DfsMessageCommand {
+            request_id: format!("dfs_message_{}", routed.frame_id),
+            routed_message: routed,
+        };
+        let mut request = sinomo_dfs::dfs_message_rpc_request(&command).unwrap();
+        if let Some(origin) = origin {
+            request = request.with_metadata("sinomo.dfs.request.origin", origin);
+        }
+        let interest = scheduler.begin_maintenance_interest();
+        let response = native
+            .rpc_request(
+                &local,
+                &local,
+                request,
+                sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+            )
+            .unwrap();
+        let requested = interest.is_requested();
+        drop(interest);
+        let response = sinomo_dfs::decode_dfs_message_rpc_response(&response).unwrap();
+        assert!(
+            response.outbound_messages.iter().any(|message| matches!(
+                &message.message,
+                DfsNetworkMessage::NamespaceResponse(response)
+                    if response.result == sinomo_dfs::DfsNamespaceResult::Applied
+                        && matches!(
+                            response.posix_coordination_result,
+                            Some(sinomo_dfs::DfsPosixCoordinationResult::MetadataQuery(_))
+                        )
+            )),
+            "{label} subtree read was not answered: {response:?}"
+        );
+        assert_eq!(
+            requested,
+            yields,
+            "a {label} subtree read must{} make maintenance yield",
+            if yields { "" } else { " not" }
+        );
+    }
+    drop(client);
+    native.close().unwrap();
 }
 
 struct OwnedBackgroundRepairTestReader {
@@ -2607,7 +2700,10 @@ fn background_repair_dispatch_releases_source_for_reciprocal_routine_admission()
             .is_err()
         );
         assert!(
-            super::message_host::daemon_dfs_message_preempts_maintenance(&message.message),
+            super::message_host::daemon_dfs_message_preempts_maintenance(
+                &message.message,
+                sinomo_dfs::DfsRequestOrigin::Foreground,
+            ),
             "ordinary unsolicited repair replies retain foreground classification"
         );
         let admission = sink_runtime.block_on(async {

@@ -1255,6 +1255,7 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
         authenticated_source_node_id: NodeId,
         command: sinomo_dfs::DfsMetadataJournalBatchCommand,
         context: Option<sinomo_dfs::DfsMetadataReplicaShardContext>,
+        origin: sinomo_dfs::DfsRequestOrigin,
     ) -> DfsDataPlaneHostFuture<'a, sinomo_dfs::DfsMetadataJournalBatchResponse> {
         let data_owner = self.require_data_owner();
         let validation = self.validate_data_dir(data_dir.as_ref());
@@ -1320,14 +1321,16 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
             let may_have_deferred_materialization =
                 command.durable_replication.is_some() || command.authority_probe.is_some();
             // Asynchronous publication must not cancel the maintenance which
-            // authored it. It queues through the same exact-shard admission
+            // authored it, nor must a batch the sender's maintenance sent on
+            // its own behalf. It queues through the same exact-shard admission
             // and validation. Synchronous durability/handoff catch-up and
             // foreground durability and authority commands retain preemption.
-            let preempt_maintenance = !dfs_metadata_replication_can_wait_for_maintenance(
-                &command,
-                &authenticated_source_node_id,
-                &context.local_node_id,
-            );
+            let preempt_maintenance = origin != sinomo_dfs::DfsRequestOrigin::Maintenance
+                && !dfs_metadata_replication_can_wait_for_maintenance(
+                    &command,
+                    &authenticated_source_node_id,
+                    &context.local_node_id,
+                );
             let rejection_request_id = command.request_id.clone();
             let rejection_shard_id = command.batch.shard_id.clone();
             let rejection_next_after_sequence = command.batch.next_after_sequence;
@@ -1543,6 +1546,7 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
         mut command: sinomo_dfs::DfsMetadataSnapshotInstallCommand,
         context: Option<sinomo_dfs::DfsMetadataReplicaShardContext>,
         body: sinomo_core::network::ObjectRpcIncomingBody,
+        origin: sinomo_dfs::DfsRequestOrigin,
     ) -> DfsDataPlaneHostFuture<'a, sinomo_dfs::DfsMetadataSnapshotInstallResponse> {
         let data_owner = self.require_data_owner();
         let validation = self.validate_data_dir(data_dir.as_ref());
@@ -1611,7 +1615,7 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                 data_dir,
                 admitted_context,
                 &runtime,
-                true,
+                origin != sinomo_dfs::DfsRequestOrigin::Maintenance,
                 false,
                 (&rejection_request_id, "metadata-snapshot-install"),
                 move |shard, context| {
@@ -1652,6 +1656,7 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
         traceparent: Option<String>,
         encoded_value_bytes: Option<u64>,
         budget: Option<Duration>,
+        origin: sinomo_dfs::DfsRequestOrigin,
     ) -> DfsDataPlaneHostFuture<'a, DfsDataPlaneResponse> {
         let data_owner = self.require_data_owner();
         let paths = self.paths.clone();
@@ -1716,6 +1721,7 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                         source_node_id.clone(),
                         batch,
                         Some(context),
+                        origin,
                     )
                     .await?;
                 return Ok(DfsDataPlaneResponse::value(DfsMessageResponse {
@@ -1736,6 +1742,7 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                 traceparent,
                 encoded_value_bytes,
                 budget,
+                origin,
                 &runtime,
             )
             .await
@@ -2052,6 +2059,7 @@ impl DfsPeerTransport for DaemonDfsPeerTransport {
                     // The caller's own remaining budget; the timeout below is
                     // that caller leaving, which drops this served future.
                     options.overall_timeout,
+                    options.origin,
                 );
                 let reply = match options.overall_timeout {
                     Some(timeout) => tokio::time::timeout(timeout, call).await.map_err(|e| {

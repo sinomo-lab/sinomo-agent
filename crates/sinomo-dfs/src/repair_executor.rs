@@ -997,7 +997,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             primaries.retain(|shard, _| !closed.contains(shard));
             *lock(&executor(data_root).storage_closed_primaries) = closed;
         }
-        self.run_repair_executor_pass_with(data_root, primaries, exclusions, limit, admitted)
+        // Only maintenance runs the executor: every send of a pass, sent now
+        // or detached until its admission ends, is maintenance's own.
+        let origin = self.set_transport_request_origin(crate::DfsRequestOrigin::Maintenance);
+        let report =
+            self.run_repair_executor_pass_with(data_root, primaries, exclusions, limit, admitted);
+        self.set_transport_request_origin(origin);
+        report
     }
 
     fn run_repair_executor_pass_with(

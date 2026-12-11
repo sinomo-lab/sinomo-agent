@@ -1048,13 +1048,15 @@ pub trait DfsDataPlaneHost: Send + Sync {
     /// Persist an already-authorized replica journal command through the
     /// process-resident exact shard backend. The service boundary supplies the
     /// committed authority context so the host must not repeat a remote KV
-    /// refresh while holding replica ingress.
+    /// refresh while holding replica ingress. `origin` is who the request
+    /// carried that it was sent for.
     fn apply_metadata_journal_batch<'a>(
         &'a self,
         data_dir: Arc<SinomoDataDir>,
         authenticated_source_node_id: NodeId,
         command: DfsMetadataJournalBatchCommand,
         context: Option<DfsMetadataReplicaShardContext>,
+        origin: crate::DfsRequestOrigin,
     ) -> DfsDataPlaneHostFuture<'a, DfsMetadataJournalBatchResponse>;
 
     /// Install an already-authorized replica snapshot through the same
@@ -1066,6 +1068,7 @@ pub trait DfsDataPlaneHost: Send + Sync {
         command: DfsMetadataSnapshotInstallCommand,
         context: Option<DfsMetadataReplicaShardContext>,
         body: ObjectRpcIncomingBody,
+        origin: crate::DfsRequestOrigin,
     ) -> DfsDataPlaneHostFuture<'a, DfsMetadataSnapshotInstallResponse>;
 
     /// Process one authenticated routed DFS message through the host's
@@ -1078,7 +1081,9 @@ pub trait DfsDataPlaneHost: Send + Sync {
     /// `budget` is the requester's remaining budget as its request carried it,
     /// measured from arrival; `None` means the requester set none. Dropping
     /// the returned future is the requester's departure: both end the waits
-    /// of the served request.
+    /// of the served request. `origin` is who the request carried that it was
+    /// sent for: the host asks its maintenance to give way only to foreground
+    /// requests.
     fn handle_message<'a>(
         &'a self,
         command: DfsMessageCommand,
@@ -1086,6 +1091,7 @@ pub trait DfsDataPlaneHost: Send + Sync {
         traceparent: Option<String>,
         encoded_value_bytes: Option<u64>,
         budget: Option<std::time::Duration>,
+        origin: crate::DfsRequestOrigin,
     ) -> DfsDataPlaneHostFuture<'a, DfsDataPlaneResponse>;
 }
 
@@ -1294,6 +1300,7 @@ impl Service for DfsService {
                                 authenticated_source_node_id,
                                 command,
                                 context,
+                                crate::routes::dfs_request_origin(&request),
                             )
                             .await
                             .map_err(service_error)?;
@@ -1379,6 +1386,7 @@ impl Service for DfsService {
                                 command,
                                 context,
                                 body,
+                                crate::routes::dfs_request_origin(&request),
                             )
                             .await
                             .map_err(service_error)?;
@@ -1459,6 +1467,7 @@ impl Service for DfsDataPlaneService {
                         authenticated_dfs_cluster_source_node_id(&ctx, route)?;
                     let traceparent = request.traceparent().map(ToString::to_string);
                     let budget = crate::routes::dfs_request_budget(&request);
+                    let origin = crate::routes::dfs_request_origin(&request);
                     let encoded_value_bytes = ctx.request_value_encoded_bytes(&request);
                     let (command, attachment) = if !ctx.has_request_attachment() {
                         (
@@ -1535,6 +1544,7 @@ impl Service for DfsDataPlaneService {
                             traceparent,
                             encoded_value_bytes,
                             budget,
+                            origin,
                         )
                         .await
                         .map_err(service_error)?;
