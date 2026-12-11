@@ -797,6 +797,39 @@ pub(crate) fn repair_executor_pass_count(data_root: &Path) -> u64 {
     executor(data_root).passes.load(Ordering::SeqCst)
 }
 
+/// Test support: signalled when any executor publishes a pass.
+#[cfg(test)]
+static REPAIR_EXECUTOR_PASS_ENDED: (Mutex<()>, std::sync::Condvar) =
+    (Mutex::new(()), std::sync::Condvar::new());
+
+/// Test support: block until `condition` holds, checked now and after each
+/// pass the executor on `data_root` publishes, or `deadline` passes. Returns
+/// whether it holds.
+#[cfg(test)]
+pub(crate) fn wait_for_repair_executor_pass_until(
+    data_root: &Path,
+    deadline: std::time::Instant,
+    mut condition: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        let passes = repair_executor_pass_count(data_root);
+        if condition() {
+            return true;
+        }
+        let mut ended = lock(&REPAIR_EXECUTOR_PASS_ENDED.0);
+        while repair_executor_pass_count(data_root) == passes {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            ended = REPAIR_EXECUTOR_PASS_ENDED
+                .1
+                .wait_timeout(ended, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
 /// Reachability changed: release needs parked on targets that became
 /// reachable. The event is always recorded and counted. It wakes the
 /// executor when a need is parked; a pass running now that parks one, or
@@ -997,7 +1030,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             primaries.retain(|shard, _| !closed.contains(shard));
             *lock(&executor(data_root).storage_closed_primaries) = closed;
         }
-        self.run_repair_executor_pass_with(data_root, primaries, exclusions, limit, admitted)
+        // Only maintenance runs the executor: every send of a pass, sent now
+        // or detached until its admission ends, is maintenance's own.
+        let origin = self.set_transport_request_origin(crate::DfsRequestOrigin::Maintenance);
+        let report =
+            self.run_repair_executor_pass_with(data_root, primaries, exclusions, limit, admitted);
+        self.set_transport_request_origin(origin);
+        report
     }
 
     fn run_repair_executor_pass_with(
@@ -1082,6 +1121,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             let result = match self.dispatch_repair_need(&executor, candidate) {
                 Ok(result) => result,
+                // The permit's holder may wait for the admission this pass
+                // holds: the need waits for the permit's release instead, and
+                // the release's publication makes it due again.
+                Err(crate::DfsError::PlacementPermitBusy { .. }) => {
+                    DfsRepairDispatchResult::Outcome(DfsRepairAttemptOutcome::AwaitingAuthority)
+                }
                 Err(error) => {
                     // A failed dispatch is that attempt's outcome: it backs
                     // off; other needs of the pass still dispatch.
@@ -1148,17 +1193,34 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let has_more = scheduler.has_ready_work();
         let tracked = scheduler.tracked_count();
-        *lock(&executor.work) = DfsRepairExecutorWork {
-            due: has_more,
-            need_count: scheduler.need_count(),
-            tracked_need_count: scheduler.attempted_count(),
-            in_flight_count: scheduler.in_flight_count(),
-            backoff_count: scheduler.backoff_count(),
-            parked: scheduler.has_parked_needs(),
-            awaiting_authority: scheduler.has_awaiting_authority(),
-            next_due_unix_nanos: scheduler.next_due(),
-        };
+        let need_count = scheduler.need_count();
+        let previous_need_count = std::mem::replace(
+            &mut *lock(&executor.work),
+            DfsRepairExecutorWork {
+                due: has_more,
+                need_count,
+                tracked_need_count: scheduler.attempted_count(),
+                in_flight_count: scheduler.in_flight_count(),
+                backoff_count: scheduler.backoff_count(),
+                parked: scheduler.has_parked_needs(),
+                awaiting_authority: scheduler.has_awaiting_authority(),
+                next_due_unix_nanos: scheduler.next_due(),
+            },
+        )
+        .need_count;
         executor.passes.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            let _ended = lock(&REPAIR_EXECUTOR_PASS_ENDED.0);
+            REPAIR_EXECUTOR_PASS_ENDED.1.notify_all();
+        }
+        if previous_need_count > 0 && need_count == 0 {
+            // A placement job waiting on this node's repairs can advance
+            // now: its probe runs on this edge.
+            crate::runtime_host::request_daemon_dfs_maintenance_probe(
+                &sinomo_core::local::SinomoDataDir::new(data_root),
+            );
+        }
         if executor.rewake_for_edges(&scheduler, &edges) {
             raise_wake(data_root, "edge_during_pass");
         }

@@ -2246,7 +2246,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     pin_transfer_id,
                 )?;
                 let metadata_target = self.capture_metadata_quorum_sync_target(transfer_object)?;
-                self.sync_metadata_shard_to_quorum(&metadata_target, None)
+                self.sync_metadata_checkpoint_to_commit_rule(&metadata_target, None)
                     .map(drop)
                     .map_err(DfsPosixError::from)
             }

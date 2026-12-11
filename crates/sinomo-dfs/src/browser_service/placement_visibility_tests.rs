@@ -115,6 +115,21 @@ fn jobs_for(
         .collect()
 }
 
+/// Whether a withheld delta carried the commit whose revision is `revision`.
+/// One delta can carry several commits, such as an Apply and the maintenance
+/// it wakes, so its own revision can be a later one. Each operation of a
+/// commit has its own revision, and a commit's revision is that of its last
+/// operation.
+fn withheld_delta_carries_commit(
+    delta: &sinomo_core::kv::ClusterKvCommittedDelta,
+    revision: u64,
+) -> bool {
+    delta
+        .events
+        .iter()
+        .any(|event| event.revision.0 == revision)
+}
+
 #[test]
 fn placement_visibility_wait_releases_fifo_and_accepts_a_later_published_cut() {
     for supersede in [false, true] {
@@ -135,10 +150,7 @@ fn placement_visibility_wait_releases_fifo_and_accepts_a_later_published_cut() {
             )
             .unwrap();
         let pending = apply(&native, caller, request);
-        let revision = gap
-            .wait_dropped_delta(Duration::from_secs(5))
-            .unwrap()
-            .revision;
+        let withheld = gap.wait_dropped_delta(Duration::from_secs(5)).unwrap();
         // The existing gap detector sees a withheld observation when a later
         // real commit arrives. Preserve both native updates; never synthesize
         // a configuration view or a successful acknowledgement.
@@ -180,7 +192,11 @@ fn placement_visibility_wait_releases_fifo_and_accepts_a_later_published_cut() {
         gap.release();
         let result = native.runtime_handle().block_on(pending).unwrap().unwrap();
         result.require_published().unwrap();
-        assert_eq!(result.committed_revision, revision.0);
+        assert!(
+            withheld_delta_carries_commit(&withheld, result.committed_revision),
+            "the withheld delta carries the Apply's commit {}: {withheld:?}",
+            result.committed_revision
+        );
         assert_eq!(result.reconciliation.job_id, original_jobs[0].job_id);
         assert_eq!(
             result.reconciliation.revision, 0,
@@ -226,10 +242,7 @@ fn placement_visibility_deadline_returns_the_committed_job_without_reapplying() 
         )
         .unwrap();
     let pending = apply(&native, caller, request);
-    let revision = gap
-        .wait_dropped_delta(Duration::from_secs(5))
-        .unwrap()
-        .revision;
+    let withheld = gap.wait_dropped_delta(Duration::from_secs(5)).unwrap();
     native_browser_policy(
         &crate::SharedDfsControlPlaneKvClient::new(native.configuration_publisher(&nodes[0])),
         "/documents/deadline-followup",
@@ -242,7 +255,12 @@ fn placement_visibility_deadline_returns_the_committed_job_without_reapplying() 
         result.visibility,
         crate::DfsPlacementConfigurationVisibility::Pending { .. }
     ));
-    assert_eq!(result.committed_revision, revision.0);
+    assert!(
+        withheld_delta_carries_commit(&withheld, result.committed_revision),
+        "the withheld delta carries the Apply's commit {}: {withheld:?}",
+        result.committed_revision
+    );
+    let revision = sinomo_core::kv::KvRevision(result.committed_revision);
     let error = result.require_published().unwrap_err();
     assert!(error.contains(&result.reconciliation.job_id));
     assert!(!error.contains(crate::DFS_PLACEMENT_APPLY_REJECTED_PREFIX));

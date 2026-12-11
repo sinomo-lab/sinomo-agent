@@ -170,6 +170,17 @@ pub enum DfsError {
     /// boundary.
     #[error("path {path} is moving between metadata shards; retry the operation")]
     Busy { path: String },
+    /// Another live holder has the placement job's permit, such as a
+    /// placement request that waits for the admission this caller holds.
+    /// The caller hands back whatever it holds and runs again on the
+    /// publication that shows the permit released.
+    #[error(
+        "placement reconciliation job {job_id} is busy behind an active metadata mutation permit; automatic expiry is unsafe without metadata fencing; restart the owning daemon for guarded recovery, while a permanently removed node requires operator intervention after member revocation"
+    )]
+    PlacementPermitBusy {
+        file_system_id: DfsFileSystemId,
+        job_id: String,
+    },
     /// The shard's storage is closed for preparation or conversion. It
     /// refused the request before any effect; the caller tries again later.
     #[error("metadata shard storage is {cause}; retry the operation: {detail}")]

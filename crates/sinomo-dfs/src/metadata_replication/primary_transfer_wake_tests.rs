@@ -1,8 +1,5 @@
 use super::*;
-use crate::default_reconciliation::{
-    DefaultDfsReconciliationProjection, DefaultDfsReconciliationRuntime,
-};
-use sinomo_core::kv::{KvRevision, encode_kv_value};
+use crate::default_reconciliation::DefaultDfsReconciliationRuntime;
 
 fn native_checkpoint_fixture(
     name: &str,
@@ -77,18 +74,14 @@ fn native_checkpoint_fixture(
         None,
     )
     .unwrap();
-    let inputs = vec![(
-        metadata_shard_key(&shard.file_system_id, &shard.shard_id),
-        encode_kv_value(&shard).unwrap(),
-    )];
-    reactor
-        .projection_sender()
-        .send_replace(DefaultDfsReconciliationProjection {
-            revision: Some(KvRevision(1)),
-            inputs: inputs.clone(),
-            placement_authority_permit: None,
-        });
+    // This reactor shares the data root's transfer-selection state with the
+    // node's own reconciliation owner, and both apply every committed KV delta
+    // to their projection. Keep it on the committed projection it read: a
+    // hand-made one differs from the owner's inputs, so any later commit, even
+    // one outside those inputs, advances its revision and clears the
+    // registered dependency as a changed selection.
     let initial = reactor.pending_work().unwrap();
+    let inputs = initial.inputs.clone();
     reactor.complete_prior_process_recovery(&initial);
     reactor.complete_default_reconciliation(&initial);
     let selection =

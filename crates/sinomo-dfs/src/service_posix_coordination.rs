@@ -261,7 +261,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 let metadata_target = self
                     .capture_metadata_quorum_sync_target(object)
                     .map_err(DfsPosixError::from)?;
-                self.sync_metadata_shard_to_quorum(&metadata_target, None)
+                self.sync_metadata_checkpoint_to_commit_rule(&metadata_target, None)
                     .map_err(DfsPosixError::from)?;
                 Ok(Some(DfsPosixCoordinationResult::ObjectFamilyAdoption {
                     object_id: object.object_id.clone(),
@@ -395,7 +395,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 let metadata_target = self
                     .capture_metadata_quorum_sync_target(&transfer_object)
                     .map_err(DfsPosixError::from)?;
-                self.sync_metadata_shard_to_quorum(&metadata_target, None)
+                self.sync_metadata_checkpoint_to_commit_rule(&metadata_target, None)
                     .map_err(DfsPosixError::from)?;
                 Ok(Some(
                     DfsPosixCoordinationResult::ObjectFamilyAdoptionFinalized {
@@ -448,7 +448,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 let metadata_target = self
                     .capture_metadata_quorum_sync_target(object)
                     .map_err(DfsPosixError::from)?;
-                self.sync_metadata_shard_to_quorum(&metadata_target, None)
+                self.sync_metadata_checkpoint_to_commit_rule(&metadata_target, None)
                     .map_err(DfsPosixError::from)?;
                 Ok(Some(DfsPosixCoordinationResult::AdvisoryLockMigration {
                     object_id: object.object_id.clone(),

@@ -18,9 +18,20 @@ pub const DFS_MOUNTED_MUTATION_RPC_CATEGORY: &str = "daemon";
 pub const DFS_MOUNTED_MUTATION_HANDOFF_MAX_PAYLOAD_BYTES: usize =
     crate::MOUNTED_SIFS_MUTATION_OUTBOX_MAX_STATE_BYTES;
 use sinomo_core::local::SinomoDataDir;
-use std::time::Duration;
 
-pub const MOUNTED_SIFS_MUTATION_REPROBE_INTERVAL: Duration = Duration::from_secs(5);
+/// Announced when the outbox holds entries that only an operator's repair
+/// unblocks, and again whenever their number changes.
+pub const DFS_MOUNTED_MUTATION_REPAIR_NEEDED_EVENT_KIND: &str =
+    "dfs.mounted_mutation.repair_needed";
+pub const DFS_MOUNTED_MUTATION_EVENT_SCHEMA_ID: &str = "sinomo.dfs.mounted-mutation";
+pub const DFS_MOUNTED_MUTATION_EVENT_SCHEMA_VERSION: &str = "1.0.0";
+
+/// The payload of a repair-needed event: how many outbox entries await an
+/// operator's repair (a malformed entry, or a lease missing or unprovable).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
+pub struct DfsMountedMutationRepairNeeded {
+    pub awaiting_repair: usize,
+}
 
 /// One transition in the mounted-mutation durable handoff protocol.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
@@ -447,11 +458,15 @@ pub fn mounted_sifs_mutation_startup_committed_work(
 }
 
 /// Project the bounded outbox into the common reactive-maintenance model.
+/// Blocked markers name the leases they wait on. Entries only an operator's
+/// repair unblocks are counted, for the operator, and never probed again: the
+/// repair is their event. A scan that stopped at its bound after making
+/// progress continues at once.
 pub fn mounted_sifs_mutation_pending_maintenance_work(
     data_dir: &SinomoDataDir,
     now_unix_nanos: u64,
 ) -> Result<DfsPendingMaintenanceWork, DfsError> {
-    let status = MountedSifsMutationOutboxStore::new(data_dir)?.status()?;
+    let (status, waits) = MountedSifsMutationOutboxStore::new(data_dir)?.status_with_waits()?;
     let overflow_count = status
         .pending_marker_count
         .saturating_sub(MOUNTED_SIFS_MUTATION_OUTBOX_MAX_PENDING_MARKERS)
@@ -462,13 +477,9 @@ pub fn mounted_sifs_mutation_pending_maintenance_work(
         .saturating_add(status.unproven_session_marker_count)
         .saturating_add(status.malformed_marker_count)
         .saturating_add(overflow_count);
-    let next_mounted_mutation_reprobe_unix_nanos = (blocked_marker_count > 0).then(|| {
-        now_unix_nanos.saturating_add(
-            MOUNTED_SIFS_MUTATION_REPROBE_INTERVAL
-                .as_nanos()
-                .min(u128::from(u64::MAX)) as u64,
-        )
-    });
+    let next_mounted_mutation_reprobe_unix_nanos = (status.directory_scan_limit_exceeded
+        && waits.removed_entries > 0)
+        .then_some(now_unix_nanos);
     Ok(DfsPendingMaintenanceWork {
         mounted_mutation_live_count: status
             .live_marker_count
@@ -477,6 +488,8 @@ pub fn mounted_sifs_mutation_pending_maintenance_work(
         mounted_mutation_recoverable_full_count: status.full_recovery_marker_count,
         mounted_mutation_overflow_count: overflow_count,
         next_mounted_mutation_reprobe_unix_nanos,
+        mounted_mutation_blocking_leases: waits.leases.into_iter().collect(),
+        mounted_mutation_awaiting_repair_count: waits.awaiting_repair,
         deferred_work_count: blocked_marker_count,
         ..DfsPendingMaintenanceWork::default()
     })

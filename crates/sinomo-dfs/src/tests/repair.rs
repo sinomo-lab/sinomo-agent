@@ -2876,6 +2876,20 @@ fn assert_repair_hint_cannot_authorize_unknown_foreign_object(background_repair:
         .get_object(&current.object_id)
         .unwrap()
         .unwrap();
+    // The write's commit reaches the replicas by ordinary replication, which
+    // the primary's maintenance runs at once. Drive it to every replica
+    // before the receiver's prefix is read, so that prefix is settled.
+    {
+        let mut primary_service = runtime
+            .metadata_primary_service("/services/actual-repair-hint-source")
+            .unwrap();
+        let sync = primary_service
+            .capture_metadata_quorum_sync_target(&untrusted_hint)
+            .unwrap();
+        primary_service
+            .sync_metadata_shard_to_quorum(&sync, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
+            .unwrap();
+    }
     let unknown = DfsObjectId::generate();
     let version = DfsVersion::generate();
     untrusted_hint.object_id = unknown.clone();
@@ -4396,9 +4410,23 @@ pub(super) fn native_committed_stage_backlog(
     drop(writer);
     let mut placement = DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 2, 3).unwrap();
     placement.required_node_ids = nodes.clone();
-    runtime
+    let job = runtime
         .apply_placement_policy(&owner, &path, DfsPlacementScope::SelfOnly, placement)
         .unwrap();
+    // The write starts from the finished job, so the job's pages and repairs
+    // do not run under it and B's need stays the write's own.
+    let finished = runtime
+        .wait_placement_job_finished(
+            &runtime.root_shard().unwrap().primary_node_id,
+            &job,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(
+        finished.state,
+        crate::DfsPlacementReconciliationState::Completed,
+        "{finished:?}"
+    );
     // The node's repair executor sends nothing to B meanwhile.
     let background_guard = runtime.hold_repair_executor(&owner).unwrap();
     let captured = Arc::new(Mutex::new(

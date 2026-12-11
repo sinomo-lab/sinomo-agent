@@ -88,6 +88,52 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.recover_prepared_operations_pass(records, should_cancel)
     }
 
+    /// [`Self::recover_durable_namespace_prepares_pass`] as hydration runs it:
+    /// it leaves out the prepares of a shard this node is retiring from in a
+    /// pending membership handoff. The retiring primary is frozen and can no
+    /// longer commit them, and the handoff carries them in its frozen prefix
+    /// to the successor, whose epoch recovery decides them. A handoff collects
+    /// its acknowledgements across maintenance ticks, so the retiring primary
+    /// hydrates while it is frozen. The retained authority projection names
+    /// the pending handoff; reading it touches no shard storage.
+    pub(crate) fn recover_durable_namespace_prepares_pass_outside_pending_handoffs(
+        &mut self,
+        should_cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<DfsPreparedRecoveryPass, DfsError> {
+        let Some(backend) = self.metadata_backend.as_ref() else {
+            return Ok(DfsPreparedRecoveryPass {
+                completed: true,
+                first_unknown: None,
+            });
+        };
+        let listed = backend.list_prepared_operations()?;
+        let mut retiring = BTreeMap::<(DfsFileSystemId, DfsMetadataShardId), bool>::new();
+        let mut records = Vec::with_capacity(listed.len());
+        for record in listed {
+            let key = (
+                record.digest.file_system_id.clone(),
+                record.digest.shard_id.clone(),
+            );
+            let handing_off = match retiring.get(&key) {
+                Some(handing_off) => *handing_off,
+                None => {
+                    let handing_off = self
+                        .retained_metadata_replica_context(&key.0, &key.1)?
+                        .is_some_and(|context| {
+                            context.pending_membership_handoff.is_some()
+                                && context.shard.primary_node_id == self.node_id
+                        });
+                    retiring.insert(key, handing_off);
+                    handing_off
+                }
+            };
+            if !handing_off {
+                records.push(record);
+            }
+        }
+        self.recover_prepared_operations_pass(records, should_cancel)
+    }
+
     /// [`Self::recover_durable_namespace_prepares_pass`] over the durable
     /// prepares of the local copy of `shard_id` only.
     pub(crate) fn recover_durable_namespace_prepares_on_shard_pass(

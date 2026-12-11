@@ -7,7 +7,8 @@
 //! shard member. Ordinary sync cannot certify a partial participant set;
 //! unavailable members leave the barrier pending until its existing deadline.
 //! Membership handoff retains its exact joint-participant proof and separate
-//! configuration transition.
+//! configuration transition; it collects its acknowledgements across
+//! maintenance ticks instead of inside one barrier (see `handoff_acks`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -30,6 +31,8 @@ use crate::{
     service_state::PendingMetadataReplicationResponseKind, sifs_file_system_id,
 };
 
+pub(crate) mod handoff_acks;
+
 /// The bound tests put on their own durability waits. No request path uses a
 /// default: a sync is bounded in time only by its caller's budget.
 #[cfg(test)]
@@ -37,7 +40,7 @@ pub(crate) const DEFAULT_DFS_POSIX_SYNC_TIMEOUT: Duration = Duration::from_secs(
 
 const DFS_POSIX_SYNC_IDLE_WAIT: Duration = Duration::from_millis(10);
 /// Give every member of a healthy shard one normal round trip to answer before
-/// evaluating the joint participant proof for a membership handoff.
+/// the network's unreachable verdict can end a durability barrier.
 const DFS_POSIX_FULL_SHARD_ACK_GRACE: Duration = Duration::from_millis(250);
 /// Two canonical routed probes may run at once so one unavailable shard member
 /// cannot prevent every later reachable quorum member from being attempted.
@@ -703,15 +706,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(rebound)
     }
 
-    /// Complete every pending membership handoff for which this service is the
-    /// retiring primary.
+    /// Advance every pending membership handoff for which this service is the
+    /// retiring primary, and return how many completed.
     ///
     /// A quorum-side pending record does not by itself fence a partitioned
     /// retiring primary. This method refreshes that primary's control plane
     /// under its local publication guard, durably acknowledges the exact head
-    /// observed after all earlier commits, repairs and freshly probes a joint
-    /// quorum of the retiring and desired assignments, and only then activates
-    /// it.
+    /// observed after all earlier commits, repairs and probes the members of
+    /// the retiring and desired assignments, and activates the desired
+    /// assignment once the acknowledgements collected for that exact fence
+    /// form a joint quorum. It never waits for an acknowledgement: a handoff
+    /// still short of one completes on a later call, as its answers arrive.
+    /// `timeout` bounds only the fresh authority reads of the call.
     pub fn reconcile_pending_metadata_shard_membership_handoffs(
         &mut self,
         metadata_shards: &[DfsMetadataShardConfig],
@@ -721,19 +727,28 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             metadata_shards,
             timeout,
             &|| false,
+            None,
         )
         .map(|completed| completed.unwrap_or_default())
     }
 
+    /// See [`Self::reconcile_pending_metadata_shard_membership_handoffs`].
+    /// `node_data_dir` names the node whose maintenance an arriving
+    /// acknowledgement wakes; without it, the service's own node, if any.
     pub(crate) fn reconcile_pending_metadata_shard_membership_handoffs_until_cancelled(
         &mut self,
         metadata_shards: &[DfsMetadataShardConfig],
         timeout: Duration,
         should_cancel: &(dyn Fn() -> bool + Sync),
+        node_data_dir: Option<&sinomo_core::local::SinomoDataDir>,
     ) -> Result<Option<usize>, DfsError> {
         if should_cancel() {
             return Ok(None);
         }
+        let node_data_dir = node_data_dir
+            .or(self.stage_wake_data_dir.as_ref())
+            .or(self.node_data_dir.as_ref())
+            .cloned();
         // Activation does not mutate a different process or service handle's
         // local authority binding. Before looking for work owned by a retiring
         // primary, let this lane prove and bind any completed generation for
@@ -772,6 +787,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .filter_map(|(_, handoff)| handoff.clone())
             .filter(|handoff| handoff.retiring_shard.primary_node_id == self.node_id)
             .collect::<Vec<_>>();
+        // The acknowledgements kept for a handoff this node no longer retires
+        // from, or that another handoff replaced, are abandoned.
+        handoff_acks::retain_pending(
+            &self.handoff_ack_owner(node_data_dir.as_ref()),
+            &metadata_shards
+                .iter()
+                .map(|shard| (shard.file_system_id.clone(), shard.shard_id.clone()))
+                .collect(),
+            |file_system_id, shard_id, handoff_id| {
+                pending.iter().any(|handoff| {
+                    &handoff.retiring_shard.file_system_id == file_system_id
+                        && handoff.retiring_shard.shard_id == shard_id
+                        && handoff.handoff_id == handoff_id
+                })
+            },
+        );
 
         let mut completed = 0;
         for handoff in pending {
@@ -788,7 +819,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 crate::default_cluster::bootstrap_observation::record(&root, &self.node_id, "handoff-executor-start", ||
                     serde_json::json!({"handoff":handoff,"timeout_millis":timeout.as_millis()}));
             }
-            let outcome = self.reconcile_metadata_shard_membership_handoff(&handoff, timeout);
+            let outcome = self.reconcile_metadata_shard_membership_handoff(
+                &handoff,
+                timeout,
+                node_data_dir.as_ref(),
+            );
             #[cfg(test)]
             if let Some((root, _)) = self.native_publication_owner_for_observation() {
                 crate::default_cluster::bootstrap_observation::record(&root, &self.node_id, "handoff-executor-result", ||
@@ -810,6 +845,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         requested_handoff: &DfsMetadataShardMembershipHandoff,
         timeout: Duration,
+        node_data_dir: Option<&sinomo_core::local::SinomoDataDir>,
     ) -> Result<bool, DfsError> {
         let requested_retiring = &requested_handoff.retiring_shard;
         if requested_retiring.primary_node_id != self.node_id
@@ -820,8 +856,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             return Ok(false);
         }
 
-        // The fresh authority read and the existing prefix exchange share the
-        // caller's original window; an exact read cannot add another timeout.
+        // The caller's window bounds the fresh authority reads. The prefix
+        // exchange has no deadline: its acknowledgements arrive as events.
         let requested_deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);
@@ -1027,7 +1063,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         timing.mark("handoff-prefix-proofs-started");
         // An authority transfer carries no repair state: the successor derives
         // its repair work from its own replicated index.
-        let certificate = {
+        let acknowledgements = handoff_acks::DfsHandoffAckScope {
+            owner: self.handoff_ack_owner(node_data_dir),
+            file_system_id: retiring.file_system_id.clone(),
+            shard_id: retiring.shard_id.clone(),
+            fence: fence.clone(),
+        };
+        let acknowledged_node_ids = {
             let primary_handoff = if rotates_primary {
                 Some(MetadataPrimaryHandoffProbe {
                     handoff_id: handoff.handoff_id.clone(),
@@ -1036,30 +1078,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             } else {
                 None
             };
-            self.sync_metadata_shard_to_quorum_with_required_intersection(
+            self.collect_metadata_handoff_acknowledgements(
                 &target,
-                &BTreeSet::new(),
-                MetadataQuorumSyncPurpose::MembershipHandoff {
+                &MetadataQuorumSyncPurpose::MembershipHandoff {
                     primary_handoff,
                     retiring_shard: retiring.clone(),
                     desired_shard: handoff.desired_shard.clone(),
                 },
-                deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|remaining| !remaining.is_zero())
-                    .map(Some)
-                    .ok_or_else(|| DfsError::Network {
-                        message: "metadata handoff authority read exhausted the caller deadline"
-                            .into(),
-                    })?,
+                &acknowledgements,
+                node_data_dir,
+                timeout,
             )?
         };
         timing.mark("handoff-prefix-proofs-returned");
-        let acknowledged_node_ids = certificate
-            .acknowledged_node_ids
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        // Each further acknowledgement wakes the node's maintenance.
+        let Some(acknowledged_node_ids) = acknowledged_node_ids else {
+            return Ok(false);
+        };
         if !crate::control_plane::metadata_shard_membership_handoff_acknowledgements_are_safe(
             retiring,
             &handoff.desired_shard,
@@ -1124,6 +1159,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .complete_metadata_shard_membership_handoff(retiring, &handoff.desired_shard, &proof)
             .map_err(DfsError::from)?;
         timing.mark("handoff-activation-cas-returned");
+        // A refused activation keeps them: the next call retries it, or drops
+        // them if the pending record changed.
+        if completed {
+            handoff_acks::drop_entry(&acknowledgements);
+        }
         #[cfg(any(test, feature = "test-support"))]
         if completed {
             if let Some(trace) = native_boundary.as_mut() {
@@ -1564,6 +1604,31 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         )
     }
 
+    /// Certify `target`, a checkpoint of a namespace job or one of its phases
+    /// on a shard this node is primary of, as a commit there is certified:
+    /// against the shard's write set at the current generation once the
+    /// shard is switched, so a configured member outside the write set, such
+    /// as a lost primary, is not waited for; against the configured members
+    /// on the all-member rule. A write set below the shard's W floor
+    /// certifies nothing, and the checkpoint stays retryable.
+    pub(crate) fn sync_metadata_checkpoint_to_commit_rule(
+        &mut self,
+        target: &DfsMetadataQuorumSyncTarget,
+        timeout: impl Into<Option<Duration>>,
+    ) -> Result<DfsMetadataQuorumSyncCertificate, DfsError> {
+        let timeout: Option<Duration> = timeout.into();
+        match self.sync_metadata_shard_to_write_set(target, timeout)? {
+            Some(DfsWriteSetSync::Certified(certificate)) => Ok(certificate),
+            Some(DfsWriteSetSync::BelowFloor { write_set, floor }) => Err(DfsError::Distributed {
+                message: format!(
+                    "metadata shard {}'s write set of {write_set} is below its floor {floor}",
+                    target.shard_id.0
+                ),
+            }),
+            None => self.sync_metadata_shard_to_quorum(target, timeout),
+        }
+    }
+
     /// On a write-set shard, certify `target` against the write set and the
     /// pending adds at the retained generation: each of them durably holds
     /// the frozen prefix. Only write-set members can take over, so a majority
@@ -1708,6 +1773,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         purpose: MetadataQuorumSyncPurpose,
         timeout: Option<Duration>,
     ) -> Result<DfsMetadataQuorumSyncCertificate, DfsError> {
+        // A membership handoff collects its acknowledgements across calls
+        // (`collect_metadata_handoff_acknowledgements`), never in a barrier.
+        if matches!(purpose, MetadataQuorumSyncPurpose::MembershipHandoff { .. }) {
+            return Err(DfsError::Metadata {
+                message: "a membership handoff has no durability barrier".into(),
+            });
+        }
         // A caller that owns a deadline for this barrier, as maintenance
         // does, has it carried into every routed and direct send: a routed
         // peer may have accepted the request but still be waiting for its
@@ -1761,8 +1833,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         freshly_acknowledged: &BTreeSet<NodeId>,
         required_intersection: &BTreeSet<NodeId>,
         purpose: &MetadataQuorumSyncPurpose,
-        started_at: &Instant,
-        full_shard_grace: Duration,
     ) -> Result<Option<DfsMetadataQuorumSyncCertificate>, DfsError> {
         let progress =
             metadata_sync_progress_from_fresh_acknowledgements(target, freshly_acknowledged);
@@ -1772,14 +1842,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             return self
                 .finalize_metadata_full_shard_sync(target, progress, purpose)
                 .map(Some);
-        }
-        if matches!(purpose, MetadataQuorumSyncPurpose::MembershipHandoff { .. })
-            && metadata_sync_progress_satisfies(&progress, required_intersection)
-            && started_at.elapsed() >= full_shard_grace
-            && let Some(certificate) =
-                self.try_finalize_metadata_handoff_sync(target, progress, purpose)?
-        {
-            return Ok(Some(certificate));
         }
         Ok(None)
     }
@@ -1867,36 +1929,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 &freshly_acknowledged,
                 required_intersection,
                 purpose,
-                &started_at,
-                full_shard_grace,
             )? {
                 return Ok(certificate);
             }
 
-            // A membership handoff has already frozen authoritative writes, so
-            // probe replicas known at that exact head before spending the
-            // barrier's deadline catching up a lagging member. A reachable
-            // joint quorum can therefore complete around one offline replica.
-            // Ordinary durability barriers retain catch-up-first ordering:
-            // unrelated incoming work may otherwise advance their live head
-            // before the requested historical prefix is delivered.
+            // Durability barriers catch up first: unrelated incoming work may
+            // otherwise advance their live head before the requested
+            // historical prefix is delivered.
             let mut rejected_nodes = BTreeSet::new();
             let mut source_history_gap_node_ids = BTreeSet::new();
-            if matches!(
+            rejected_nodes.extend(self.send_metadata_sync_catchup_batches(
+                &target,
+                probe_barrier_id,
+                &mut pending_catchup_batches,
+                &mut source_history_gap_node_ids,
                 purpose,
-                MetadataQuorumSyncPurpose::OrdinaryDurability
-                    | MetadataQuorumSyncPurpose::WriteSet(_)
-                    | MetadataQuorumSyncPurpose::ExactPrefixFullAssignment
-            ) {
-                rejected_nodes.extend(self.send_metadata_sync_catchup_batches(
-                    &target,
-                    probe_barrier_id,
-                    &mut pending_catchup_batches,
-                    &mut source_history_gap_node_ids,
-                    purpose,
-                    &mut send_diagnostics,
-                )?);
-            }
+                &mut send_diagnostics,
+            )?);
             rejected_nodes.extend(self.send_metadata_sync_prefix_probes(
                 &target,
                 probe_barrier_id,
@@ -1939,8 +1988,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 &freshly_acknowledged,
                 required_intersection,
                 purpose,
-                &started_at,
-                full_shard_grace,
             )? {
                 return Ok(certificate);
             }
@@ -2001,8 +2048,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 &freshly_acknowledged,
                 required_intersection,
                 purpose,
-                &started_at,
-                full_shard_grace,
             )? {
                 return Ok(certificate);
             }
@@ -2068,8 +2113,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 &freshly_acknowledged,
                 required_intersection,
                 purpose,
-                &started_at,
-                full_shard_grace,
             )? {
                 return Ok(certificate);
             }
@@ -2086,13 +2129,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 metadata_sync_progress_from_fresh_acknowledgements(&target, &freshly_acknowledged);
             let elapsed = started_at.elapsed();
             if barrier_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                if matches!(purpose, MetadataQuorumSyncPurpose::MembershipHandoff { .. })
-                    && metadata_sync_progress_satisfies(&progress, required_intersection)
-                    && let Some(certificate) =
-                        self.try_finalize_metadata_handoff_sync(&target, progress.clone(), purpose)?
-                {
-                    return Ok(certificate);
-                }
                 let recovery_intersection = required_intersection.is_empty()
                     || progress
                         .acknowledged_node_ids
@@ -2196,8 +2232,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     &freshly_acknowledged,
                     required_intersection,
                     purpose,
-                    &started_at,
-                    full_shard_grace,
                 )? {
                     return Ok(certificate);
                 }
@@ -3227,39 +3261,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(metadata_sync_certificate(target, progress))
     }
 
-    /// Membership handoff can certify an exact frozen prefix from joint
-    /// majorities plus both primaries. Ordinary sync requires every assigned
-    /// participant and has no global-KV durability fallback.
-    fn try_finalize_metadata_handoff_sync(
-        &mut self,
-        target: &DfsMetadataQuorumSyncTarget,
-        progress: DfsMetadataQuorumSyncProgress,
-        purpose: &MetadataQuorumSyncPurpose,
-    ) -> Result<Option<DfsMetadataQuorumSyncCertificate>, DfsError> {
-        self.revalidate_metadata_quorum_sync_authority(target, purpose)?;
-        if let MetadataQuorumSyncPurpose::MembershipHandoff {
-            retiring_shard,
-            desired_shard,
-            ..
-        } = purpose
-        {
-            let acknowledged_node_ids = progress
-                .acknowledged_node_ids
-                .iter()
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            return Ok(
-                crate::control_plane::metadata_shard_membership_handoff_acknowledgements_are_safe(
-                    retiring_shard,
-                    desired_shard,
-                    &acknowledged_node_ids,
-                )
-                .then(|| metadata_sync_certificate(target, progress)),
-            );
-        }
-        Ok(None)
-    }
-
     fn revalidate_metadata_quorum_sync_authority(
         &mut self,
         target: &DfsMetadataQuorumSyncTarget,
@@ -3405,6 +3406,428 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         DfsControlPlaneStore::new(control_plane.as_mut())
             .get_metadata_shard(&target.file_system_id, &target.shard_id.0)
             .map_err(DfsError::from)
+    }
+
+    /// Who shares this service's handoff acknowledgements: the node at
+    /// `node_data_dir`, or this service alone.
+    fn handoff_ack_owner(
+        &self,
+        node_data_dir: Option<&sinomo_core::local::SinomoDataDir>,
+    ) -> handoff_acks::DfsHandoffAckOwner {
+        match node_data_dir {
+            Some(data_dir) => handoff_acks::DfsHandoffAckOwner::Node(data_dir.root()),
+            None => handoff_acks::DfsHandoffAckOwner::Service(self.handoff_ack_service),
+        }
+    }
+
+    /// One step of a membership handoff's acknowledgement collection: send
+    /// the probes that are due, and return the acknowledgements collected for
+    /// the handoff's fence, this retiring primary's own included, once the
+    /// handoff may activate on them.
+    ///
+    /// It never waits for an answer. Each answer is recorded as it arrives
+    /// and wakes `node_data_dir`'s maintenance (see `handoff_acks`). The
+    /// handoff may activate once the acknowledgements form a joint quorum and
+    /// each member the handoff adds has acknowledged or has no path from this
+    /// node: the handoff is how an added member receives the shard, and its
+    /// replication cursor from an earlier membership says nothing about the
+    /// copy it holds now. A member this node has no path to is not probed;
+    /// its path coming back makes it due. A member behind the frozen prefix
+    /// is caught up first, and one that rejected it is repaired from the
+    /// frozen checkpoint; `window` bounds each of those exchanges, which the
+    /// step makes in place.
+    fn collect_metadata_handoff_acknowledgements(
+        &mut self,
+        target: &DfsMetadataQuorumSyncTarget,
+        purpose: &MetadataQuorumSyncPurpose,
+        scope: &handoff_acks::DfsHandoffAckScope,
+        node_data_dir: Option<&sinomo_core::local::SinomoDataDir>,
+        window: Duration,
+    ) -> Result<Option<BTreeSet<NodeId>>, DfsError> {
+        let MetadataQuorumSyncPurpose::MembershipHandoff {
+            retiring_shard,
+            desired_shard,
+            ..
+        } = purpose
+        else {
+            return Err(DfsError::Metadata {
+                message: "handoff acknowledgements need a membership handoff purpose".into(),
+            });
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let _native_context =
+            self.native_publication_owner_for_observation()
+                .map(|(root, owner)| {
+                    crate::native_shard_trace::enter_boundary_context(
+                        &root,
+                        &owner,
+                        &target.shard_id,
+                    )
+                });
+        self.revalidate_metadata_quorum_sync_authority(target, purpose)?;
+        let collected = |self_node: &NodeId, mut acknowledged: BTreeSet<NodeId>| {
+            acknowledged.insert(self_node.clone());
+            acknowledged
+        };
+        let acknowledged = collected(
+            &self.node_id,
+            handoff_acks::open(scope, node_data_dir, Some((retiring_shard, desired_shard))),
+        );
+        if handoff_acks::may_activate(scope) {
+            return Ok(Some(acknowledged));
+        }
+        let missing = target
+            .replica_node_ids
+            .iter()
+            .filter(|member| !acknowledged.contains(*member))
+            .cloned()
+            .collect::<Vec<_>>();
+        let reach = node_data_dir
+            .map(|data_dir| crate::runtime_host::dfs_peer_reach(data_dir, &missing))
+            .unwrap_or_default();
+        let plan = handoff_acks::plan(scope, &missing, |member| {
+            reach
+                .get(member)
+                .copied()
+                .unwrap_or(crate::DfsWriteSetMemberReach::Unsettled)
+        });
+        for member in &plan.no_path {
+            handoff_acks::watch_path_back(scope, member);
+        }
+        if plan.probe.is_empty() {
+            return Ok(handoff_acks::may_activate(scope).then_some(acknowledged));
+        }
+        // Scope this step's catch-up and repair requests to one owner; none
+        // of them outlives the step.
+        let probe_barrier_id = format!("{}-{}", target.barrier_id, sinomo_core::Id::generate());
+        let sent = self.send_metadata_handoff_probes(
+            target,
+            purpose,
+            scope,
+            &plan,
+            &probe_barrier_id,
+            window,
+        );
+        self.replication.metadata_sync_held.clear();
+        self.replication.metadata_sync_unreachable.clear();
+        self.clear_pending_metadata_sync_replications_for_barrier(&probe_barrier_id);
+        sent?;
+        let acknowledged = collected(&self.node_id, handoff_acks::acknowledged(scope));
+        Ok(handoff_acks::may_activate(scope).then_some(acknowledged))
+    }
+
+    /// Catch up, repair and probe `plan`'s members. A probe goes out on its
+    /// own call when the transport can carry one, so its answer arrives as an
+    /// event; otherwise its answer is taken here. A member this step leaves
+    /// with no probe in flight and no answer waits its re-send interval.
+    ///
+    /// The exchanges taken here, catch-up, repair and a probe the transport
+    /// cannot carry on its own call, each end by `window`: the member's lane
+    /// may be held by its own maintenance while that sends to this node, and
+    /// the bound breaks that hold-and-wait cycle. A member whose exchange it
+    /// ends is left to its re-send timer.
+    fn send_metadata_handoff_probes(
+        &mut self,
+        target: &DfsMetadataQuorumSyncTarget,
+        purpose: &MetadataQuorumSyncPurpose,
+        scope: &handoff_acks::DfsHandoffAckScope,
+        plan: &handoff_acks::DfsHandoffAckPlan,
+        probe_barrier_id: &str,
+        window: Duration,
+    ) -> Result<(), DfsError> {
+        let planned = plan.probe.iter().cloned().collect::<BTreeSet<_>>();
+        let unplanned = target
+            .replica_node_ids
+            .iter()
+            .filter(|member| !planned.contains(*member))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let cursor = |service: &Self, member: &NodeId| -> Result<u64, DfsError> {
+            Ok(match service.metadata_backend.as_deref() {
+                Some(backend) => backend.metadata_replication_cursor(member, &target.shard_id)?,
+                None => target.journal_sequence,
+            })
+        };
+        let caller_deadline = self.transport.operation_deadline();
+        let bounded = || {
+            let own = Instant::now()
+                .checked_add(window)
+                .unwrap_or_else(Instant::now);
+            Some(
+                caller_deadline
+                    .filter(|caller| *caller < own)
+                    .unwrap_or(own),
+            )
+        };
+        let mut diagnostics = MetadataSyncAttemptDiagnostics::for_target(target);
+        let mut freshly_acknowledged = BTreeSet::new();
+        let mut pending_prefix_probes = BTreeMap::new();
+        let mut pending_catchup_batches = BTreeMap::new();
+        let mut pending_checkpoint_snapshots = BTreeMap::new();
+        let mut source_history_gap_node_ids = BTreeSet::new();
+        let mut rejected = plan.repair.clone();
+        let mut repair = |service: &mut Self| -> Result<(), DfsError> {
+            // A member behind the frozen prefix is caught up round by round
+            // while each round moves it forward.
+            loop {
+                service.replication.metadata_sync_held = unplanned
+                    .iter()
+                    .chain(&rejected)
+                    .chain(&source_history_gap_node_ids)
+                    .cloned()
+                    .collect();
+                let mut behind = BTreeMap::new();
+                for member in &planned {
+                    if !service.replication.metadata_sync_held.contains(member) {
+                        let at = cursor(service, member)?;
+                        if at < target.journal_sequence {
+                            behind.insert(member.clone(), at);
+                        }
+                    }
+                }
+                if behind.is_empty() {
+                    break;
+                }
+                rejected.extend(service.send_metadata_sync_catchup_batches(
+                    target,
+                    probe_barrier_id,
+                    &mut pending_catchup_batches,
+                    &mut source_history_gap_node_ids,
+                    purpose,
+                    &mut diagnostics,
+                )?);
+                let events = service.process_incoming()?;
+                rejected.extend(record_metadata_sync_prefix_probe_events(
+                    events,
+                    target,
+                    &mut pending_prefix_probes,
+                    &mut pending_catchup_batches,
+                    &mut freshly_acknowledged,
+                ));
+                let mut advanced = false;
+                for (member, before) in &behind {
+                    advanced |= cursor(service, member)? > *before;
+                }
+                if !advanced {
+                    break;
+                }
+            }
+            // A member that rejected the prefix, or whose journal frames this
+            // node no longer holds, is repaired from the frozen checkpoint.
+            let repaired = rejected
+                .union(&source_history_gap_node_ids)
+                .filter(|member| planned.contains(*member))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if !repaired.is_empty() {
+                service.send_metadata_sync_checkpoint_snapshots(
+                    target,
+                    probe_barrier_id,
+                    &repaired,
+                    &BTreeSet::new(),
+                    &mut pending_checkpoint_snapshots,
+                    purpose,
+                )?;
+                handoff_acks::note_repaired(scope, &repaired);
+                let events = service.process_incoming()?;
+                record_metadata_sync_prefix_probe_events(
+                    events,
+                    target,
+                    &mut pending_prefix_probes,
+                    &mut pending_catchup_batches,
+                    &mut freshly_acknowledged,
+                );
+            }
+            Ok(())
+        };
+        self.transport.set_operation_deadline(bounded());
+        let repaired = repair(self);
+        self.transport.set_operation_deadline(caller_deadline);
+        repaired?;
+        // Probe each planned member now at the frozen prefix.
+        let mut answered_here = Vec::new();
+        for member in &planned {
+            if cursor(self, member)? < target.journal_sequence {
+                continue;
+            }
+            if !self.start_metadata_handoff_probe(
+                target,
+                purpose,
+                scope,
+                member,
+                probe_barrier_id,
+            )? {
+                answered_here.push(member.clone());
+            }
+        }
+        let mut rejected_here = BTreeSet::new();
+        if !answered_here.is_empty() {
+            self.replication.metadata_sync_held = target
+                .replica_node_ids
+                .iter()
+                .filter(|member| !answered_here.contains(*member))
+                .cloned()
+                .collect();
+            self.transport.set_operation_deadline(bounded());
+            let probed = self.send_metadata_sync_prefix_probes(
+                target,
+                probe_barrier_id,
+                &mut freshly_acknowledged,
+                &mut pending_prefix_probes,
+                purpose,
+                &mut diagnostics,
+            );
+            self.transport.set_operation_deadline(caller_deadline);
+            rejected_here.extend(probed?);
+            let events = self.process_incoming()?;
+            rejected_here.extend(record_metadata_sync_prefix_probe_events(
+                events,
+                target,
+                &mut pending_prefix_probes,
+                &mut pending_catchup_batches,
+                &mut freshly_acknowledged,
+            ));
+        }
+        // Record what this step learned. A member with its own call in flight
+        // is recorded when that call ends.
+        let in_flight = |member: &NodeId| {
+            !answered_here.contains(member)
+                && cursor(self, member).is_ok_and(|at| at >= target.journal_sequence)
+        };
+        for member in &planned {
+            let outcome = if freshly_acknowledged.contains(member) {
+                handoff_acks::DfsHandoffAckOutcome::Acknowledged
+            } else if in_flight(member) {
+                continue;
+            } else if rejected_here.contains(member) || rejected.contains(member) {
+                handoff_acks::DfsHandoffAckOutcome::Rejected
+            } else {
+                handoff_acks::DfsHandoffAckOutcome::Unanswered
+            };
+            handoff_acks::record(scope, None, member, outcome);
+        }
+        Ok(())
+    }
+
+    /// Send `member` its handoff probe on its own call, whose answer is
+    /// recorded as it arrives. False when the transport cannot carry the
+    /// probe that way.
+    fn start_metadata_handoff_probe(
+        &mut self,
+        target: &DfsMetadataQuorumSyncTarget,
+        purpose: &MetadataQuorumSyncPurpose,
+        scope: &handoff_acks::DfsHandoffAckScope,
+        member: &NodeId,
+        probe_barrier_id: &str,
+    ) -> Result<bool, DfsError> {
+        let request_id = format!(
+            "dfs_handoff_probe_{}_{}",
+            probe_barrier_id,
+            self.next_request_id()
+        );
+        let probe = handoff_acks::DfsHandoffProbe {
+            request_id: request_id.clone(),
+            shard_id: target.shard_id.clone(),
+            journal_sequence: target.journal_sequence,
+            confirmation_id: purpose
+                .primary_handoff_for(member)
+                .map(|handoff| handoff.handoff_id.clone()),
+        };
+        let command = DfsMetadataJournalBatchCommand {
+            request_id,
+            source_node_id: Some(self.node_id.clone()),
+            file_system_id: Some(target.file_system_id.clone()),
+            authority_epoch: target.authority_epoch,
+            verify_prefix_only: true,
+            prefix_probe: Some(DfsMetadataPrefixProbe {
+                barrier_id: probe_barrier_id.to_string(),
+                file_system_id: Some(target.file_system_id.clone()),
+                authority_epoch: target.authority_epoch,
+                shard_id: target.shard_id.clone(),
+                journal_sequence: target.journal_sequence,
+                state_fingerprint: target.state_fingerprint.clone(),
+                primary_handoff_id: purpose.primary_handoff_id_for(member).map(str::to_string),
+                write_set_generation: None,
+                epoch_start_alignment: None,
+            }),
+            authority_probe: None,
+            durable_replication: None,
+            batch: crate::DfsMetadataJournalFrameBatch {
+                shard_id: target.shard_id.clone(),
+                journal_frames: Vec::new(),
+                next_after_sequence: target.journal_sequence,
+            },
+        };
+        // The canonical metadata route owns the durable prefix floor and the
+        // promoted primary's marker; the routed path carries the same request
+        // where it is unavailable.
+        let group =
+            crate::DfsMetadataJournalBatchDirectGroup::new(vec![member.clone()], command.clone());
+        let Ok(Some(mut fanout)) = self
+            .transport
+            .start_metadata_authority_fanout(std::slice::from_ref(&group), None)
+        else {
+            return Ok(false);
+        };
+        if !fanout.has_direct_call(member) {
+            let routed = self
+                .next_dfs_routed_message(member, DfsNetworkMessage::MetadataJournalBatch(command));
+            if !matches!(
+                self.transport
+                    .send_routed_message_on_metadata_authority_fanout(&mut fanout, routed),
+                Ok(None)
+            ) {
+                return Ok(false);
+            }
+        }
+        let local_node_id = self.node_id.clone();
+        let shard_id = target.shard_id.clone();
+        let routed = !fanout.has_direct_call(member);
+        #[cfg(any(test, feature = "test-support"))]
+        let observer = self.native_publication_owner_for_observation();
+        #[cfg(any(test, feature = "test-support"))]
+        let observed_probe = probe.clone();
+        let source_node_id = member.clone();
+        handoff_acks::watch_probe(
+            scope.clone(),
+            member.clone(),
+            probe,
+            fanout,
+            move |outcome, response| {
+                if outcome != handoff_acks::DfsHandoffAckOutcome::Acknowledged {
+                    return;
+                }
+                // A routed answer carries the member's view as the routed
+                // response handler records it.
+                if routed {
+                    crate::write_set_member_evidence::record_metadata_member_view(
+                        &local_node_id,
+                        &shard_id,
+                        &source_node_id,
+                        response.member_view.as_ref(),
+                    );
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some((root, owner)) = observer.as_ref()
+                    && let Some(mut trace) =
+                        crate::native_shard_trace::boundary_interest(root, Some(owner), &shard_id)
+                {
+                    trace.observe(
+                        crate::native_shard_trace::NativeBoundaryFactsV1::SourceJournalResponseAccepted {
+                            authenticated_source_node_id: source_node_id.clone(),
+                            response: response.clone(),
+                            expected_target_node_id: source_node_id.clone(),
+                            expected_next_after_sequence: observed_probe.journal_sequence,
+                            expected_prefix_only: true,
+                            expected_confirmation_id: observed_probe.confirmation_id.clone(),
+                        },
+                        None,
+                        None,
+                    );
+                }
+            },
+        );
+        Ok(true)
     }
 
     fn clear_pending_metadata_sync_replications_for_barrier(&mut self, probe_barrier_id: &str) {
@@ -4238,12 +4661,38 @@ mod tests {
             freeze.journal_sequence
         );
         let deadline = Instant::now() + crate::DEFAULT_DFS_POSIX_SYNC_TIMEOUT;
-        let reconciled = fixture
-            .service
-            .reconcile_pending_metadata_shard_membership_handoffs(
-                &[fixture.shard.clone()],
-                deadline.saturating_duration_since(Instant::now()),
+        let handoff_key = crate::control_plane::metadata_shard_membership_handoff_key(
+            &desired.file_system_id,
+            &desired.shard_id,
+        );
+        // Each call sends the probes that are due and returns; the call, or
+        // the background owner's tick, that finds the acknowledgements
+        // recorded so far safe activates the assignment.
+        let reconciled = loop {
+            let reconciled = fixture
+                .service
+                .reconcile_pending_metadata_shard_membership_handoffs(
+                    &[fixture.shard.clone()],
+                    deadline.saturating_duration_since(Instant::now()),
+                );
+            let pending = control.with_client(|client| {
+                client
+                    .get_authoritative_consistent_before(
+                        std::slice::from_ref(&handoff_key),
+                        deadline,
+                    )
+                    .unwrap()
+                    .remove(0)
+            });
+            if !matches!(reconciled, Ok(0)) || pending.is_none() {
+                break reconciled;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the handoff activates within its deadline"
             );
+            std::thread::sleep(Duration::from_millis(5));
+        };
         if let Err(error) = reconciled {
             // The same normal background owner can finish this handoff first.
             // A stale retiring caller is acceptable only with the exact
@@ -4910,6 +5359,24 @@ mod tests {
         let target = published.materialized_through_sequence;
         drop(source);
         if !delayed_after_reopen {
+            // Stop the replica once it holds the published cut: the primary's
+            // replication cursor for it records its acknowledgement.
+            let source_root =
+                crate::default_dfs_metadata_shards_root(fixture.runtime.data_dir(&nodes[0]))
+                    .join("root");
+            let replicated = || {
+                LocalSobjMetadataBackend::open_for_inspection(shard.clone(), source_root.clone())
+                    .unwrap()
+                    .metadata_replication_cursor(&nodes[1], &shard)
+                    .is_ok_and(|cursor| cursor >= target)
+            };
+            while !replicated() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the replica acknowledges the published cut"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
             fixture.runtime.stop_node(&nodes[1]).unwrap();
             fixture.runtime.reopen_node(nodes[1].clone()).unwrap();
         }

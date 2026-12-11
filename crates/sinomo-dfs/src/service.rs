@@ -445,6 +445,7 @@ fn component_factory_with_selected_layout(
             .publish_event(crate::runtime_host::dfs_placement_event_publication())
             .publish_event(crate::runtime_host::dfs_configuration_event_publication())
             .publish_event(crate::runtime_host::dfs_write_answer_event_publication())
+            .publish_event(crate::runtime_host::dfs_mounted_mutation_event_publication())
             .publish_event(crate::runtime_host::dfs_write_set_event_publication(
                 crate::runtime_host::DFS_WRITE_SET_EVENT_KINDS[0],
             ))
@@ -610,6 +611,10 @@ fn component_factory_with_selected_layout(
                 if let Ok(state) = sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(
                     &ClusterPaths::new(&data_dir),
                 ) {
+                    // Parks recorded by an earlier run of this node's runtime
+                    // are its own: this run's startup pass runs those jobs
+                    // again and records what still waits.
+                    crate::maintenance::storage_waits::forget_node(&state.local_node_id);
                     scope.own_task(
                         "DFS namespace job events",
                         runtime.spawn(crate::namespace_job_events::run_namespace_job_events(
@@ -714,6 +719,18 @@ fn component_factory_with_selected_layout(
                                 state.local_node_id.clone(),
                                 scope.shutdown_receiver(),
                             )),
+                        );
+                        scope.own_task(
+                            "DFS queued placement permit releases",
+                            runtime.spawn(
+                                crate::runtime_host::complete_dfs_queued_placement_permit_releases(
+                                    cluster_paths.clone(),
+                                    runtime.clone(),
+                                    state.cluster_id.to_string(),
+                                    state.local_node_id.clone(),
+                                    scope.shutdown_receiver(),
+                                ),
+                            ),
                         );
                         // Keeping write sets is the shard primary's, on Main.
                         // The test runtime hosts its nodes as embedded Main
@@ -1048,13 +1065,15 @@ pub trait DfsDataPlaneHost: Send + Sync {
     /// Persist an already-authorized replica journal command through the
     /// process-resident exact shard backend. The service boundary supplies the
     /// committed authority context so the host must not repeat a remote KV
-    /// refresh while holding replica ingress.
+    /// refresh while holding replica ingress. `origin` is who the request
+    /// carried that it was sent for.
     fn apply_metadata_journal_batch<'a>(
         &'a self,
         data_dir: Arc<SinomoDataDir>,
         authenticated_source_node_id: NodeId,
         command: DfsMetadataJournalBatchCommand,
         context: Option<DfsMetadataReplicaShardContext>,
+        origin: crate::DfsRequestOrigin,
     ) -> DfsDataPlaneHostFuture<'a, DfsMetadataJournalBatchResponse>;
 
     /// Install an already-authorized replica snapshot through the same
@@ -1066,6 +1085,7 @@ pub trait DfsDataPlaneHost: Send + Sync {
         command: DfsMetadataSnapshotInstallCommand,
         context: Option<DfsMetadataReplicaShardContext>,
         body: ObjectRpcIncomingBody,
+        origin: crate::DfsRequestOrigin,
     ) -> DfsDataPlaneHostFuture<'a, DfsMetadataSnapshotInstallResponse>;
 
     /// Process one authenticated routed DFS message through the host's
@@ -1078,7 +1098,9 @@ pub trait DfsDataPlaneHost: Send + Sync {
     /// `budget` is the requester's remaining budget as its request carried it,
     /// measured from arrival; `None` means the requester set none. Dropping
     /// the returned future is the requester's departure: both end the waits
-    /// of the served request.
+    /// of the served request. `origin` is who the request carried that it was
+    /// sent for: the host asks its maintenance to give way only to foreground
+    /// requests.
     fn handle_message<'a>(
         &'a self,
         command: DfsMessageCommand,
@@ -1086,6 +1108,7 @@ pub trait DfsDataPlaneHost: Send + Sync {
         traceparent: Option<String>,
         encoded_value_bytes: Option<u64>,
         budget: Option<std::time::Duration>,
+        origin: crate::DfsRequestOrigin,
     ) -> DfsDataPlaneHostFuture<'a, DfsDataPlaneResponse>;
 }
 
@@ -1294,6 +1317,7 @@ impl Service for DfsService {
                                 authenticated_source_node_id,
                                 command,
                                 context,
+                                crate::routes::dfs_request_origin(&request),
                             )
                             .await
                             .map_err(service_error)?;
@@ -1379,6 +1403,7 @@ impl Service for DfsService {
                                 command,
                                 context,
                                 body,
+                                crate::routes::dfs_request_origin(&request),
                             )
                             .await
                             .map_err(service_error)?;
@@ -1459,6 +1484,7 @@ impl Service for DfsDataPlaneService {
                         authenticated_dfs_cluster_source_node_id(&ctx, route)?;
                     let traceparent = request.traceparent().map(ToString::to_string);
                     let budget = crate::routes::dfs_request_budget(&request);
+                    let origin = crate::routes::dfs_request_origin(&request);
                     let encoded_value_bytes = ctx.request_value_encoded_bytes(&request);
                     let (command, attachment) = if !ctx.has_request_attachment() {
                         (
@@ -1535,6 +1561,7 @@ impl Service for DfsDataPlaneService {
                             traceparent,
                             encoded_value_bytes,
                             budget,
+                            origin,
                         )
                         .await
                         .map_err(service_error)?;
@@ -1855,12 +1882,13 @@ mod tests {
                 "feature route remains core-owned {route}"
             );
         }
-        // Four DFS events, the write-set keeper's typed events, the
-        // takeover events and the two namespace job events.
+        // Four DFS events, the mounted-mutation repair event, the write-set
+        // keeper's typed events, the takeover events and the two namespace
+        // job events.
         let publications = &factory.descriptor().event_publications;
         assert_eq!(
             publications.len(),
-            4 + crate::runtime_host::DFS_WRITE_SET_EVENT_KINDS.len()
+            5 + crate::runtime_host::DFS_WRITE_SET_EVENT_KINDS.len()
                 + crate::runtime_host::DFS_TAKEOVER_EVENT_KINDS.len()
                 + 2
         );
@@ -1871,6 +1899,7 @@ mod tests {
                 crate::DFS_NAMESPACE_JOB_PARKED_EVENT_KIND,
                 crate::DFS_NAMESPACE_JOB_COMPLETED_EVENT_KIND,
                 crate::DFS_WRITE_ANSWER_UNCLAIMED_EVENT_KIND,
+                crate::DFS_MOUNTED_MUTATION_REPAIR_NEEDED_EVENT_KIND,
             ])
         {
             assert!(

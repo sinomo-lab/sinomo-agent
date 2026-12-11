@@ -3585,21 +3585,13 @@ mod metadata_publish_membership_tests {
             tick.outcome
         );
         assert!(std::time::Instant::now() <= publication_deadline);
-        let observed = captures
-            .iter()
-            .map(|(node, capture)| {
-                let mut bytes = Vec::new();
-                capture.export_raw(&mut bytes).unwrap();
-                (
-                    node.clone(),
-                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let source = observed.get(&primary).unwrap();
-        let expected = serde_json::to_value(&expected_prefix).unwrap();
-        for target in &shard.replica_node_ids {
-            let returned = source["boundary_packets"]
+        fn final_ack<'a>(
+            source: &'a serde_json::Value,
+            target: &NodeId,
+            shard_id: &str,
+            sequence: u64,
+        ) -> Option<&'a serde_json::Value> {
+            source["boundary_packets"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -3608,11 +3600,90 @@ mod metadata_publish_membership_tests {
                     fact["phase"] == "source-journal-response-accepted"
                         && fact["authenticated_source_node_id"] == target.as_str()
                         && fact["expected_target_node_id"] == target.as_str()
-                        && fact["response"]["shard_id"] == shard.shard_id
-                        && fact["response"]["next_after_sequence"].as_u64()
-                            == Some(expected_prefix.journal_sequence)
+                        && fact["response"]["shard_id"] == shard_id
+                        && fact["response"]["next_after_sequence"].as_u64() == Some(sequence)
                         && fact["response"]["result"] == "applied"
-                });
+                })
+        }
+        let export_all = || {
+            captures
+                .iter()
+                .map(|(node, capture)| {
+                    let mut bytes = Vec::new();
+                    capture.export_raw(&mut bytes).unwrap();
+                    (
+                        node.clone(),
+                        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let resident_lag_cleared = || {
+            let resident = {
+                let cache_slot = crate::runtime_host::daemon_dfs_message_service_cache()
+                    .root(&data_dir.root())
+                    .expect("actual root cache slot");
+                let cache = cache_slot.lock().unwrap();
+                cache
+                    .as_ref()
+                    .unwrap()
+                    .bounded_status_resident_current()
+                    .unwrap()
+            };
+            let status = resident.bounded_status_snapshot().unwrap();
+            let actual = status
+                .metadata_shards
+                .iter()
+                .find(|row| row.shard_id.0 == shard.shard_id)
+                .unwrap();
+            shard.replica_node_ids.iter().all(|target| {
+                actual
+                    .replica_lag
+                    .iter()
+                    .find(|row| &row.target_node_id == target)
+                    .is_some_and(|lag| {
+                        lag.lag_entries == 0
+                            && lag.replicated_through_sequence == actual.journal_last_sequence
+                    })
+            })
+        };
+        // The routine tick publishes no metadata itself: the write's committed
+        // work scheduled its shard's lane publication, which can still be in
+        // flight when the tick returns. That publication records each target's
+        // accepted ACK when the target's response returns, then advances the
+        // target's cursor and the resident status. Wait for both from every
+        // target, whichever ordinary publication sent the final batch; the
+        // deadline only names a stuck publication, and the checks below report
+        // what is missing.
+        let observed = loop {
+            let observed = export_all();
+            let source = observed.get(&primary).unwrap();
+            if shard.replica_node_ids.iter().all(|target| {
+                final_ack(
+                    source,
+                    target,
+                    &shard.shard_id,
+                    expected_prefix.journal_sequence,
+                )
+                .is_some()
+            }) && resident_lag_cleared()
+            {
+                break observed;
+            }
+            if std::time::Instant::now() >= publication_deadline {
+                break observed;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let source = observed.get(&primary).unwrap();
+        let expected = serde_json::to_value(&expected_prefix).unwrap();
+        for target in &shard.replica_node_ids {
+            let returned = final_ack(
+                source,
+                target,
+                &shard.shard_id,
+                expected_prefix.journal_sequence,
+            );
             if returned.is_none() {
                 let artifact = data_dir.root().join("missing-final-ack-observation.json");
                 std::fs::write(
@@ -10109,7 +10180,36 @@ mod cursor_update_tests {
         // prefix between the deliberately failed cursor write and exact retry.
         // The direct publisher and real remote receiver still perform both
         // acknowledgements; this hold supplies no publication authority.
-        let source_admission = runtime.hold_main_mutation_admission(&primary).unwrap();
+        //
+        // The test reads the primary's cluster KV directly, which its own
+        // maintenance commits to. Drive the primary's startup maintenance to
+        // completion first: take the hold with every launched turn returned.
+        let turns_root = runtime.data_dir(&primary).root();
+        let launched_turns = || crate::maintenance::phase_runs::launches(&turns_root).len() as u64;
+        let returned_turns = || {
+            crate::maintenance::phase_runs::count(
+                &turns_root,
+                crate::maintenance::phase_runs::LAUNCH_RETURN,
+            )
+        };
+        let turns_deadline = Instant::now() + Duration::from_secs(60);
+        let source_admission = loop {
+            let held = runtime.hold_main_mutation_admission(&primary).unwrap();
+            // Returned first: a turn returning between the reads only repeats.
+            let returned = returned_turns();
+            let turns = launched_turns();
+            if returned == turns {
+                break held;
+            }
+            drop(held);
+            while returned_turns() < turns {
+                assert!(
+                    Instant::now() < turns_deadline,
+                    "the primary's startup maintenance returns every launched turn"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
         let target = config.replica_node_ids[0].clone();
         let shard = DfsMetadataShardId::new(config.shard_id.clone());
         let data = runtime.data_dir(&primary).clone();

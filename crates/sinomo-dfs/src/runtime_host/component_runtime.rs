@@ -420,7 +420,6 @@ fn pending_work_requires_local_recovery(work: &DaemonDfsPendingMaintenanceWork) 
         || work.completed_local_primary_handoff_rebind_count > 0
         || work.mounted_mutation_recoverable_exact_count > 0
         || work.mounted_mutation_recoverable_full_count > 0
-        || work.due_time_based_maintenance_count > 0
 }
 
 fn resource_adjusted_decision(
@@ -432,15 +431,13 @@ fn resource_adjusted_decision(
         && work.is_some_and(|work| !pending_work_requires_local_recovery(work))
     {
         decision.trigger_maintenance = false;
-        decision.immediate_continuation = false;
         decision.next_probe_at = None;
     }
     decision
 }
 
-/// A consumed wake is not completion of the requested local reconciliation.
-/// In particular, foreground preemption must retain its normal retry timer
-/// even when no other local repair/placement work happens to keep us awake.
+/// A consumed wake is not completion of the requested local reconciliation:
+/// a probe that finds the request still retained runs a tick for it.
 pub(super) fn retain_requested_reconciliation(
     paths: &DfsRuntimePaths,
     mut decision: crate::DfsMaintenanceProbeDecision,
@@ -449,6 +446,76 @@ pub(super) fn retain_requested_reconciliation(
         decision.trigger_maintenance = true;
     }
     decision
+}
+
+/// Work whose last attempt failed is not actionable at once: it is due again
+/// on the doubling failure fallback (5 s, doubling to the network's liveness
+/// interval, no cap). A placement page that records its error rewrites its job
+/// record, which asks for a probe; the fallback, not that request, lets a page
+/// retry the job, so a failing job cannot wake itself into a loop. The
+/// fallback is the job's own: a tick that runs for other work neither retries
+/// the job nor moves its fallback. Work with no such failure ends the doubling.
+fn pace_failed_maintenance_work(
+    work: &crate::DfsPendingMaintenanceWork,
+    retry: &mut crate::DfsMaintenanceFailureRetry,
+    retry_at: &mut Option<Instant>,
+) {
+    if work.failed_placement_reconciliation_count == 0 {
+        *retry_at = None;
+        retry.succeeded();
+    } else if retry_at.is_none() {
+        *retry_at = Some(retry.after_failure(Instant::now()));
+    }
+}
+
+/// Probe the node's reactive maintenance work: a bounded read of the
+/// retained authority projection and the node's local queues, never of
+/// metadata or content. A probe request made before it runs is served by it.
+async fn probe_daemon_dfs_maintenance_work(
+    paths: &DfsRuntimePaths,
+    runtime: &tokio::runtime::Handle,
+    requests: &tokio::sync::Notify,
+    requested: &mut bool,
+    #[cfg_attr(not(test), allow(unused_variables))] data_root: &std::path::Path,
+) -> Option<DaemonDfsPendingMaintenanceWork> {
+    use futures_util::FutureExt as _;
+    *requested |= requests.notified().now_or_never().is_some();
+    #[cfg(test)]
+    crate::maintenance::phase_runs::record(data_root, crate::maintenance::phase_runs::PROBE);
+    let probe_paths = paths.clone();
+    let probe_runtime = runtime.clone();
+    match tokio::task::spawn_blocking(move || {
+        daemon_dfs_pending_reactive_maintenance_work_on_runtime(&probe_paths, &probe_runtime)
+    })
+    .await
+    {
+        Ok(Ok(work)) => {
+            // A blocked mounted-mutation marker waits for its lease's
+            // release; a lease no thread waits on fails the probe, whose
+            // fallback probes again.
+            let Ok(data_dir) = paths.data_dir() else {
+                return None;
+            };
+            report_daemon_dfs_mounted_mutation_repairs(
+                &data_dir,
+                work.mounted_mutation_awaiting_repair_count,
+            )
+            .await;
+            watch_daemon_dfs_mounted_mutation_leases(
+                &data_dir,
+                &work.mounted_mutation_blocking_leases,
+            )
+            .then_some(work)
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "DFS maintenance probe failed");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "DFS maintenance probe task failed");
+            None
+        }
+    }
 }
 
 pub(super) async fn run_component_maintenance(
@@ -477,12 +544,23 @@ pub(super) async fn run_component_maintenance(
     let not_before = started
         .checked_add(crate::dfs_initial_maintenance_delay(phase, true))
         .unwrap_or(started);
-    let mut last_maintenance = started
-        .checked_sub(crate::DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL)
-        .unwrap_or(started);
+    // The node's startup probe runs once its phase has passed, unless an
+    // event asks for a probe first. Otherwise only events run probes and
+    // ticks, and a requested tick runs at once.
     let mut next_probe = Some(not_before);
-    let mut triggered = false;
-    let mut immediate = false;
+    // An event asked for a pass whose phases all run after it. A tick that
+    // resumes an unfinished pass runs only the phases after its checkpoint,
+    // so the request stays until a tick starts a fresh pass.
+    let mut pass_requested = false;
+    // The current pass made progress and continues at once.
+    let mut continue_pass = false;
+    // The fallback re-run of a failed tick or probe: when it runs, and
+    // whether it runs a tick. Its delay doubles per consecutive failure.
+    let mut failure_retry = crate::DfsMaintenanceFailureRetry::default();
+    let mut failure_retry_at = None::<(Instant, bool)>;
+    // The failure fallback of placement work whose last page failed.
+    let mut placement_failure_retry = crate::DfsMaintenanceFailureRetry::default();
+    let mut placement_retry_at = None::<Instant>;
     // An executor turn that yielded to foreground work retries at this time.
     let mut repair_retry_at = None::<Instant>;
     // A wake that concerns only the repair executor runs only its pass.
@@ -496,8 +574,10 @@ pub(super) async fn run_component_maintenance(
     let mut writes_retry_at = None::<Instant>;
     let mut resources = node_resources.take_latest();
     let data_dir = paths.data_dir().expect("validated data root");
-    let notify = match daemon_dfs_maintenance_notify(&data_dir) {
-        Ok(notify) => notify,
+    let (notify, probe_requests) = match daemon_dfs_maintenance_notify(&data_dir)
+        .and_then(|notify| Ok((notify, daemon_dfs_maintenance_probe_notify(&data_dir)?)))
+    {
+        Ok(notifies) => notifies,
         Err(error) => {
             tracing::warn!(%error, "DFS maintenance has no registered runtime host");
             return;
@@ -548,10 +628,15 @@ pub(super) async fn run_component_maintenance(
             crate::maintenance::phase_runs::MAINTENANCE_LOOP_ITERATION,
         );
         let now = Instant::now();
-        let due = if triggered {
-            crate::dfs_maintenance_due_in(now, not_before, last_maintenance, triggered, immediate)
+        let due = if pass_requested || continue_pass {
+            Some(Duration::ZERO)
         } else {
-            next_probe.map(|deadline| deadline.saturating_duration_since(now))
+            next_probe
+                .into_iter()
+                .chain(failure_retry_at.map(|(at, _)| at))
+                .chain(placement_retry_at)
+                .min()
+                .map(|at| at.saturating_duration_since(now))
         };
         // While background network work is deferred the executor runs no
         // turn: its wakes, retry and timer wait for the resource change,
@@ -618,20 +703,15 @@ pub(super) async fn run_component_maintenance(
                 }
             }
             _ = notify.notified() => {
-                let decision = if daemon_dfs_background_network_work_deferred(resources) {
-                    crate::DfsMaintenanceProbeDecision {
-                        trigger_maintenance: false,
-                        immediate_continuation: false,
-                        next_probe_at: Some(Instant::now()),
-                    }
+                if daemon_dfs_background_network_work_deferred(resources) {
+                    // The probe decides whether the work needs local recovery.
+                    next_probe = Some(Instant::now());
                 } else {
-                    crate::dfs_maintenance_notification_decision(
-                        Instant::now(), triggered, immediate, next_probe,
-                    )
-                };
-                triggered = decision.trigger_maintenance;
-                immediate = decision.immediate_continuation;
-                next_probe = decision.next_probe_at;
+                    pass_requested = true;
+                }
+            }
+            _ = probe_requests.notified() => {
+                next_probe = Some(Instant::now());
             }
             _ = executor_notify.notified() => {
                 executor_requested = true;
@@ -660,43 +740,72 @@ pub(super) async fn run_component_maintenance(
             } => {}
         }
 
-        if !triggered && crate::dfs_maintenance_probe_is_due(Instant::now(), next_probe) {
-            let probe_paths = paths.clone();
-            let probe_runtime = runtime.clone();
-            let work = match tokio::task::spawn_blocking(move || {
-                daemon_dfs_pending_reactive_maintenance_work_on_runtime(
-                    &probe_paths,
-                    &probe_runtime,
-                )
-            })
+        if let Some((at, rerun_tick)) = failure_retry_at
+            && Instant::now() >= at
+        {
+            failure_retry_at = None;
+            if rerun_tick {
+                pass_requested = true;
+            } else {
+                next_probe = Some(Instant::now());
+            }
+        }
+        if let Some(at) = placement_retry_at
+            && Instant::now() >= at
+        {
+            // The next page may retry the job whose last page failed.
+            placement_retry_at = None;
+            crate::maintenance::failed_placement_retry_due(&data_root);
+            pass_requested = true;
+        }
+
+        if !(pass_requested || continue_pass)
+            && crate::dfs_maintenance_probe_is_due(Instant::now(), next_probe)
+        {
+            match probe_daemon_dfs_maintenance_work(
+                &paths,
+                &runtime,
+                &probe_requests,
+                &mut false,
+                &data_root,
+            )
             .await
             {
-                Ok(Ok(work)) => Some(work),
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "DFS maintenance probe failed");
-                    None
+                Some(work) => {
+                    let decision = retain_requested_reconciliation(
+                        &paths,
+                        resource_adjusted_decision(
+                            resources,
+                            Some(&work),
+                            crate::dfs_maintenance_probe_decision(
+                                Instant::now(),
+                                daemon_dfs_now_unix_nanos(),
+                                &work,
+                            ),
+                        ),
+                    );
+                    pass_requested = decision.trigger_maintenance;
+                    next_probe = decision.next_probe_at;
+                    if failure_retry_at.is_some_and(|(_, rerun_tick)| !rerun_tick) {
+                        failure_retry_at = None;
+                    }
+                    if failure_retry_at.is_none() {
+                        failure_retry.succeeded();
+                    }
+                    pace_failed_maintenance_work(
+                        &work,
+                        &mut placement_failure_retry,
+                        &mut placement_retry_at,
+                    );
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "DFS maintenance probe task failed");
-                    None
+                None => {
+                    next_probe = None;
+                    if failure_retry_at.is_none() {
+                        failure_retry_at =
+                            Some((failure_retry.after_failure(Instant::now()), false));
+                    }
                 }
-            };
-            let work_for_policy = work.clone();
-            let decision = retain_requested_reconciliation(
-                &paths,
-                resource_adjusted_decision(
-                    resources,
-                    work_for_policy.as_ref(),
-                    crate::dfs_maintenance_probe_decision(
-                        Instant::now(),
-                        daemon_dfs_now_unix_nanos(),
-                        work,
-                    ),
-                ),
-            );
-            triggered = decision.trigger_maintenance;
-            immediate = decision.immediate_continuation;
-            next_probe = decision.next_probe_at;
+            }
         }
 
         if !daemon_dfs_background_network_work_deferred(resources) {
@@ -729,20 +838,22 @@ pub(super) async fn run_component_maintenance(
                 executor_requested = true;
             }
         }
-        let launch = crate::dfs_maintenance_due_in(
-            Instant::now(),
-            not_before,
-            last_maintenance,
-            triggered,
-            immediate,
-        )
-        .is_some_and(|delay| delay.is_zero());
-        if launch && crate::dfs_maintenance_should_launch(launch, triggered) {
+        if pass_requested || continue_pass {
+            // One tick at a time. Wakes that arrive while it runs coalesce
+            // into one follow-up pass; this tick supersedes a pending
+            // fallback.
+            if !daemon_dfs_maintenance_pass_unfinished(&data_dir) {
+                pass_requested = false;
+            }
+            continue_pass = false;
+            failure_retry_at = None;
             #[cfg(test)]
             let _launch = crate::maintenance::phase_runs::record_launch(
                 &data_root,
                 crate::maintenance::phase_runs::FULL_TICK_LAUNCH,
             );
+            #[cfg(test)]
+            crate::maintenance::phase_runs::full_tick_released(&data_root).await;
             let outcome = run_daemon_dfs_maintenance_tick_in_blocking_task(
                 paths.clone(),
                 runtime.clone(),
@@ -755,61 +866,100 @@ pub(super) async fn run_component_maintenance(
                 &data_root,
                 crate::maintenance::phase_runs::FULL_TICK_COMPLETION,
             );
+            #[cfg(test)]
+            if matches!(
+                &outcome,
+                Ok(DaemonDfsMaintenanceTickOutcome::Completed {
+                    reached_limit: false
+                })
+            ) {
+                crate::maintenance::phase_runs::record(
+                    &data_root,
+                    crate::maintenance::phase_runs::PASS_END,
+                );
+                crate::maintenance::phase_runs::after_pass_end_released(&data_root).await;
+            }
             let completed = Instant::now();
             match outcome {
+                Ok(DaemonDfsMaintenanceTickOutcome::Deferred) => {
+                    // The tick gave way to foreground work, whose admission
+                    // release asks for a probe, or it could not run its
+                    // phases: either way its fallback stands behind it.
+                    pass_requested = false;
+                    failure_retry_at = Some((failure_retry.after_failure(completed), true));
+                }
                 Ok(outcome) => {
-                    let probe_paths = paths.clone();
-                    let probe_runtime = runtime.clone();
-                    let work = tokio::task::spawn_blocking(move || {
-                        daemon_dfs_pending_reactive_maintenance_work_on_runtime(
-                            &probe_paths,
-                            &probe_runtime,
-                        )
-                    })
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
-                    let work_for_policy = work.clone();
+                    failure_retry.succeeded();
                     // Executor work this tick's own executor phase left is the
                     // executor's next turn, not another full tick.
                     if crate::repair_executor::repair_executor_work(&data_root).due {
                         executor_requested = true;
                     }
-                    let decision = retain_requested_reconciliation(
+                    // A probe request that arrived while the tick ran is an
+                    // event of its own: the probe after the tick decides it as
+                    // any probe does and runs the work it finds. Only work
+                    // still pending without such an event waits for its own.
+                    let mut requested_during_tick = false;
+                    match probe_daemon_dfs_maintenance_work(
                         &paths,
-                        resource_adjusted_decision(
-                            resources,
-                            work_for_policy.as_ref(),
-                            crate::dfs_maintenance_completion_decision(
-                                outcome,
-                                completed,
-                                daemon_dfs_now_unix_nanos(),
-                                work,
-                                false,
-                            ),
-                        ),
-                    );
-                    triggered = decision.trigger_maintenance;
-                    immediate = decision.immediate_continuation;
-                    next_probe = decision.next_probe_at;
-                    last_maintenance = if outcome == DaemonDfsMaintenanceTickOutcome::Deferred {
-                        completed
-                            .checked_sub(
-                                crate::DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL
-                                    .saturating_sub(crate::DFS_MAINTENANCE_LEASE_RETRY_DELAY),
-                            )
-                            .unwrap_or(completed)
-                    } else {
-                        completed
-                    };
+                        &runtime,
+                        &probe_requests,
+                        &mut requested_during_tick,
+                        &data_root,
+                    )
+                    .await
+                    {
+                        Some(work) => {
+                            let decision = resource_adjusted_decision(
+                                resources,
+                                Some(&work),
+                                crate::dfs_maintenance_completion_decision(
+                                    outcome,
+                                    completed,
+                                    daemon_dfs_now_unix_nanos(),
+                                    &work,
+                                    daemon_dfs_maintenance_reconciliation_generation(&paths)
+                                        .is_some(),
+                                ),
+                            );
+                            continue_pass = decision.trigger_maintenance;
+                            next_probe = decision.next_probe_at;
+                            if requested_during_tick && !continue_pass {
+                                let decision = retain_requested_reconciliation(
+                                    &paths,
+                                    resource_adjusted_decision(
+                                        resources,
+                                        Some(&work),
+                                        crate::dfs_maintenance_probe_decision(
+                                            Instant::now(),
+                                            daemon_dfs_now_unix_nanos(),
+                                            &work,
+                                        ),
+                                    ),
+                                );
+                                pass_requested = decision.trigger_maintenance;
+                                next_probe = decision.next_probe_at;
+                            }
+                            pace_failed_maintenance_work(
+                                &work,
+                                &mut placement_failure_retry,
+                                &mut placement_retry_at,
+                            );
+                        }
+                        None if outcome == DaemonDfsMaintenanceTickOutcome::Continued => {
+                            continue_pass = true;
+                        }
+                        None => {
+                            next_probe = None;
+                            failure_retry_at =
+                                Some((failure_retry.after_failure(Instant::now()), false));
+                        }
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(%error, "DFS maintenance tick failed");
-                    let decision = crate::dfs_failed_maintenance_decision(completed, next_probe);
-                    triggered = decision.trigger_maintenance;
-                    immediate = decision.immediate_continuation;
-                    next_probe = decision.next_probe_at;
-                    last_maintenance = completed;
+                    pass_requested = false;
+                    failure_retry_at = Some((failure_retry.after_failure(completed), true));
                 }
             }
         }
@@ -930,15 +1080,6 @@ pub(super) async fn run_component_maintenance(
                     }
                 }
             }
-        }
-
-        if due.is_none()
-            && !triggered
-            && !executor_requested
-            && !jobs_requested
-            && !writes_requested
-        {
-            tokio::time::sleep(DFS_MAINTENANCE_TASK_COMPLETION_POLL_INTERVAL).await;
         }
     }
 }

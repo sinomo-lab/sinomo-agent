@@ -446,6 +446,8 @@ pub struct DfsRuntimeHost {
     /// The KV permit still fences policy Apply and contenders on other members.
     placement_turn: Arc<tokio::sync::Mutex<()>>,
     maintenance_notify: Arc<tokio::sync::Notify>,
+    /// Asks maintenance to probe for work: an input of the probe changed.
+    maintenance_probe_notify: Arc<tokio::sync::Notify>,
     event_client: Option<ComponentEventClient>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     shutting_down: crate::DfsCancellationFlag,
@@ -468,6 +470,7 @@ impl DfsRuntimeHost {
             activity,
             response_delivery: Arc::new(crate::DfsRoutedResponseDelivery::new()),
             maintenance_notify: Arc::new(tokio::sync::Notify::new()),
+            maintenance_probe_notify: Arc::new(tokio::sync::Notify::new()),
             event_client: None,
             tasks: Mutex::new(Vec::new()),
             placement_turn: Default::default(),
@@ -1910,8 +1913,15 @@ impl sinomo_core::service::ClusterAccess for TestDfsClusterAccess {
             )
             .await
             .map_err(sinomo_core::service::ServiceError::Network)?;
-            // A reply hook can lose the reply of a request that committed.
-            crate::test_runtime::observe_native_kv_reply(&root, &submitted)?;
+            // A reply hook can lose the reply of a request that committed. A
+            // refused compare committed nothing, so its reply always arrives.
+            if committed
+                .txn_response
+                .as_ref()
+                .is_some_and(|response| response.succeeded)
+            {
+                crate::test_runtime::observe_native_kv_reply(&root, &submitted)?;
+            }
             Ok(committed)
         })
     }
@@ -2312,6 +2322,82 @@ pub(crate) async fn publish_dfs_configuration_events(
                     return;
                 }
             }
+        }
+    }
+}
+
+/// The first re-send of a queued placement permit release whose delete did
+/// not commit; each further one doubles up to the network's liveness interval.
+const DFS_QUEUED_PLACEMENT_RELEASE_RESEND_FIRST: Duration = Duration::from_millis(250);
+
+/// Complete the placement permit releases this node's process queued: a
+/// permit a mutation's stack left unreleased, or one whose release's delete
+/// did not commit. Each is the exact compare-and-delete of the holder's
+/// record; its publication is what every waiter on every node waits for. A
+/// delete that does not commit is re-sent on a doubling timer with no attempt
+/// cap, until it commits or the record is no longer this holder's.
+/// sinomo:kv-consistency: Delete the exact permit records this node's process holds and queued for release.
+pub(crate) async fn complete_dfs_queued_placement_permit_releases(
+    paths: ClusterPaths,
+    runtime: tokio::runtime::Handle,
+    cluster_id: String,
+    local_node_id: NodeId,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut requests =
+        crate::control_plane::subscribe_queued_placement_authority_release_requests();
+    let mut resend: Option<Duration> = None;
+    loop {
+        requests.borrow_and_update();
+        let queued =
+            crate::control_plane::queued_placement_authority_releases(&cluster_id, &local_node_id);
+        let failed = if queued.is_empty() {
+            false
+        } else {
+            let paths = paths.clone();
+            let handle = runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut control =
+                    DaemonDfsControlPlaneKvClient::new_daemon_client_on_runtime(&paths, &handle);
+                let mut failed = false;
+                for release in &queued {
+                    if let Err(error) = crate::DfsControlPlaneStore::new(&mut control)
+                        .complete_queued_placement_authority_release(release)
+                    {
+                        tracing::debug!(target: "sinomo.dfs.placement", %error,
+                            "queued placement permit release did not commit; it is sent again");
+                        failed = true;
+                    }
+                }
+                failed
+            })
+            .await
+            .unwrap_or(true)
+        };
+        resend = failed.then(|| {
+            resend.map_or(DFS_QUEUED_PLACEMENT_RELEASE_RESEND_FIRST, |delay| {
+                delay
+                    .saturating_mul(2)
+                    .min(crate::DFS_MAINTENANCE_FAILURE_RETRY_MAX)
+            })
+        });
+        tokio::select! {
+            changed = requests.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+            () = async {
+                match resend {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
     }
 }
@@ -3021,7 +3107,6 @@ use sinomo_core::local::SinomoDataDir;
 use sinomo_core::network::ClusterConnectivityGraph;
 use sinomo_core::network::{ClusterPaths, ObjectRpcCall, ObjectRpcResult};
 use sinomo_core::node::NodeId;
-use sinomo_dfs::DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL as DAEMON_DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL;
 #[cfg(test)]
 use sinomo_dfs::DfsFileSystemConfig;
 #[cfg(any(test, feature = "test-support"))]
@@ -3159,6 +3244,8 @@ const DAEMON_DFS_METADATA_HISTORY_GC_RECORD_TRIGGER: u64 = 10_000;
 const DAEMON_DFS_METADATA_HISTORY_GC_BYTES_TRIGGER: u64 = 64 * 1024 * 1024;
 const DAEMON_DFS_METADATA_AUTHORITY_PREFIX: &str = "/dfs/filesystems/";
 const DAEMON_DFS_METADATA_PUBLISH_MAX_RETRY_ROUNDS: usize = 3;
+/// A failed lane publish's first re-send delay.
+const DAEMON_DFS_METADATA_PUBLISH_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(30);
 // A dirty durable journal lane can outlive the route/authority generation
 // which first rejected it. Source-change notifications are the fast path, but
 // a missed projection edge must not park replica catch-up for the complete
@@ -3411,10 +3498,10 @@ impl sinomo_dfs::DfsMetadataAuthorityHost for DaemonDfsMetadataAuthorityHost {
     }
 
     /// Namespace work parked on an activated shard (a move whose carried
-    /// alias targets it) resumes in a maintenance pass: wake one now rather
-    /// than leave it to the routine retry of a pass that still has work. A
-    /// node with no work parked on these shards runs no pass. A primary copy
-    /// the repair executor left out while closed is gained by its next pass.
+    /// alias targets it) resumes in a maintenance pass: this activation is
+    /// its event, so wake one now. A node with no work parked on these shards
+    /// runs no pass. A primary copy the repair executor left out while closed
+    /// is gained by its next pass.
     fn shard_storage_activated(
         &self,
         activated: &BTreeSet<sinomo_dfs::DfsMetadataShardStorageKey>,
@@ -3430,6 +3517,14 @@ impl sinomo_dfs::DfsMetadataAuthorityHost for DaemonDfsMetadataAuthorityHost {
             &self.data_dir.root(),
             activated,
         );
+    }
+
+    /// A placement job, a membership handoff, its completion proof, a shard's
+    /// assignment or a filesystem configuration changed: this node's
+    /// maintenance probes whether the change left work for it, such as a job
+    /// at the root primary, a handoff it retires or a completion it rebinds.
+    fn maintenance_inputs_changed(&self) {
+        request_daemon_dfs_maintenance_probe(&self.data_dir);
     }
 }
 
@@ -3945,16 +4040,22 @@ mod maintenance_host;
 #[cfg(test)]
 pub(crate) use maintenance_host::daemon_dfs_maintenance_wake_count;
 #[cfg(test)]
+pub(crate) use maintenance_host::daemon_dfs_pending_maintenance_work_on_runtime;
+#[cfg(test)]
 use maintenance_host::*;
 use maintenance_host::{
     complete_daemon_dfs_maintenance_reconciliation, daemon_dfs_maintenance_execution_exclusions,
     daemon_dfs_offline_node_ids, };
 pub(crate) use maintenance_host::{
-    daemon_dfs_maintenance_notify, daemon_dfs_maintenance_reconciliation_generation,
-    daemon_dfs_pending_reactive_maintenance_work_on_runtime, handle_daemon_dfs_mounted_mutation_handoff_on_runtime, notify_daemon_dfs_maintenance_work,
-    notify_daemon_dfs_maintenance_work_for_paths, request_daemon_dfs_maintenance_reconciliation,
+    daemon_dfs_maintenance_notify, daemon_dfs_maintenance_probe_notify,
+    daemon_dfs_maintenance_reconciliation_generation,
+    daemon_dfs_pending_reactive_maintenance_work_on_runtime,
+    dfs_mounted_mutation_event_publication, handle_daemon_dfs_mounted_mutation_handoff_on_runtime,
+    notify_daemon_dfs_maintenance_work, notify_daemon_dfs_maintenance_work_for_paths,
+    report_daemon_dfs_mounted_mutation_repairs, request_daemon_dfs_maintenance_probe,
+    request_daemon_dfs_maintenance_reconciliation,
     request_daemon_dfs_maintenance_reconciliation_with_namespace_jobs,
-    schedule_daemon_dfs_startup_reconciliation,
+    schedule_daemon_dfs_startup_reconciliation, watch_daemon_dfs_mounted_mutation_leases,
 };
 
 mod placement_environment;
@@ -3987,6 +4088,7 @@ mod maintenance_runtime;
 use maintenance_runtime::*;
 pub(crate) use maintenance_runtime::{
     DaemonDfsMaintenanceTickOutcome, daemon_dfs_background_network_work_deferred,
+    daemon_dfs_maintenance_pass_unfinished,
     replay_daemon_dfs_mounted_mutation_committed_work_on_runtime,
     run_daemon_dfs_maintenance_tick_in_blocking_task,
     run_daemon_dfs_namespace_jobs_turn_in_blocking_task,
@@ -3996,7 +4098,9 @@ pub(crate) use maintenance_runtime::{
 mod peer_verdicts;
 #[cfg(any(test, feature = "test-support"))]
 pub use peer_verdicts::DfsStandingVerdictGate;
-pub(crate) use peer_verdicts::{DfsPeerPathBackWatch, watch_peer_path_back};
+pub(crate) use peer_verdicts::{
+    DfsPeerPathBackWatch, dfs_peer_reach, watch_peer_path_back, watch_peer_path_back_from_no_path,
+};
 mod write_set_keeping;
 mod write_set_takeover;
 pub(crate) use write_set_takeover::{

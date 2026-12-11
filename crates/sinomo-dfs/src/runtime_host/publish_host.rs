@@ -37,7 +37,7 @@ pub(super) fn daemon_dfs_smoke_options() -> sinomo_dfs::DfsSmokeOptions {
 pub(super) fn daemon_dfs_metadata_publish_schedule_options() -> DfsMetadataPublishScheduleOptions {
     DfsMetadataPublishScheduleOptions {
         max_retry_rounds: DAEMON_DFS_METADATA_PUBLISH_MAX_RETRY_ROUNDS,
-        retry_delay: DAEMON_DFS_TRIGGERED_MAINTENANCE_MIN_INTERVAL,
+        retry_delay: DAEMON_DFS_METADATA_PUBLISH_RETRY_INITIAL_DELAY,
         max_retry_delay: DAEMON_DFS_METADATA_PUBLISH_RETRY_MAX_DELAY,
     }
 }
@@ -1336,6 +1336,11 @@ pub(super) fn schedule_daemon_dfs_metadata_publish_lane_on_runtime(
     };
     let (_peer_transport, async_peer_transport) =
         daemon_dfs_peer_transports_on_runtime(&data_dir, runtime);
+    // A lane publishes after admission ends, on its own behalf: its batches
+    // and snapshot installs ask no replica's maintenance to give way.
+    let async_peer_transport: Arc<dyn sinomo_dfs::AsyncDfsPeerTransport> = Arc::new(
+        crate::node_transport::DfsMaintenancePeerTransport(async_peer_transport),
+    );
     let owner_data_dir = data_dir.clone();
     let publish_data_dir = data_dir;
     let publish_cluster_paths = cluster_paths;

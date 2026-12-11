@@ -22,7 +22,10 @@ behind the same interrupted placement page. That repair-only invocation returns 
 explicit incomplete result to Main before placement resumes, so it cannot count
 as a completed reconciliation or consume two repair-page budgets in one call.
 Placement still uses its native page cursor, configuration checks and guarded progress CAS. Its effects are not
-reported as completed merely because a repair turn ran.
+reported as completed merely because a repair turn ran. A page plans under the
+configuration generation its turn was admitted under. When a publication has
+superseded that generation before the page plans, the page changes nothing and
+records no error on its job; that publication wakes the next page.
 
 The checkpoint is bound to the actual authority/storage generation, filesystem,
 node, shard configurations and maintenance options. Main obtains the generation
@@ -47,8 +50,9 @@ old generation was retired; it cannot reuse old publication permission.
 That incomplete outcome requests resumption through the existing scheduler even
 if a transient work probe is empty. It cannot acknowledge mounted recovery or
 completed reconciliation. A routine call with no saved turn, and a source-fence
-Pending that makes no progress, remain `Deferred` with the existing retry pacing. Protocol
-reads continue to preempt both admission and execution.
+Pending that makes no progress, remain `Deferred`: the release of the admission
+they gave way to asks for a probe, and the failed-tick fallback stands behind
+it. Protocol reads continue to preempt both admission and execution.
 
 A returned phase error restarts advisory phase bookkeeping on the next call.
 Earlier phases may need to advance the failed phase's dependencies, such as a

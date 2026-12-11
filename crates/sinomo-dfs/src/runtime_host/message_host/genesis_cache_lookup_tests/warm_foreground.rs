@@ -54,7 +54,8 @@ fn warm_negative(name: &str, kind: u8) {
             desired_replica_node_ids: vec![local.clone()],
         };
         assert!(!daemon_dfs_message_preempts_maintenance(
-            &command.routed_message.message
+            &command.routed_message.message,
+            crate::DfsRequestOrigin::Foreground,
         ));
     }
     let owner = require_daemon_dfs_data_owner_lock(&DaemonPaths::new(&data)).unwrap();
@@ -64,6 +65,7 @@ fn warm_negative(name: &str, kind: u8) {
             &paths,
             &peer,
             &command,
+            crate::DfsRequestOrigin::Foreground,
             Some(&preflight),
             &runtime,
             &owner,
@@ -111,6 +113,7 @@ fn warm_negative(name: &str, kind: u8) {
                         &worker_paths,
                         &worker_peer,
                         &command,
+                        crate::DfsRequestOrigin::Foreground,
                         Some(&worker_preflight),
                         &worker_runtime,
                         &worker_owner,
@@ -142,6 +145,7 @@ fn warm_negative(name: &str, kind: u8) {
             &paths,
             &peer,
             &command,
+            crate::DfsRequestOrigin::Foreground,
             Some(&preflight),
             &runtime,
             &owner,

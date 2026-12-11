@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt as _;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::{DfsCommittedWork, DfsError};
@@ -896,6 +896,14 @@ impl MountedSifsMutationRecoveryClaim {
 }
 
 impl MountedSifsMutationOutboxStore {
+    /// The outbox of `data_dir`, if one was ever opened there; opens nothing.
+    pub(crate) fn existing(data_dir: &SinomoDataDir) -> Result<Option<Self>, DfsError> {
+        if !data_dir.dfs_dir().join(OUTBOX_DIRECTORY).is_dir() {
+            return Ok(None);
+        }
+        Self::new(data_dir).map(Some)
+    }
+
     pub fn new(data_dir: &SinomoDataDir) -> Result<Self, DfsError> {
         data_dir
             .ensure_root_layout()
@@ -1038,6 +1046,7 @@ impl MountedSifsMutationOutboxStore {
             &mut scan_budget,
             &mut session_phase_remaining,
             sharing,
+            &mut HostMountSessionWaits::default(),
         )?;
         if sessions != HostMountSessionScan::AllDead
             && !(sharing.is_some() && sessions == HostMountSessionScan::ActiveFuse)
@@ -1373,6 +1382,20 @@ impl MountedSifsMutationOutboxStore {
         self.scan_unlocked().map(|scan| scan.status)
     }
 
+    /// The status and what its blocked markers wait on.
+    pub fn status_with_waits(
+        &self,
+    ) -> Result<
+        (
+            MountedSifsMutationOutboxStatus,
+            MountedSifsMutationBlockedWaits,
+        ),
+        DfsError,
+    > {
+        let _store_lock = lock_file_exclusive(&self.root.join(STORE_LOCK_FILE))?;
+        self.scan_unlocked().map(|scan| (scan.status, scan.waits))
+    }
+
     /// Deterministic bounded snapshot for marker-specific live re-probes. The
     /// returned IDs include live/deferred markers; recovery still requires an
     /// authoritative lock/session claim.
@@ -1519,6 +1542,7 @@ impl MountedSifsMutationOutboxStore {
         // pending bound or hides newer work.
         let mut pending = BTreeMap::<PathBuf, Option<MountedSifsMutationOutboxMarker>>::new();
         let mut referenced_sessions = BTreeSet::new();
+        let mut waits = MountedSifsMutationBlockedWaits::default();
         let operations = self.root.join(OPERATIONS_DIRECTORY);
         let mut operation_scan_complete = false;
         if !budget.limit_reached() && operation_phase_remaining > 0 {
@@ -1551,6 +1575,7 @@ impl MountedSifsMutationOutboxStore {
                     status.total_marker_count += 1;
                     status.pending_marker_count += 1;
                     status.malformed_marker_count += 1;
+                    waits.awaiting_repair += 1;
                     continue;
                 }
                 let state_path = directory.join(STATE_FILE);
@@ -1563,11 +1588,13 @@ impl MountedSifsMutationOutboxStore {
                     }
                     Ok(_) | Err(_) => {
                         if self.try_prune_completed_corrupt_operation(&directory)? {
+                            budget.removed_entries += 1;
                             continue;
                         }
                         if !state_path.exists()
                             && self.try_prune_state_less_operation(&directory)?
                         {
+                            budget.removed_entries += 1;
                             continue;
                         }
                         status.total_marker_count += 1;
@@ -1585,6 +1612,7 @@ impl MountedSifsMutationOutboxStore {
                 }
                 if is_terminal_phase(&marker.phase) {
                     if self.try_prune_terminal_operation(&directory, &marker)? {
+                        budget.removed_entries += 1;
                         continue;
                     }
                     status.total_marker_count += 1;
@@ -1619,6 +1647,10 @@ impl MountedSifsMutationOutboxStore {
         }
         let mut full_recovery_sessions_dead = (!preparing_sessions_complete)
             .then_some(HostMountSessionScan::ScanLimitExceeded);
+        let mut session_waits = HostMountSessionWaits {
+            scan_limit: !preparing_sessions_complete,
+            ..HostMountSessionWaits::default()
+        };
 
         let mut pending_marker_ids = Vec::new();
         let mut recovery_candidate_marker_ids = Vec::new();
@@ -1637,8 +1669,14 @@ impl MountedSifsMutationOutboxStore {
                 };
                 pending_marker_ids.push(marker_id.clone());
                 match lock_liveness(&lease_path)? {
-                    LeaseLiveness::Live => status.live_marker_count += 1,
-                    LeaseLiveness::Unproven => status.unproven_session_marker_count += 1,
+                    LeaseLiveness::Live => {
+                        status.live_marker_count += 1;
+                        waits.wait_on(&lease_path);
+                    }
+                    LeaseLiveness::Unproven => {
+                        status.unproven_session_marker_count += 1;
+                        waits.awaiting_repair += 1;
+                    }
                     LeaseLiveness::Dead => {
                         let sessions_dead = match full_recovery_sessions_dead {
                             Some(value) => value,
@@ -1646,6 +1684,7 @@ impl MountedSifsMutationOutboxStore {
                                 let value = self.scan_recovery_sessions_with_budget(
                                     budget,
                                     &mut session_phase_remaining,
+                                    &mut session_waits,
                                 )?;
                                 full_recovery_sessions_dead = Some(value);
                                 value
@@ -1658,6 +1697,7 @@ impl MountedSifsMutationOutboxStore {
                             }
                             HostMountSessionScan::ActiveFuse | HostMountSessionScan::Blocked => {
                                 status.unproven_session_marker_count += 1;
+                                waits.wait_on_sessions(&session_waits);
                             }
                             HostMountSessionScan::ScanLimitExceeded => {
                                 status.directory_scan_limit_exceeded = true;
@@ -1670,8 +1710,14 @@ impl MountedSifsMutationOutboxStore {
             };
             pending_marker_ids.push(marker.marker_id.clone());
             match lock_liveness(&lease_path)? {
-                LeaseLiveness::Live => status.live_marker_count += 1,
-                LeaseLiveness::Unproven => status.unproven_session_marker_count += 1,
+                LeaseLiveness::Live => {
+                    status.live_marker_count += 1;
+                    waits.wait_on(&lease_path);
+                }
+                LeaseLiveness::Unproven => {
+                    status.unproven_session_marker_count += 1;
+                    waits.awaiting_repair += 1;
+                }
                 LeaseLiveness::Dead => match marker_recovery_kind(&marker.phase) {
                     Some(MountedSifsMutationRecoveryKind::Exact) => {
                         status.exact_recovery_marker_count += 1;
@@ -1690,6 +1736,7 @@ impl MountedSifsMutationOutboxStore {
                                 let value = self.scan_recovery_sessions_with_budget(
                                     budget,
                                     &mut session_phase_remaining,
+                                    &mut session_waits,
                                 )?;
                                 full_recovery_sessions_dead = Some(value);
                                 value
@@ -1711,8 +1758,14 @@ impl MountedSifsMutationOutboxStore {
                             HostMountSessionScan::ActiveFuse | HostMountSessionScan::Blocked => {
                                 if self.session_liveness(&marker.origin)? == LeaseLiveness::Live {
                                     status.deferred_live_session_marker_count += 1;
+                                    waits.wait_on(
+                                        &self
+                                            .session_directory(&marker.origin.mount_session_id)
+                                            .join(LEASE_FILE),
+                                    );
                                 } else {
                                     status.unproven_session_marker_count += 1;
+                                    waits.wait_on_sessions(&session_waits);
                                 }
                             }
                             HostMountSessionScan::ScanLimitExceeded => {
@@ -1745,10 +1798,12 @@ impl MountedSifsMutationOutboxStore {
         if !self.prune_optional_directories(budget, &mut cleanup_phase_remaining)? {
             status.directory_scan_limit_exceeded = true;
         }
+        waits.removed_entries = budget.removed_entries;
         Ok(MountedSifsMutationBoundedScan {
             status,
             pending_marker_ids,
             recovery_candidate_marker_ids,
+            waits,
         })
     }
 
@@ -1816,6 +1871,7 @@ impl MountedSifsMutationOutboxStore {
         let scan = self.scan_recovery_sessions_with_budget(
             &mut budget,
             &mut session_phase_remaining,
+            &mut HostMountSessionWaits::default(),
         )?;
         match (scan, origin) {
             (HostMountSessionScan::AllDead, _) => Ok(true),
@@ -1832,19 +1888,25 @@ impl MountedSifsMutationOutboxStore {
         &self,
         budget: &mut MountedSifsMutationDirectoryScanBudget,
         session_phase_remaining: &mut usize,
+        waits: &mut HostMountSessionWaits,
     ) -> Result<HostMountSessionScan, DfsError> {
-        self.scan_host_sessions_with_budget(budget, session_phase_remaining, None)
+        self.scan_host_sessions_with_budget(budget, session_phase_remaining, None, waits)
     }
 
+    /// Proves every host-mount session dead, or names what stops the proof
+    /// in `waits`: the live session leases met, or an entry no lease release
+    /// changes.
     fn scan_host_sessions_with_budget(
         &self,
         budget: &mut MountedSifsMutationDirectoryScanBudget,
         session_phase_remaining: &mut usize,
         joining_fuse: Option<&str>,
+        waits: &mut HostMountSessionWaits,
     ) -> Result<HostMountSessionScan, DfsError> {
         let mut proof = HostMountSessionScan::AllDead;
         let sessions = self.root.join(SESSIONS_DIRECTORY);
         if budget.limit_reached() || *session_phase_remaining == 0 {
+            waits.scan_limit = true;
             return Ok(HostMountSessionScan::ScanLimitExceeded);
         }
         let mut entries =
@@ -1856,6 +1918,7 @@ impl MountedSifsMutationOutboxStore {
                     return Ok(proof);
                 }
                 MountedSifsMutationDirectoryScanStep::LimitExceeded => {
+                    waits.scan_limit = true;
                     return Ok(HostMountSessionScan::ScanLimitExceeded);
                 }
             };
@@ -1865,19 +1928,25 @@ impl MountedSifsMutationOutboxStore {
                 .map_err(|source| lock_error(&directory, source))?
                 .is_dir()
             {
+                waits.awaiting_repair = true;
                 return Ok(HostMountSessionScan::Blocked);
             }
             let marker: MountedSifsHostMountSessionMarker =
                 match read_bounded_sobj(&directory.join(STATE_FILE)) {
                     Ok(marker) => marker,
-                    Err(_) => return Ok(HostMountSessionScan::Blocked),
+                    Err(_) => {
+                        waits.awaiting_repair = true;
+                        return Ok(HostMountSessionScan::Blocked);
+                    }
                 };
             if validate_session_marker(&marker).is_err()
                 || directory != self.session_directory(&marker.session_id)
             {
+                waits.awaiting_repair = true;
                 return Ok(HostMountSessionScan::Blocked);
             }
-            match lock_liveness(&directory.join(LEASE_FILE))? {
+            let lease = directory.join(LEASE_FILE);
+            match lock_liveness(&lease)? {
                 LeaseLiveness::Dead => {}
                 LeaseLiveness::Live
                     if marker.adapter == MountedSifsMutationAdapter::Fuse
@@ -1886,8 +1955,16 @@ impl MountedSifsMutationOutboxStore {
                         && joining_fuse != Some(marker.mount_identity.as_str()) =>
                 {
                     proof = HostMountSessionScan::ActiveFuse;
+                    waits.leases.push(lease);
                 }
-                _ => return Ok(HostMountSessionScan::Blocked),
+                LeaseLiveness::Live => {
+                    waits.leases.push(lease);
+                    return Ok(HostMountSessionScan::Blocked);
+                }
+                LeaseLiveness::Unproven => {
+                    waits.awaiting_repair = true;
+                    return Ok(HostMountSessionScan::Blocked);
+                }
             }
         }
     }
@@ -2100,6 +2177,7 @@ impl MountedSifsMutationOutboxStore {
             drop(state_lock);
             drop(lease);
             self.retire_session_directory(&directory, &current.session_id)?;
+            budget.removed_entries += 1;
         }
     }
 
@@ -2250,6 +2328,7 @@ impl MountedSifsMutationOutboxStore {
                 }
             }
             remove_empty_directory_durable(&directory)?;
+            budget.removed_entries += 1;
         }
     }
 
@@ -2484,6 +2563,9 @@ struct MountedSifsMutationDirectoryScanBudget {
     remaining_entries: usize,
     visited_entries: usize,
     deadline: Instant,
+    /// Entries this scan removed: its progress through a tree wider than one
+    /// scan's bound.
+    removed_entries: usize,
 }
 
 #[derive(Debug)]
@@ -2507,6 +2589,7 @@ impl MountedSifsMutationDirectoryScanBudget {
             remaining_entries: max_entries,
             visited_entries: 0,
             deadline: started.checked_add(timeout).unwrap_or(started),
+            removed_entries: 0,
         }
     }
 
@@ -2555,6 +2638,98 @@ struct MountedSifsMutationBoundedScan {
     status: MountedSifsMutationOutboxStatus,
     pending_marker_ids: Vec<MountedSifsMutationMarkerId>,
     recovery_candidate_marker_ids: Vec<MountedSifsMutationMarkerId>,
+    waits: MountedSifsMutationBlockedWaits,
+}
+
+/// A lease a blocked marker waits on: the operation lease of a marker its
+/// mount still holds, or a host-mount session lease that keeps a marker's
+/// recovery from proving its sessions dead. Its release, by its holder's drop
+/// or by the OS when the holder's process ends, is the event after which the
+/// outbox classifies that marker again.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct MountedSifsMutationBlockingLease(PathBuf);
+
+impl MountedSifsMutationBlockingLease {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Blocks until the lease is released, returning at once when it is
+    /// released or gone already. A holder in this process releases it when
+    /// its lease drops; a holder in another process when it unlocks or ends.
+    /// The wait takes the lock only to learn of the release and lets it go at
+    /// once, so it never holds the lease against a mount or recovery.
+    pub fn wait_released(&self) -> Result<(), DfsError> {
+        let path = self.path();
+        {
+            let mut locks = process_locks()
+                .lock()
+                .map_err(|_| outbox_error("mounted-mutation process lock registry is poisoned"))?;
+            while locks.contains(path) {
+                locks = process_lock_released().wait(locks).map_err(|_| {
+                    outbox_error("mounted-mutation process lock registry is poisoned")
+                })?;
+            }
+        }
+        let file = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => return Err(lock_error(path, source)),
+        };
+        FileExt::lock_shared(&file).map_err(|source| lock_error(path, source))?;
+        let _ = FileExt::unlock(&file);
+        Ok(())
+    }
+}
+
+/// What the blocked markers of one bounded scan wait on.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MountedSifsMutationBlockedWaits {
+    /// The leases whose release can unblock a marker.
+    pub leases: BTreeSet<MountedSifsMutationBlockingLease>,
+    /// Blocked markers and entries that only an operator's repair unblocks:
+    /// a malformed entry, or a lease missing or unprovable.
+    pub awaiting_repair: usize,
+    /// Entries the scan removed. A scan stopped at its bound continues at
+    /// once after making progress.
+    pub removed_entries: usize,
+}
+
+impl MountedSifsMutationBlockedWaits {
+    /// Waits on `lease`, unless this process's recovery holds it: the tick
+    /// that holds the claim releases it.
+    fn wait_on(&mut self, lease: &Path) {
+        let claimed = recovery_claimed_leases()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(lease);
+        if !claimed {
+            self.leases
+                .insert(MountedSifsMutationBlockingLease(lease.to_path_buf()));
+        }
+    }
+
+    /// Waits on what keeps the session proof from finding every session dead.
+    /// A proof stopped at the scan's bound waits for the scan to continue.
+    fn wait_on_sessions(&mut self, sessions: &HostMountSessionWaits) {
+        if sessions.awaiting_repair || (sessions.leases.is_empty() && !sessions.scan_limit) {
+            self.awaiting_repair += 1;
+        } else if !sessions.scan_limit {
+            for lease in &sessions.leases {
+                self.wait_on(lease);
+            }
+        }
+    }
+}
+
+/// What stops a session scan's proof that every session is dead: the live
+/// session leases it met, an entry only an operator's repair changes, or the
+/// scan's bound.
+#[derive(Debug, Default)]
+struct HostMountSessionWaits {
+    leases: Vec<PathBuf>,
+    awaiting_repair: bool,
+    scan_limit: bool,
 }
 
 impl HeldLeaseLock {
@@ -2694,6 +2869,13 @@ fn unregister_process_lock(path: &Path) {
     if let Ok(mut locks) = process_locks().lock() {
         locks.remove(path);
     }
+    process_lock_released().notify_all();
+}
+
+/// Signalled whenever this process releases a lease it held.
+fn process_lock_released() -> &'static Condvar {
+    static RELEASED: Condvar = Condvar::new();
+    &RELEASED
 }
 
 fn process_lock_is_held(path: &Path) -> Result<bool, DfsError> {
@@ -3014,6 +3196,7 @@ fn prune_retired_directory_contents(
             }
         }
         remove_empty_directory_durable(&directory)?;
+        budget.removed_entries += 1;
     }
 }
 
@@ -3709,6 +3892,141 @@ mod tests {
                 .expect("acquire released external lock")
                 .expect("released external lease is available"),
         );
+    }
+
+    #[test]
+    fn a_lease_wait_returns_once_its_holder_releases_it() {
+        let root = sinomo_testdir::TestDir::new("mounted-mutation-lease-wait");
+        let wait = |path: &Path| {
+            let lease = MountedSifsMutationBlockingLease(path.to_path_buf());
+            std::thread::spawn(move || lease.wait_released())
+        };
+        // A holder in another process: a second descriptor.
+        let external = root.join("external.lock");
+        let held = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&external)
+            .expect("create external lease");
+        FileExt::try_lock_exclusive(&held).expect("hold external lease");
+        let waiter = wait(&external);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !waiter.is_finished(),
+            "the wait blocks while the lease is held"
+        );
+        drop(held);
+        waiter
+            .join()
+            .expect("waiter thread")
+            .expect("the wait ends at the release");
+        assert_eq!(
+            lock_liveness(&external).expect("external liveness"),
+            LeaseLiveness::Dead,
+            "the waiter lets the lease go"
+        );
+
+        // A holder in this process.
+        let internal = root.join("internal.lock");
+        let lease = HeldLeaseLock::acquire_new(&internal).expect("hold internal lease");
+        let waiter = wait(&internal);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !waiter.is_finished(),
+            "the wait blocks while the lease is held"
+        );
+        drop(lease);
+        waiter
+            .join()
+            .expect("waiter thread")
+            .expect("the wait ends at the release");
+        assert_eq!(
+            lock_liveness(&internal).expect("internal liveness"),
+            LeaseLiveness::Dead
+        );
+
+        MountedSifsMutationBlockingLease(root.join("gone.lock"))
+            .wait_released()
+            .expect("a lease that is gone is released");
+    }
+
+    #[test]
+    fn a_scan_stopped_at_its_bound_reports_the_entries_it_removed() {
+        let (_root, store) = store("mounted-mutation-scan-progress");
+        let retired = store.root().join(RETIRED_SESSIONS_DIRECTORY);
+        for index in 0..6 {
+            fs::create_dir_all(retired.join(format!("stale-{index}"))).unwrap();
+        }
+        let mut budget =
+            MountedSifsMutationDirectoryScanBudget::with_limits(4, Duration::from_secs(60));
+        let scan = store
+            .scan_unlocked_with_budget(&mut budget)
+            .expect("bounded scan");
+        assert!(scan.status.directory_scan_limit_exceeded);
+        assert!(
+            scan.waits.removed_entries > 0,
+            "the bounded scan removed entries, so it continues at once"
+        );
+        let mut full = MountedSifsMutationDirectoryScanBudget::production();
+        let scan = store
+            .scan_unlocked_with_budget(&mut full)
+            .expect("full scan");
+        assert!(!scan.status.directory_scan_limit_exceeded);
+        let mut idle = MountedSifsMutationDirectoryScanBudget::production();
+        let scan = store
+            .scan_unlocked_with_budget(&mut idle)
+            .expect("idle scan");
+        assert_eq!(scan.waits.removed_entries, 0, "nothing left to remove");
+    }
+
+    #[test]
+    fn blocked_markers_name_the_leases_they_wait_on() {
+        let (_root, store) = store("mounted-mutation-blocked-waits");
+        let session = store
+            .open_host_mount_session(MountedSifsMutationAdapter::ExternalProvider, "sync-root")
+            .expect("mount session");
+        let mutation = store
+            .prepare(&session, Some("write-1".to_string()), "write")
+            .expect("prepare marker");
+        let operation_lease = store
+            .operation_directory(&mutation.marker().marker_id)
+            .join(LEASE_FILE);
+        let session_lease = store
+            .session_directory(&mutation.marker().origin.mount_session_id)
+            .join(LEASE_FILE);
+        let (status, waits) = store.status_with_waits().expect("live marker");
+        assert_eq!(status.live_marker_count, 1);
+        assert_eq!(
+            waits,
+            MountedSifsMutationBlockedWaits {
+                leases: BTreeSet::from([MountedSifsMutationBlockingLease(operation_lease)]),
+                ..MountedSifsMutationBlockedWaits::default()
+            },
+            "a marker its mount holds waits on its operation lease"
+        );
+
+        drop(mutation);
+        let (status, waits) = store.status_with_waits().expect("ambiguous marker");
+        assert_eq!(status.deferred_live_session_marker_count, 1);
+        assert_eq!(
+            waits,
+            MountedSifsMutationBlockedWaits {
+                leases: BTreeSet::from([MountedSifsMutationBlockingLease(session_lease)]),
+                ..MountedSifsMutationBlockedWaits::default()
+            },
+            "an ambiguous marker of a live session waits on the session's lease"
+        );
+
+        fs::write(store.root().join(OPERATIONS_DIRECTORY).join("stray"), b"")
+            .expect("write a stray operation entry");
+        let (status, waits) = store.status_with_waits().expect("malformed entry");
+        assert_eq!(status.malformed_marker_count, 1);
+        assert_eq!(
+            waits.awaiting_repair, 1,
+            "only an operator's repair unblocks a malformed entry"
+        );
+        drop(session);
     }
 
     #[test]
@@ -4787,6 +5105,7 @@ mod tests {
                 .scan_recovery_sessions_with_budget(
                     &mut proof_budget,
                     &mut proof_phase_remaining,
+                    &mut HostMountSessionWaits::default(),
                 )
                 .expect("bounded death proof"),
             HostMountSessionScan::ScanLimitExceeded

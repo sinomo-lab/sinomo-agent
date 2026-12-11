@@ -202,6 +202,15 @@ fn a_held_job_read_leaves_its_nodes_other_maintenance_running() {
         },
     );
 
+    // The node's own maintenance, woken by the same events, may hold the
+    // global writer while one of its background ticks runs. The test's turn
+    // must not leave it held: once no background tick is in flight, the
+    // writer is free.
+    let maintenance_root = cluster._runtime.data_dir(&root_node).root();
+    let background_tick_in_flight = || {
+        use crate::maintenance::phase_runs::{FULL_TICK_COMPLETION, FULL_TICK_LAUNCH, count};
+        count(&maintenance_root, FULL_TICK_COMPLETION) < count(&maintenance_root, FULL_TICK_LAUNCH)
+    };
     // A one-step rename job needs a turn per remaining step.
     let other = cluster
         .replica
@@ -232,12 +241,18 @@ fn a_held_job_read_leaves_its_nodes_other_maintenance_running() {
             "each turn ends while the read is held: {:?}",
             tick.outcome
         );
-        assert!(
-            !cluster
-                ._runtime
-                .main_global_writer_holds(&root_node)
-                .unwrap()
-        );
+        let writer_check = Instant::now() + Duration::from_secs(5);
+        while cluster
+            ._runtime
+            .main_global_writer_holds(&root_node)
+            .unwrap()
+        {
+            assert!(
+                background_tick_in_flight() && Instant::now() < writer_check,
+                "the test's turn left the global writer held"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     assert!(
         crate::read_handoff::waiting(&root, &job_owner(&job)),

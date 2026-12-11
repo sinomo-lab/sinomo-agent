@@ -23,6 +23,155 @@ pub(crate) fn notify_daemon_dfs_maintenance_work_for_paths(paths: &DaemonPaths) 
     }
 }
 
+pub(crate) fn daemon_dfs_maintenance_probe_notify(
+    data_dir: &SinomoDataDir,
+) -> Result<Arc<tokio::sync::Notify>, DaemonError> {
+    let host = dfs_runtime_host(data_dir)?;
+    Ok(Arc::clone(&host.maintenance_probe_notify))
+}
+
+/// An input of the maintenance probe changed, such as a placement job, a
+/// membership handoff, its completion proof or a shard's assignment: ask the
+/// node's maintenance to probe for work. The probe runs a tick only when the
+/// change left work for this node. Requests made before a probe runs
+/// coalesce into it.
+pub(crate) fn request_daemon_dfs_maintenance_probe(data_dir: &SinomoDataDir) {
+    let Ok(notify) = daemon_dfs_maintenance_probe_notify(data_dir) else {
+        return;
+    };
+    metrics::counter!("sinomo.dfs.background.wakes", "worker" => "maintenance_probe").increment(1);
+    notify.notify_one();
+}
+
+/// Waits, on a thread per lease, for each lease a blocked mounted-mutation
+/// marker waits on, and asks for a maintenance probe once it is released:
+/// by its holder's drop, or by the OS when the holder's process ends. A
+/// lease already waited on is not waited on twice. Returns whether every
+/// lease has a waiter.
+pub(crate) fn watch_daemon_dfs_mounted_mutation_leases(
+    data_dir: &SinomoDataDir,
+    leases: &[sinomo_dfs::MountedSifsMutationBlockingLease],
+) -> bool {
+    static WATCHED: std::sync::OnceLock<Mutex<BTreeSet<PathBuf>>> = std::sync::OnceLock::new();
+    let watched = WATCHED.get_or_init(Default::default);
+    let watching = |lease: &sinomo_dfs::MountedSifsMutationBlockingLease, watch: bool| {
+        let mut watched = watched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if watch {
+            watched.insert(lease.path().to_path_buf())
+        } else {
+            watched.remove(lease.path())
+        }
+    };
+    let mut every_lease_watched = true;
+    for lease in leases {
+        if !watching(lease, true) {
+            continue;
+        }
+        let data_dir = data_dir.clone();
+        let waited = lease.clone();
+        let spawned = std::thread::Builder::new()
+            .name("sinomo-dfs-mounted-lease".to_string())
+            .spawn(move || {
+                if let Err(error) = waited.wait_released() {
+                    tracing::warn!(
+                        %error,
+                        lease = %waited.path().display(),
+                        "DFS mounted-mutation lease wait failed; probing the outbox again"
+                    );
+                }
+                watching(&waited, false);
+                request_daemon_dfs_maintenance_probe(&data_dir);
+            });
+        if let Err(error) = spawned {
+            watching(lease, false);
+            tracing::warn!(
+                %error,
+                lease = %lease.path().display(),
+                "DFS mounted-mutation lease waiter did not start"
+            );
+            every_lease_watched = false;
+        }
+    }
+    every_lease_watched
+}
+
+/// Announce the mounted-mutation outbox entries awaiting an operator's
+/// repair whenever their number changes. They are probed only on events, so
+/// the announcement and the operator status are how they reach the operator.
+pub(crate) async fn report_daemon_dfs_mounted_mutation_repairs(
+    data_dir: &SinomoDataDir,
+    awaiting_repair: usize,
+) {
+    static REPORTED: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+    let previous = REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(data_dir.root(), awaiting_repair)
+        .unwrap_or(0);
+    if previous == awaiting_repair {
+        return;
+    }
+    if awaiting_repair > 0 {
+        tracing::warn!(
+            awaiting_repair,
+            "DFS mounted-mutation outbox entries await an operator's repair"
+        );
+    }
+    let Ok(Some(host)) = registered_dfs_runtime_host(data_dir) else {
+        return;
+    };
+    let Some(events) = host.event_client.as_ref() else {
+        return;
+    };
+    let Ok(state) = sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(
+        &ClusterPaths::new(data_dir),
+    ) else {
+        return;
+    };
+    let publication = dfs_mounted_mutation_event_publication();
+    let payload = match serde_json::to_value(sinomo_dfs::DfsMountedMutationRepairNeeded {
+        awaiting_repair,
+    }) {
+        Ok(payload) => payload,
+        Err(error) => {
+            tracing::warn!(%error, "DFS mounted-mutation repair payload could not be encoded");
+            return;
+        }
+    };
+    let mut envelope = sinomo_core::EventEnvelope::new(
+        sinomo_core::Id::generate(),
+        time::OffsetDateTime::now_utc(),
+        state.local_node_id.clone(),
+        sinomo_core::Source::new("component/sinomo-dfs").expect("static DFS event source"),
+        sinomo_core::EventKind::new(publication.kind.clone()).expect("static DFS event kind"),
+        sinomo_core::Salience::new(0.6).expect("static DFS event salience"),
+        sinomo_core::Confidence::new(1.0).expect("static DFS event confidence"),
+        sinomo_core::RoutingMetadata::new(
+            sinomo_core::RoutingScope::Local,
+            sinomo_core::LatencyClass::Reactive,
+            sinomo_core::PrivacyClass::Derived,
+        ),
+    )
+    .with_payload(payload);
+    envelope.evidence.refs.push(sinomo_core::EvidenceRef::new(
+        format!("sinomo-dfs:mounted-mutation-outbox/{}", state.local_node_id),
+        sinomo_core::EvidenceKind::Other,
+    ));
+    if let Err(error) = events.publish(&publication, envelope).await {
+        tracing::warn!(%error, "DFS mounted-mutation repair event publication failed");
+    }
+}
+
+pub(crate) fn dfs_mounted_mutation_event_publication() -> sinomo_module::ComponentEventPublication {
+    sinomo_module::ComponentEventPublication::new(
+        sinomo_dfs::DFS_MOUNTED_MUTATION_REPAIR_NEEDED_EVENT_KIND,
+        sinomo_dfs::DFS_MOUNTED_MUTATION_EVENT_SCHEMA_ID,
+        sinomo_dfs::DFS_MOUNTED_MUTATION_EVENT_SCHEMA_VERSION,
+    )
+}
+
 static RECONCILIATION_COUNTERS: std::sync::OnceLock<Mutex<BTreeMap<PathBuf, u64>>> =
     std::sync::OnceLock::new();
 
@@ -744,7 +893,6 @@ fn daemon_dfs_pending_maintenance_work_with_topology(
     if !cluster_paths.state.exists() {
         return Ok(DaemonDfsPendingMaintenanceWork::default());
     }
-    let now_unix_nanos = daemon_dfs_now_unix_nanos();
     // Routine scheduling observes only indexed metadata work queues and their
     // bounded retry records. Content-store inventory (reservations, manifests,
     // versions, blobs, and orphan observations) is deliberately excluded:
@@ -752,6 +900,7 @@ fn daemon_dfs_pending_maintenance_work_with_topology(
     // to daemon startup, notification handling, or an idle safety poll.
     let DaemonDfsMaintenanceMetadataObservation {
         summary,
+        primary_pending_namespace_job_count,
         metadata_shard_statuses,
         write_intents,
         repair_views,
@@ -823,7 +972,7 @@ fn daemon_dfs_pending_maintenance_work_with_topology(
     let mut work = daemon_dfs_pending_work_from_records(
         summary.pending_write_count,
         summary.pending_repair_count,
-        summary.pending_namespace_job_count,
+        primary_pending_namespace_job_count,
         actionable_placement_reconciliation_count,
         &write_intents,
         &receipt_records,
@@ -834,7 +983,6 @@ fn daemon_dfs_pending_maintenance_work_with_topology(
         &offline_node_ids,
         &state.local_node_id,
         pending_local_membership_handoff_count,
-        now_unix_nanos,
     );
     work.completed_local_primary_handoff_rebind_count =
         completed_local_primary_handoff_rebind_count;

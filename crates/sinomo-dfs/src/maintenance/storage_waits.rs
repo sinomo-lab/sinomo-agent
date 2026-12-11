@@ -15,13 +15,15 @@
 //! The refusal also records, per job, the step it refused and the shards it
 //! waits on. While the job's durable record still runs that step next, the
 //! coordinator reports the job as waiting on those shards (in its
-//! count-contribution pages); any later step of the job changes its next
+//! count-contribution pages), and neither the job nor the namespace request
+//! that started it runs again; any later step of the job changes its next
 //! frame and ends the report, and an activation of one of the shards drops
 //! the job's record.
 //!
-//! The records live in memory. After a restart the startup maintenance pass
-//! runs every Running job again, and a step that still waits records its
-//! shard anew.
+//! The records live in memory and belong to one run of the node's DFS
+//! runtime: a starting runtime drops the node's records, its startup
+//! maintenance pass runs every Running job again, and a step that still waits
+//! records its shard anew.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -40,6 +42,9 @@ static PARKED: Mutex<BTreeMap<NodeId, BTreeSet<DfsMetadataShardStorageKey>>> =
 struct JobPark {
     frame: DfsNamespaceJobFrame,
     shards: BTreeSet<DfsMetadataShardId>,
+    /// The requester and request id of the namespace request that started
+    /// the job.
+    origin: Option<(NodeId, String)>,
 }
 
 type JobKey = (DfsFileSystemId, String);
@@ -69,6 +74,10 @@ pub(crate) fn record_job_parked_on_shard_storage(
             JobPark {
                 frame: frame.clone(),
                 shards,
+                origin: job
+                    .origin
+                    .as_ref()
+                    .map(|origin| (origin.requester_node_id.clone(), origin.request_id.clone())),
             },
         );
 }
@@ -90,6 +99,29 @@ pub(crate) fn job_storage_waits(
         .filter(|park| job.pending_frames.last() == Some(&park.frame))
         .map(|park| park.shards.iter().cloned().collect())
         .unwrap_or_default()
+}
+
+/// The job of `file_system_id` that the request `request_id` of
+/// `requester_node_id` started and that `node` recorded as parked, if any.
+/// [`job_storage_waits`] says whether that job, as its record now stands,
+/// still waits.
+pub(crate) fn parked_job_of_request(
+    node: &NodeId,
+    file_system_id: &DfsFileSystemId,
+    requester_node_id: &NodeId,
+    request_id: &str,
+) -> Option<String> {
+    let parks = JOB_PARKS.lock().unwrap_or_else(|error| error.into_inner());
+    parks
+        .get(node)?
+        .iter()
+        .find_map(|((job_file_system_id, job_id), park)| {
+            (job_file_system_id == file_system_id
+                && park.origin.as_ref().is_some_and(|(requester, request)| {
+                    requester == requester_node_id && request == request_id
+                }))
+            .then(|| job_id.clone())
+        })
 }
 
 /// Remove `node`'s record of the job `job_id`, returning the shards it last
@@ -128,6 +160,18 @@ pub(crate) fn record_parked_on_shard_storage(
         .entry(node.clone())
         .or_default()
         .extend(shards);
+}
+
+/// Drop every record of `node`, as its DFS runtime starts.
+pub(crate) fn forget_node(node: &NodeId) {
+    JOB_PARKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(node);
+    PARKED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(node);
 }
 
 /// Take `node`'s records for the `activated` shards. Returns whether any work
