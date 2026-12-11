@@ -1010,48 +1010,25 @@ impl ResidentLocalMetadataShardSlot {
     }
 
     /// Return a bounded operator projection without waiting for ownership of
-    /// the shard backend. A checked-out shard deliberately serves the last
-    /// completed generation. An unopened shard serves a startup-inspected
-    /// projection when present; otherwise it is reported as unavailable instead
-    /// of being hydrated by an operator read.
+    /// the shard backend. Whatever the slot's open state (unopened, opening,
+    /// checked out, or its state lock held by its opener), it serves the last
+    /// completed generation, or the projection startup inspected. A slot with
+    /// neither is reported as unhydrated instead of being hydrated by an
+    /// operator read.
     fn bounded_status_snapshot(&self) -> Result<ResidentLocalMetadataShardStatusSnapshot> {
-        let state = match self.state.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::WouldBlock) => return self.last_status_snapshot(),
-            Err(TryLockError::Poisoned(error)) => {
-                return Err(MetadataBackendError::Serde(format!(
-                    "resident metadata shard {} state lock failed: {error}",
-                    self.config.shard_id
-                )));
-            }
-        };
-        match &*state {
-            ResidentLocalMetadataShardState::Available(_) => self.last_status_snapshot(),
-            ResidentLocalMetadataShardState::Opening
-            | ResidentLocalMetadataShardState::CheckedOut => self.last_status_snapshot(),
-            ResidentLocalMetadataShardState::Unopened => match self.last_status_snapshot() {
-                Ok(snapshot) => Ok(snapshot),
-                Err(MetadataBackendError::StatusUnavailable { .. }) => {
-                    Err(MetadataBackendError::StatusUnhydrated {
-                        shard_id: DfsMetadataShardId::new(self.config.shard_id.clone()),
-                    })
-                }
-                Err(error) => Err(error),
-            },
+        if let Err(TryLockError::Poisoned(error)) = self.state.try_lock() {
+            return Err(MetadataBackendError::Serde(format!(
+                "resident metadata shard {} state lock failed: {error}",
+                self.config.shard_id
+            )));
         }
-    }
-
-    fn last_status_snapshot(&self) -> Result<ResidentLocalMetadataShardStatusSnapshot> {
         self.operator_status
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .snapshot
             .clone()
-            .ok_or_else(|| MetadataBackendError::StatusUnavailable {
-                reason: format!(
-                    "resident metadata shard {} has no completed generation for bounded status",
-                    self.config.shard_id
-                ),
+            .ok_or_else(|| MetadataBackendError::StatusUnhydrated {
+                shard_id: DfsMetadataShardId::new(self.config.shard_id.clone()),
             })
     }
 
@@ -4278,6 +4255,77 @@ mod lazy_replica_slot_tests {
             None,
             "missing local identity must fail closed"
         );
+    }
+
+    /// A held copy that has never completed a generation is unhydrated
+    /// whatever its open state: while it opens, while its opener holds the
+    /// state lock, and while it is checked out. For a non-primary that is the
+    /// typed omission, never an untyped unavailable reason.
+    #[test]
+    fn never_completed_replica_status_is_unhydrated_while_it_opens() {
+        let root = sinomo_testdir::TestDir::new("dfs-bounded-status-unhydrated-opening");
+        let metadata_root = native_metadata_data(root.path());
+        let local_node_id = node("bounded-status-opening-local");
+        let shards = configs(&local_node_id);
+        let replica_id = DfsMetadataShardId::new(&shards[1].shard_id);
+        let resident = LocalShardedMetadataBackend::new_with_replica_repair(
+            &metadata_root,
+            shards,
+            &local_node_id,
+        )
+        .expect("open a topology with a deferred local replica")
+        .into_resident();
+        let slot = resident
+            .inner
+            .shards
+            .get(&replica_id)
+            .expect("resident slot of the local replica");
+        assert_ne!(slot.config.primary_node_id, local_node_id);
+        assert!(slot.config.replica_node_ids.contains(&local_node_id));
+        slot.operator_status
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .snapshot = None;
+        let assert_unhydrated = |label: &str| {
+            let typed = slot.bounded_status_snapshot();
+            assert!(
+                matches!(&typed, Err(MetadataBackendError::StatusUnhydrated { shard_id })
+                    if *shard_id == replica_id),
+                "{label}: {typed:?}"
+            );
+            let snapshot = resident
+                .bounded_status_snapshot()
+                .expect("bounded status with a replica that never completed");
+            assert!(
+                snapshot.incomplete_reasons.is_empty(),
+                "{label}: {:?}",
+                snapshot.incomplete_reasons
+            );
+            assert!(
+                snapshot.bounded_omissions.iter().any(|omission| matches!(
+                    omission,
+                    DfsOperatorStatusOmission::NonPrimaryResidentMetadataNotHydrated {
+                        shard_id, ..
+                    } if *shard_id == replica_id
+                )),
+                "{label}: {:?}",
+                snapshot.bounded_omissions
+            );
+        };
+
+        *slot.state.lock().unwrap_or_else(|error| error.into_inner()) =
+            ResidentLocalMetadataShardState::Opening;
+        assert_unhydrated("opening");
+        {
+            let _opener = slot.state.lock().unwrap_or_else(|error| error.into_inner());
+            assert_unhydrated("state lock held by its opener");
+        }
+        *slot.state.lock().unwrap_or_else(|error| error.into_inner()) =
+            ResidentLocalMetadataShardState::CheckedOut;
+        assert_unhydrated("checked out");
+        *slot.state.lock().unwrap_or_else(|error| error.into_inner()) =
+            ResidentLocalMetadataShardState::Unopened;
+        assert_unhydrated("unopened");
     }
 
     #[test]
