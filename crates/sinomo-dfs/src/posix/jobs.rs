@@ -952,7 +952,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     &job.file_system_id, &job.root_path, &job.job_id,
                 )
                 .map_err(DfsPosixError::from)?;
-            self.sync_metadata_shard_to_quorum(&target, None)
+            self.sync_metadata_checkpoint_to_commit_rule(&target, None)
                 .map_err(DfsPosixError::from)?;
         }
         if ended {

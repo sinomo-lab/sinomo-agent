@@ -1604,6 +1604,31 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         )
     }
 
+    /// Certify `target`, a checkpoint of a namespace job or one of its phases
+    /// on a shard this node is primary of, as a commit there is certified:
+    /// against the shard's write set at the current generation once the
+    /// shard is switched, so a configured member outside the write set, such
+    /// as a lost primary, is not waited for; against the configured members
+    /// on the all-member rule. A write set below the shard's W floor
+    /// certifies nothing, and the checkpoint stays retryable.
+    pub(crate) fn sync_metadata_checkpoint_to_commit_rule(
+        &mut self,
+        target: &DfsMetadataQuorumSyncTarget,
+        timeout: impl Into<Option<Duration>>,
+    ) -> Result<DfsMetadataQuorumSyncCertificate, DfsError> {
+        let timeout: Option<Duration> = timeout.into();
+        match self.sync_metadata_shard_to_write_set(target, timeout)? {
+            Some(DfsWriteSetSync::Certified(certificate)) => Ok(certificate),
+            Some(DfsWriteSetSync::BelowFloor { write_set, floor }) => Err(DfsError::Distributed {
+                message: format!(
+                    "metadata shard {}'s write set of {write_set} is below its floor {floor}",
+                    target.shard_id.0
+                ),
+            }),
+            None => self.sync_metadata_shard_to_quorum(target, timeout),
+        }
+    }
+
     /// On a write-set shard, certify `target` against the write set and the
     /// pending adds at the retained generation: each of them durably holds
     /// the frozen prefix. Only write-set members can take over, so a majority
