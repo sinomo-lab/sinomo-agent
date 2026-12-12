@@ -8936,7 +8936,7 @@ impl SifsBrowser {
 
     pub fn list_if_exists(&self, path: &str) -> Result<Vec<SifsEntry>, String> {
         let entries = match &self.backend {
-            SifsBrowserBackend::Local(backend) => match backend.list_dir(path) {
+            SifsBrowserBackend::Local(backend) => match backend.list_dir_for_optional_read(path) {
                 Ok(entries) => entries
                     .into_iter()
                     .map(sifs_entry_from_file_manager)

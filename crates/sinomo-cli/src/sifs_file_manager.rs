@@ -1565,9 +1565,20 @@ impl SifsFileManagerBackend {
         Ok(page)
     }
 
+    pub(crate) fn list_dir_for_optional_read(
+        &self,
+        path: &str,
+    ) -> Result<Vec<FileManagerEntry>, String> {
+        let path = normalize_sifs_path(path)?;
+        if let Some(client) = self.resident_client(None, false)? {
+            return resident_sifs_list(&client, &path, ResidentList::Optional);
+        }
+        self.list_dir(&path)
+    }
+
     pub(crate) fn list_dir_shallow(&self, path: &str) -> Result<Vec<FileManagerEntry>, String> {
         if let Some(client) = self.resident_client(None, false)? {
-            return resident_sifs_list(&client, &normalize_sifs_path(path)?, true);
+            return resident_sifs_list(&client, &normalize_sifs_path(path)?, ResidentList::Shallow);
         }
         let path = normalize_sifs_path(path)?;
         let mut service = self.lock_service()?;
@@ -2825,7 +2836,7 @@ impl FileManagerBackend for SifsFileManagerBackend {
     fn list_dir(&self, path: &str) -> Result<Vec<FileManagerEntry>, String> {
         let path = normalize_sifs_path(path)?;
         if let Some(client) = self.resident_client(None, false)? {
-            return resident_sifs_list(&client, &path, false);
+            return resident_sifs_list(&client, &path, ResidentList::Required);
         }
         let mut service = self.lock_service()?;
         self.refresh_service_peer_targets(&mut service);
@@ -2887,7 +2898,9 @@ impl FileManagerBackend for SifsFileManagerBackend {
     fn directory_entry_count(&self, path: &str) -> Result<usize, String> {
         let path = normalize_sifs_path(path)?;
         if let Some(client) = self.resident_client(None, false)? {
-            return resident_sifs_list(&client, &path, false).map(|entries| entries.len());
+            // The daemon reports the unpaged total even for a zero-row page.
+            return resident_sifs_list_response(&client, &path, ResidentList::Count)
+                .map(|response| response.total_count);
         }
         let mut service = self.lock_service()?;
         self.refresh_service_peer_targets(&mut service);
@@ -3324,42 +3337,19 @@ fn sifs_stat_from_daemon(
     })
 }
 
+enum ResidentList {
+    Required,
+    Shallow,
+    Count,
+    Optional,
+}
+
 fn resident_sifs_list(
     client: &crate::app_api::RemoteSifsBrowser,
     path: &str,
-    shallow: bool,
+    mode: ResidentList,
 ) -> Result<Vec<FileManagerEntry>, String> {
-    let namespace: sinomo_runtime::api::DaemonDfsBrowserStatOutcomeResponse = client.read_rpc(
-        sinomo_runtime::api::DAEMON_DFS_BROWSER_NAMESPACE_LSTAT_ROUTE,
-        &sinomo_runtime::api::DaemonDfsBrowserStatRequest {
-            path: path.to_string(),
-            max_staleness_millis: 0,
-        },
-    )?;
-    namespace
-        .into_result()
-        .map_err(|failure| failure.to_string())?;
-    let response: sinomo_runtime::api::DaemonDfsBrowserListResponse = client
-        .read_rpc(
-            sinomo_runtime::api::DAEMON_DFS_BROWSER_LIST_ROUTE,
-            &sinomo_runtime::api::DaemonDfsBrowserListRequest {
-                path: path.to_string(),
-                shallow,
-                missing_is_empty: false,
-                sort_key: sinomo_runtime::api::DaemonDfsBrowserSortKey::Name,
-                sort_direction: sinomo_runtime::api::DaemonDfsBrowserSortDirection::Ascending,
-                offset: 0,
-                limit: None,
-                include_metadata: false,
-            },
-        )
-        .map_err(|detail| {
-            sinomo_runtime::api::DaemonDfsBrowserReadFileFailure::ReadFailed {
-                path: path.to_string(),
-                detail,
-            }
-            .to_string()
-        })?;
+    let response = resident_sifs_list_response(client, path, mode)?;
     Ok(response
         .entries
         .into_iter()
@@ -3370,6 +3360,59 @@ fn resident_sifs_list(
             size: entry.size,
         })
         .collect())
+}
+
+fn resident_sifs_list_response(
+    client: &crate::app_api::RemoteSifsBrowser,
+    path: &str,
+    mode: ResidentList,
+) -> Result<sinomo_runtime::api::DaemonDfsBrowserListResponse, String> {
+    let check_namespace = || -> Result<(), String> {
+        let namespace: sinomo_runtime::api::DaemonDfsBrowserStatOutcomeResponse = client.read_rpc(
+            sinomo_runtime::api::DAEMON_DFS_BROWSER_NAMESPACE_LSTAT_ROUTE,
+            &sinomo_runtime::api::DaemonDfsBrowserStatRequest {
+                path: path.to_string(),
+                max_staleness_millis: 0,
+            },
+        )?;
+        namespace
+            .into_result()
+            .map_err(|failure| failure.to_string())?;
+        Ok(())
+    };
+    // Only an optional read can turn a missing namespace entry into success.
+    // Check it before following the final link so a failed list, including a
+    // dangling target or a deletion racing the list, can never become empty.
+    let optional = matches!(mode, ResidentList::Optional);
+    if optional {
+        check_namespace()?;
+    }
+    client
+        .read_rpc(
+            sinomo_runtime::api::DAEMON_DFS_BROWSER_LIST_ROUTE,
+            &sinomo_runtime::api::DaemonDfsBrowserListRequest {
+                path: path.to_string(),
+                shallow: matches!(mode, ResidentList::Shallow),
+                missing_is_empty: false,
+                sort_key: sinomo_runtime::api::DaemonDfsBrowserSortKey::Name,
+                sort_direction: sinomo_runtime::api::DaemonDfsBrowserSortDirection::Ascending,
+                offset: 0,
+                limit: matches!(mode, ResidentList::Count).then_some(0),
+                include_metadata: false,
+            },
+        )
+        .map_err(|detail| {
+            // The list already resolved the path on success. Only a failure
+            // needs a separate lookup to classify namespace absence.
+            if !optional && let Err(error) = check_namespace() {
+                return error;
+            }
+            sinomo_runtime::api::DaemonDfsBrowserReadFileFailure::ReadFailed {
+                path: path.to_string(),
+                detail,
+            }
+            .to_string()
+        })
 }
 
 fn open_sifs_service_read_only_until(
@@ -5529,11 +5572,14 @@ mod tests {
         let data_dir = SinomoDataDir::new(root.path());
         let list_paths = Arc::new(Mutex::new(Vec::new()));
         let observed = list_paths.clone();
+        let routes = Arc::new(Mutex::new(Vec::new()));
+        let calls = routes.clone();
         let backend =
             resident_contract_backend(&data_dir, move |request| match request.route.as_str() {
                 DAEMON_DFS_BROWSER_NAMESPACE_LSTAT_ROUTE => {
                     let stat: DaemonDfsBrowserStatRequest = request.decode_body().unwrap();
                     assert_eq!(stat.max_staleness_millis, 0);
+                    calls.lock().unwrap().push("lstat");
                     let response = match stat.path.as_str() {
                         "/services/missing" => {
                             DaemonDfsBrowserStatOutcomeResponse::not_found(stat.path)
@@ -5564,7 +5610,19 @@ mod tests {
                     let list: DaemonDfsBrowserListRequest = request.decode_body().unwrap();
                     assert!(!list.missing_is_empty);
                     observed.lock().unwrap().push(list.path.clone());
-                    if list.path == "/services/dangling" {
+                    calls
+                        .lock()
+                        .unwrap()
+                        .push(match (list.shallow, list.limit) {
+                            (true, None) => "shallow",
+                            (false, None) => "list",
+                            (false, Some(0)) => "count",
+                            other => panic!("unexpected list options {other:?}"),
+                        });
+                    if matches!(
+                        list.path.as_str(),
+                        "/services/dangling" | "/services/missing"
+                    ) {
                         return Err(sinomo_runtime::api::DaemonApiError::RemoteService {
                             route: request.route,
                             detail: "SIFS path not found: /services/target".into(),
@@ -5576,9 +5634,9 @@ mod tests {
                         &DaemonDfsBrowserListResponse {
                             node_id: "resident-test-owner".into(),
                             entries: Vec::new(),
-                            total_count: 0,
+                            total_count: if list.limit == Some(0) { 73 } else { 0 },
                             offset: 0,
-                            limit: None,
+                            limit: list.limit,
                         },
                     )
                     .map_err(Into::into)
@@ -5586,6 +5644,28 @@ mod tests {
                 route => panic!("unexpected resident route {route}"),
             });
         assert!(backend.service.get().is_none());
+        assert!(backend.list_dir("/services/dir").unwrap().is_empty());
+        assert!(
+            backend
+                .list_dir_shallow("/services/dir")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(backend.directory_entry_count("/services/dir").unwrap(), 73);
+        assert_eq!(*routes.lock().unwrap(), ["list", "shallow", "count"]);
+        routes.lock().unwrap().clear();
+        let missing = backend.list_dir("/services/missing").unwrap_err();
+        assert_eq!(missing, "SIFS path not found: /services/missing");
+        let dangling = backend.list_dir("/services/dangling").unwrap_err();
+        assert!(
+            dangling.starts_with("SIFS read failed at /services/dangling:"),
+            "{dangling}"
+        );
+        assert!(dangling.contains("/services/target"));
+        assert_eq!(*routes.lock().unwrap(), ["list", "lstat", "list", "lstat"]);
+        routes.lock().unwrap().clear();
+        list_paths.lock().unwrap().clear();
+
         let browser = crate::app_api::SifsBrowser::from_test_local_backend(backend);
         assert!(
             browser
@@ -5598,6 +5678,10 @@ mod tests {
         assert!(dangling.contains("/services/target"));
         assert!(browser.list_if_exists("/services/dir").unwrap().is_empty());
         assert!(browser.list_if_exists("/services/unsupported").is_err());
+        assert_eq!(
+            *routes.lock().unwrap(),
+            ["lstat", "lstat", "list", "lstat", "list", "lstat"]
+        );
         assert_eq!(
             *list_paths.lock().unwrap(),
             ["/services/dangling", "/services/dir"]
