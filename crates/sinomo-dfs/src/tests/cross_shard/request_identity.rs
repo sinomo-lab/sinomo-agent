@@ -174,6 +174,56 @@ fn a_different_request_waits_for_another_requests_running_move() {
     cluster.close();
 }
 
+/// A request's move that failed leaves the source as it was, and its job
+/// Failed. A different request that renames the same unchanged source to the
+/// same path once the failure's cause is gone runs a move of its own: it is
+/// not answered with the first request's failure. The first request's
+/// same-id retry is still answered from its own job.
+#[test]
+fn a_different_request_after_another_requests_failed_move_runs_its_own() {
+    let mut cluster = sifs_two_primary_cluster("native-move-after-failed-job");
+    let (from, to) = ("/users/failed-source", "/services/later-parent/target");
+    let written = write_source(&mut cluster, from, b"moved after a failure");
+    let first = sinomo_core::Id::generate().to_string();
+    let failed = cluster
+        .replica
+        .posix_rename_with_operation_id(from, to, &first);
+    assert!(
+        matches!(&failed, Err(DfsPosixError::MissingParent { .. })),
+        "the destination's parent is missing: {failed:?}"
+    );
+    let job = move_job(&cluster, from, to);
+    assert_eq!(job.status, DfsNamespaceJobStatus::Failed, "{job:?}");
+    assert!(job.origin.is_some(), "the failed job records its request");
+
+    cluster
+        .replica
+        .posix_mkdir("/services/later-parent")
+        .unwrap();
+    let moved = cluster
+        .replica
+        .posix_rename_with_operation_id(from, to, &sinomo_core::Id::generate().to_string())
+        .expect("another request runs its own move");
+    assert_eq!(moved.object_id, written.object_id);
+    assert_eq!(moved.path, to);
+    assert_eq!(
+        cluster.replica.posix_read_file_distributed(to).unwrap(),
+        b"moved after a failure"
+    );
+    assert!(matches!(
+        cluster.replica.posix_stat_distributed(from),
+        Err(DfsPosixError::NotFound { .. })
+    ));
+    let retried = cluster
+        .replica
+        .posix_rename_with_operation_id(from, to, &first);
+    assert!(
+        matches!(&retried, Err(DfsPosixError::MissingParent { .. })),
+        "the first request's retry is answered from its own failed job: {retried:?}"
+    );
+    cluster.close();
+}
+
 /// A running move is matched by its paths for its own request, for an
 /// operation without an identity and, for any request, when its job
 /// records no origin. A request's same-id retry resumes its own move to

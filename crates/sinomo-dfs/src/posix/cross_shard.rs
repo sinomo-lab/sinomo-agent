@@ -507,6 +507,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 return Ok(());
             }
         }
+        // The id names the move's request, as a directory move's does, so a
+        // settled job of another request never answers this one.
         let job_id = namespace_job_id(
             if promotion_alias.is_some() {
                 "unlink-promotion-cross-shard"
@@ -514,22 +516,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 "rename-cross-shard"
             },
             &source.file_system_id,
-            &format!("{from}->{to}"),
+            &self.namespace_job_operation_path(format!("{from}->{to}")),
             &source.object_id,
             &source.version,
         );
-        // The id names the move, not its request: another request's running
-        // move of the same source is a conflicting operation.
-        let ended = crate::maintenance::job_claims::jobs_ended(&self.node_id);
         if let Some(job) = self.namespace_job(&job_id)? {
-            if self.awaited_another_requests_running_job(&job, ended)? {
-                return self.coordinate_cross_shard_rename_kind(
-                    &from,
-                    &to,
-                    destination_primary,
-                    replan_kind,
-                );
-            }
             return self.drive_cross_shard_namespace_job(job);
         }
         let file_system_id = sifs_file_system_id();
@@ -734,17 +725,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         )? {
             return Ok(());
         }
-        let operation_path = match self.namespace_execution.request() {
-            Some(request) => format!(
-                "{from}->{to}\0{}\0{}",
-                request.requester_node_id, request.request_id
-            ),
-            None => format!("{from}->{to}"),
-        };
         let job_id = namespace_job_id(
             "rename-dir-cross-shard",
             &source.file_system_id,
-            &operation_path,
+            &self.namespace_job_operation_path(format!("{from}->{to}")),
             &source.object_id,
             &source.version,
         );
@@ -2341,24 +2325,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             created_by_event_id: None,
             last_modified_by_event_id: None,
         };
+        // The id names the link's request, as a directory move's does, so a
+        // settled job of another request never answers this one.
         let job_id = namespace_job_id(
             "hardlink-cross-shard",
             &target.file_system_id,
-            &format!("{existing_path}->{link_path}"),
+            &self.namespace_job_operation_path(format!("{existing_path}->{link_path}")),
             &target.object_id,
             &target.version,
         );
-        // The id names the link, not its request: another request's running
-        // link of the same paths is a conflicting operation.
-        let ended = crate::maintenance::job_claims::jobs_ended(&self.node_id);
         if let Some(job) = self.namespace_job(&job_id)? {
-            if self.awaited_another_requests_running_job(&job, ended)? {
-                return self.coordinate_cross_shard_hardlink(
-                    &existing_path,
-                    &link_path,
-                    destination_primary,
-                );
-            }
             return self.drive_cross_shard_namespace_job(job);
         }
         let active_request = self.namespace_execution.request().cloned().ok_or_else(|| {
@@ -4925,6 +4901,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             None,
             PathJobOwner::ActiveOperation,
         )
+    }
+
+    /// What a new cross-shard job's id names besides its object: `paths`, and
+    /// the request the operation running now serves, when it serves one. A
+    /// job an operation without a request starts, and one an older build
+    /// stored under an id that names its paths only, keep that id; such a job
+    /// is found by its paths.
+    fn namespace_job_operation_path(&self, paths: String) -> String {
+        match self.namespace_execution.request() {
+            Some(request) => format!(
+                "{paths}\0{}\0{}",
+                request.requester_node_id, request.request_id
+            ),
+            None => paths,
+        }
     }
 
     /// Whether the operation running now may drive `job` and be answered
