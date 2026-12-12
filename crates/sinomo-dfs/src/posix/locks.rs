@@ -29,9 +29,11 @@ const POSIX_LOCK_REMOTE_RESPONSE_MARGIN: Duration = Duration::from_secs(1);
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// Apply one idempotent advisory-lock command to the stable object visible
     /// at `path`. The current metadata primary durably prepares the resulting
-    /// lock journal prefix in DFS. Visibility requires exact acknowledgement
-    /// by every configured metadata participant; a KV quorum or permit cannot
-    /// replace a missing shard member.
+    /// lock journal prefix in DFS. Visibility requires the acknowledgements a
+    /// commit on the shard requires: every member of its write set at the
+    /// current generation once the shard has switched, every configured
+    /// member before that. A KV quorum or permit cannot replace a missing
+    /// member.
     pub fn posix_advisory_lock(
         &mut self,
         path: &str,
@@ -185,8 +187,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
 
         // Capture the committed configuration epoch without a Raft write. The
-        // exact-prefix barrier below is the authorization point: every
-        // configured shard member must acknowledge the operation.
+        // exact-prefix barrier below is the authorization point: the shard's
+        // commit rule must certify the operation.
         let authority_epoch = self.local_metadata_owner_epoch_hint_for_object(&object)?;
         let scope = self.metadata_effect_scope_for_object(
             &object,
@@ -282,7 +284,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // Replicate and freshly verify the journal prefix containing the
         // transition before exposing its outcome. This also covers unchanged
         // queries and idempotent retries: they must not trust a stale isolated
-        // primary merely because no new journal entry was appended.
+        // primary merely because no new journal entry was appended. The
+        // prefix is certified as a commit on the shard is: by the write set
+        // once the shard has switched, so a configured member outside it,
+        // such as a lost member, is not waited for.
         let metadata_target = self.capture_metadata_quorum_sync_target(&object)?;
         if metadata_target.shard_id != applied_shard_id
             || metadata_target.journal_sequence < durable_through_sequence
@@ -297,7 +302,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 ),
             }));
         }
-        self.sync_metadata_shard_to_quorum(&metadata_target, timeout)?;
+        self.sync_metadata_checkpoint_to_commit_rule(&metadata_target, timeout)?;
         let mut outcome = outcome;
         observe_advisory_lock_outcome_at(&mut outcome, dfs_now_unix_nanos());
         Ok(outcome)
