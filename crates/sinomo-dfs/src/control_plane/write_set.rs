@@ -80,6 +80,8 @@ mod successor_retry_native_tests;
 #[cfg(test)]
 mod successor_write_native_tests;
 #[cfg(test)]
+mod waiting_request_takeover_native_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod write_identity_native_tests;

@@ -75,6 +75,17 @@ impl HardlinkAliasMutation {
     }
 }
 
+/// The jobs a search by paths returns.
+#[derive(Clone, Copy, Debug)]
+enum PathJobOwner<'a> {
+    /// The job of exactly this origin.
+    Origin(&'a DfsNamespaceJobOrigin),
+    /// A job the operation running now may drive.
+    ActiveOperation,
+    /// Another request's job, which the operation running now may not drive.
+    AnotherRequest,
+}
+
 fn source_eviction_operation_id(
     moved: &DfsObjectMetadata,
     old_path: &str,
@@ -390,6 +401,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         destination_primary: NodeId,
         kind: CrossShardRenameKind,
     ) -> Result<()> {
+        // What a caller that waited in place for another request's job plans
+        // again with.
+        let replan_kind = kind.clone();
         let promotion_alias = match kind {
             CrossShardRenameKind::Rename => None,
             CrossShardRenameKind::UnlinkPromotion { expected_alias } => Some(expected_alias),
@@ -434,7 +448,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 &source.object_id,
                 &source.version,
             );
+            let ended = crate::maintenance::job_claims::jobs_ended(&self.node_id);
             if let Some(job) = self.namespace_job(&job_id)? {
+                if self.awaited_another_requests_running_job(&job, ended)? {
+                    return self.coordinate_cross_shard_rename_kind(
+                        &from,
+                        &to,
+                        destination_primary,
+                        replan_kind,
+                    );
+                }
                 return self.drive_cross_shard_namespace_job(job);
             }
             let file_system_id = sifs_file_system_id();
@@ -495,7 +518,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &source.object_id,
             &source.version,
         );
+        // The id names the move, not its request: another request's running
+        // move of the same source is a conflicting operation.
+        let ended = crate::maintenance::job_claims::jobs_ended(&self.node_id);
         if let Some(job) = self.namespace_job(&job_id)? {
+            if self.awaited_another_requests_running_job(&job, ended)? {
+                return self.coordinate_cross_shard_rename_kind(
+                    &from,
+                    &to,
+                    destination_primary,
+                    replan_kind,
+                );
+            }
             return self.drive_cross_shard_namespace_job(job);
         }
         let file_system_id = sifs_file_system_id();
@@ -688,9 +722,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         to: &str,
         source: DfsObjectMetadata,
     ) -> Result<()> {
-        // Existing in-flight work remains the original operation, including
-        // older job IDs. A settled abort, however, must not occupy the identity
-        // of a genuinely distinct later caller request on the unchanged source.
+        // This operation's in-flight work, or work that records no origin,
+        // remains the original operation, including older job IDs. A settled
+        // abort, however, must not occupy the identity of a genuinely
+        // distinct later caller request on the unchanged source.
         if self.resume_running_cross_shard_namespace_job_for_paths(
             &source.file_system_id,
             from,
@@ -2313,7 +2348,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &target.object_id,
             &target.version,
         );
+        // The id names the link, not its request: another request's running
+        // link of the same paths is a conflicting operation.
+        let ended = crate::maintenance::job_claims::jobs_ended(&self.node_id);
         if let Some(job) = self.namespace_job(&job_id)? {
+            if self.awaited_another_requests_running_job(&job, ended)? {
+                return self.coordinate_cross_shard_hardlink(
+                    &existing_path,
+                    &link_path,
+                    destination_primary,
+                );
+            }
             return self.drive_cross_shard_namespace_job(job);
         }
         let active_request = self.namespace_execution.request().cloned().ok_or_else(|| {
@@ -4683,6 +4728,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
     }
 
+    /// Drive the running job at these paths that the operation running now
+    /// may drive (see [`Self::job_belongs_to_active_operation`]), or answer
+    /// a request from its own job that ended while it waited. Another
+    /// request's running job at the same paths makes this operation a
+    /// conflicting one at a moving path: it waits for that job to end (see
+    /// [`Self::await_another_requests_job`]) before it reads what that move
+    /// left half done, and then plans as its own operation.
     pub(crate) fn resume_running_cross_shard_namespace_job_for_paths(
         &mut self,
         file_system_id: &DfsFileSystemId,
@@ -4690,40 +4742,53 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         target_path: &str,
         kinds: &[DfsNamespaceJobKind],
     ) -> Result<bool> {
-        let Some(job) = self.running_cross_shard_namespace_job_for_paths(
-            file_system_id,
-            root_path,
-            target_path,
-            kinds,
-        )?
-        else {
+        loop {
+            if let Some(job) = self.running_cross_shard_namespace_job_for_paths(
+                file_system_id,
+                root_path,
+                target_path,
+                kinds,
+            )? {
+                self.drive_cross_shard_namespace_job(job)?;
+                return Ok(true);
+            }
             // A request that waited for another driver's step on its job is
             // answered by that job's final state.
-            let Some(awaited) = self.awaited_namespace_job.take() else {
-                return Ok(false);
-            };
-            let same_path = |actual: &str, expected: &str| {
-                normalize_posix_path(actual).ok() == normalize_posix_path(expected).ok()
-            };
-            return match self.namespace_job(&awaited)? {
-                Some(job)
-                    if job.status != DfsNamespaceJobStatus::Running
-                        && job.file_system_id == *file_system_id
-                        && kinds.contains(&job.kind)
-                        && same_path(&job.root_path, root_path)
-                        && job
-                            .target_path
-                            .as_deref()
-                            .is_some_and(|target| same_path(target, target_path)) =>
+            if let Some(awaited) = self.awaited_namespace_job.take() {
+                let same_path = |actual: &str, expected: &str| {
+                    normalize_posix_path(actual).ok() == normalize_posix_path(expected).ok()
+                };
+                if let Some(job) = self.namespace_job(&awaited)?
+                    && job.status != DfsNamespaceJobStatus::Running
+                    && self.job_belongs_to_active_operation(&job)
+                    && job.file_system_id == *file_system_id
+                    && kinds.contains(&job.kind)
+                    && same_path(&job.root_path, root_path)
+                    && job
+                        .target_path
+                        .as_deref()
+                        .is_some_and(|target| same_path(target, target_path))
                 {
                     self.drive_cross_shard_namespace_job(job)?;
-                    Ok(true)
+                    return Ok(true);
                 }
-                _ => Ok(false),
+            }
+            // Read before the job, the count cannot miss its end.
+            let ended = crate::maintenance::job_claims::jobs_ended(&self.node_id);
+            let Some(job) = self.cross_shard_namespace_job_for_paths(
+                file_system_id,
+                root_path,
+                Some(target_path),
+                kinds,
+                DfsNamespaceJobStatus::Running,
+                None,
+                PathJobOwner::AnotherRequest,
+            )?
+            else {
+                return Ok(false);
             };
-        };
-        self.drive_cross_shard_namespace_job(job)?;
-        Ok(true)
+            self.await_another_requests_job(&job, ended)?;
+        }
     }
 
     /// Continue the exact saga owned by the active outer request before its
@@ -4746,7 +4811,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             kinds,
             DfsNamespaceJobStatus::Running,
             Some(request.created_at),
-            Some(&origin),
+            PathJobOwner::Origin(&origin),
         )? {
             self.drive_cross_shard_namespace_job(job)?;
             return Ok(true);
@@ -4759,7 +4824,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             kinds,
             DfsNamespaceJobStatus::Failed,
             Some(request.created_at),
-            Some(&origin),
+            PathJobOwner::Origin(&origin),
         )? {
             self.drive_cross_shard_namespace_job(job)?;
             return Ok(true);
@@ -4784,7 +4849,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             kinds,
             DfsNamespaceJobStatus::Completed,
             Some(request.created_at),
-            Some(&origin),
+            PathJobOwner::Origin(&origin),
         )?;
         if let Some(job) = job.as_ref() {
             self.record_job_answers(&job.answer_entries);
@@ -4842,6 +4907,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         .map(drop)
     }
 
+    /// The running job at these paths that the operation running now may
+    /// drive: see [`Self::job_belongs_to_active_operation`].
     fn running_cross_shard_namespace_job_for_paths(
         &self,
         file_system_id: &DfsFileSystemId,
@@ -4856,8 +4923,131 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             kinds,
             DfsNamespaceJobStatus::Running,
             None,
-            None,
+            PathJobOwner::ActiveOperation,
         )
+    }
+
+    /// Whether the operation running now may drive `job` and be answered
+    /// from it. A request that carries an identity is answered only from
+    /// its own job, never from another request's: at the same paths it is
+    /// its own operation, which waits for that job as a conflicting
+    /// operation at a moving path waits. Matching by paths alone remains
+    /// for an operation that runs without a request, as one on the primary's
+    /// own service does, and for a job that records no origin.
+    pub(crate) fn job_belongs_to_active_operation(&self, job: &DfsNamespaceJobRecord) -> bool {
+        match (self.namespace_execution.request(), job.origin.as_ref()) {
+            (Some(request), Some(origin)) => origin.matches_request(request),
+            _ => true,
+        }
+    }
+
+    /// Wait for `job`, another request's running job at this operation's
+    /// paths, to end, as a conflicting operation at a moving path waits. The
+    /// operation then runs again and reads its paths afresh, and POSIX
+    /// answers it from what that job left; it is never refused as busy,
+    /// which a mount would hand its user as `EAGAIN`. `ended` is the node's
+    /// count of ended jobs, read before `job` was, so an end in between is
+    /// not missed. A request maintenance recovers stays pending, and a job's
+    /// end on the node marks it due. A served request hands the wait to its
+    /// host, holding no lanes or admission; a job's end on the node, its
+    /// requester's budget or its requester's departure ends it, and so does
+    /// this node's projection showing the shard that holds `job` at another
+    /// primary or epoch: a takeover moves the job elsewhere, no end of it
+    /// comes here, and the request runs again to end as one that met a lost
+    /// primary does. A caller without a host waits in place, until a job's
+    /// end, its deadline or its cancellation, and gets `Ok` to plan again. No
+    /// timer ends a wait.
+    fn await_another_requests_job(
+        &mut self,
+        job: &DfsNamespaceJobRecord,
+        ended: u64,
+    ) -> Result<()> {
+        use crate::maintenance::job_claims;
+        if let Some(root) = self.handed_off_reads_root()
+            && let Some(request) = self.namespace_execution.request()
+        {
+            let owner = crate::read_handoff::DfsReadOwner::request(
+                &request.requester_node_id,
+                &request.request_id,
+            );
+            if !job_claims::rerun_on_job_end(&self.node_id, ended, root, owner) {
+                // A job ended since: plan again.
+                return Ok(());
+            }
+            self.read_handoff.awaits_job_claim = true;
+            return Err(DfsPosixError::Dfs(DfsError::Cancelled {
+                operation: "namespace request waits for another request's job at its paths",
+            }));
+        }
+        if self.transport.serves_routed_request() && self.remote_namespace_phase.is_none() {
+            // Read after the job, the record is the one the job was read
+            // under or a newer one; the wait compares each change with it.
+            let shard = self
+                .namespace_shards_for_exact_paths(&job.file_system_id, [job.root_path.as_str()])
+                .map_err(DfsPosixError::from)?
+                .into_iter()
+                .next();
+            if let Some(shard) = shard.as_ref()
+                && shard.primary_node_id != self.node_id
+            {
+                return Err(DfsPosixError::Dfs(DfsError::StaleOwnerEpoch {
+                    file_system_id: shard.file_system_id.clone(),
+                    local_node_id: self.node_id.clone(),
+                    primary_node_id: shard.primary_node_id.clone(),
+                    epoch: shard.epoch,
+                }));
+            }
+            let record = shard.and_then(|shard| {
+                self.control_plane
+                    .as_ref()
+                    .and_then(|control_plane| control_plane.watch_configuration_changes())
+                    .map(|watch| crate::source_adoption::AwaitedShardRecord { shard, watch })
+            });
+            self.remote_namespace_phase = Some(Box::new(
+                crate::source_adoption::RemoteNamespacePhase::AwaitJobEnd(
+                    crate::source_adoption::AwaitJobEndPhase {
+                        node_id: self.node_id.clone(),
+                        seen: ended,
+                        deadline: self.transport.operation_deadline(),
+                        cancellation: self.cancellation.clone(),
+                        record,
+                    },
+                ),
+            ));
+            return Err(DfsPosixError::Dfs(DfsError::Distributed {
+                message: format!(
+                    "namespace request waits for job {} of another request at its paths",
+                    job.job_id
+                ),
+            }));
+        }
+        if !job_claims::wait_for_job_end(
+            &self.node_id,
+            ended,
+            self.transport.operation_deadline(),
+            self.cancellation.as_ref(),
+        ) {
+            return Err(DfsPosixError::Dfs(DfsError::Cancelled {
+                operation: "wait for another request's job at the request's paths",
+            }));
+        }
+        Ok(())
+    }
+
+    /// Whether `job`, found by an id that does not name its request, is
+    /// another request's running job. If it is, the operation waits for it as
+    /// [`Self::await_another_requests_job`] does, and the caller plans again.
+    fn awaited_another_requests_running_job(
+        &mut self,
+        job: &DfsNamespaceJobRecord,
+        ended: u64,
+    ) -> Result<bool> {
+        if job.status != DfsNamespaceJobStatus::Running || self.job_belongs_to_active_operation(job)
+        {
+            return Ok(false);
+        }
+        self.await_another_requests_job(job, ended)?;
+        Ok(true)
     }
 
     /// Whether `origin`'s job for these paths completed; its answers then
@@ -4900,7 +5090,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             kinds,
             DfsNamespaceJobStatus::Completed,
             Some(created_at),
-            Some(origin),
+            PathJobOwner::Origin(origin),
         )?;
         if let Some(job) = job.as_ref() {
             self.record_job_answers(&job.answer_entries);
@@ -4950,7 +5140,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         kinds: &[DfsNamespaceJobKind],
         status: DfsNamespaceJobStatus,
         created_at_not_before: Option<time::OffsetDateTime>,
-        origin: Option<&DfsNamespaceJobOrigin>,
+        owner: PathJobOwner<'_>,
     ) -> Result<Option<DfsNamespaceJobRecord>> {
         let Some(backend) = self.metadata_backend.as_ref() else {
             return Ok(None);
@@ -4972,7 +5162,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     || job.status != status
                     || !kinds.contains(&job.kind)
                     || created_at_not_before.is_some_and(|created_at| job.created_at < created_at)
-                    || origin.is_some_and(|expected| job.origin.as_ref() != Some(expected))
+                    || !match owner {
+                        PathJobOwner::Origin(expected) => job.origin.as_ref() == Some(expected),
+                        PathJobOwner::ActiveOperation => self.job_belongs_to_active_operation(&job),
+                        PathJobOwner::AnotherRequest => !self.job_belongs_to_active_operation(&job),
+                    }
                 {
                     continue;
                 }

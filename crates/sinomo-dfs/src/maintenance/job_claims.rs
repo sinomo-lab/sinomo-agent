@@ -42,6 +42,18 @@
 //! a fence that refused a publication is dropped; either marks it due and
 //! wakes the node's maintenance.
 //!
+//! A request that meets another request's running job at its own paths is a
+//! conflicting operation and waits here for a job on the node to end, then
+//! runs again: a served request hands the wait to its host, which ends it at
+//! that end or at its requester's budget or departure; a request maintenance
+//! recovers stays pending and the end marks it due; a caller without a host
+//! waits in place. The node's count of ended jobs, read before the request
+//! reads the job, keeps an end in between from being missed. A served
+//! request's wait also ends when the node's projection shows the shard that
+//! holds that job at another primary or epoch: a takeover moves the job
+//! elsewhere, so no end of it comes to this node, and the request then ends
+//! as one that met a lost primary does.
+//!
 //! A served namespace request has a driver of its own: the served call. While
 //! a call serves the request, across every phase it hands to its host,
 //! maintenance does not recover the request. It records its wait here, and
@@ -141,8 +153,45 @@ pub(crate) fn served_request_driven(
     true
 }
 
-/// The owners whose job step a guard or fence refused as busy, by node.
+/// The owners whose job step a guard or fence refused as busy, or whose
+/// request waits for another request's job to end, by node.
 static BUSY: Mutex<BTreeMap<NodeId, BTreeSet<Waiter>>> = Mutex::new(BTreeMap::new());
+
+/// How many jobs have ended on each node. Taken after `BUSY` when both are.
+static ENDED: Mutex<BTreeMap<NodeId, u64>> = Mutex::new(BTreeMap::new());
+static JOB_ENDED: Condvar = Condvar::new();
+
+/// The wakers of waits that a job's end on a node ends but that block on
+/// something else, a configuration watch, by node and registration.
+type EndWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
+static END_WAKERS: Mutex<BTreeMap<NodeId, BTreeMap<u64, EndWaker>>> = Mutex::new(BTreeMap::new());
+static NEXT_END_WAKER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Keeps one job-end waker registered on a node until dropped.
+struct EndWakerRegistration(NodeId, u64);
+
+impl Drop for EndWakerRegistration {
+    fn drop(&mut self) {
+        let mut wakers = END_WAKERS.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(node) = wakers.get_mut(&self.0) {
+            node.remove(&self.1);
+            if node.is_empty() {
+                wakers.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn register_end_waker(node: &NodeId, waker: EndWaker) -> EndWakerRegistration {
+    let id = NEXT_END_WAKER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    END_WAKERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(node.clone())
+        .or_default()
+        .insert(id, waker);
+    EndWakerRegistration(node.clone(), id)
+}
 
 /// One driver's claim on a job's step. Dropping it releases the claim.
 #[derive(Debug)]
@@ -306,14 +355,133 @@ pub(crate) fn rerun_on_busy_release(node: &NodeId, root: PathBuf, owner: DfsRead
         .insert((root, owner));
 }
 
-/// A job on `node` ended: the steps it refused as busy run again.
+/// A job on `node` ended: the steps it refused as busy, and the requests
+/// that wait for a job on the node to end, run again.
 pub(crate) fn note_busy_wait_event(node: &NodeId) {
-    let waiters = BUSY
+    let mut busy = BUSY.lock().unwrap_or_else(|error| error.into_inner());
+    {
+        let mut ended = ENDED.lock().unwrap_or_else(|error| error.into_inner());
+        let count = ended.entry(node.clone()).or_default();
+        *count = count.wrapping_add(1);
+        JOB_ENDED.notify_all();
+    }
+    let waiters = busy.remove(node).unwrap_or_default();
+    drop(busy);
+    let end_wakers = END_WAKERS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .remove(node)
+        .get(node)
+        .map(|wakers| wakers.values().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
+    for waker in end_wakers {
+        waker();
+    }
     wake(waiters);
+}
+
+/// How many jobs have ended on `node` so far. Read before reading a job
+/// whose end a wait then waits for.
+pub(crate) fn jobs_ended(node: &NodeId) -> u64 {
+    ENDED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(node)
+        .copied()
+        .unwrap_or_default()
+}
+
+/// The request `owner` that maintenance recovers waits for a job on `node`
+/// to end: it runs again at the next end. Returns false when a job has ended
+/// since the count `seen` was read: the caller reads its job again.
+pub(crate) fn rerun_on_job_end(
+    node: &NodeId,
+    seen: u64,
+    root: PathBuf,
+    owner: DfsReadOwner,
+) -> bool {
+    let mut busy = BUSY.lock().unwrap_or_else(|error| error.into_inner());
+    if jobs_ended(node) != seen {
+        return false;
+    }
+    busy.entry(node.clone()).or_default().insert((root, owner));
+    true
+}
+
+/// Wait as [`wait_for_job_end`] does, and also until `record_moved` holds
+/// of `watch`, the node's configuration projection, checked on each of its
+/// changes. Returns whether a job ended or the record moved. Neither a job's
+/// end nor the departure is missed: each wakes the watch, whose wake is kept
+/// until its next wait.
+pub(crate) fn wait_for_job_end_or_record_move(
+    node: &NodeId,
+    seen: u64,
+    deadline: Option<Instant>,
+    cancellation: Option<&crate::DfsCancellationFlag>,
+    watch: &mut dyn crate::DfsConfigurationChangeWatch,
+    record_moved: impl Fn(&dyn crate::DfsConfigurationChangeWatch) -> bool,
+) -> bool {
+    let waker = watch.waker();
+    let _end = register_end_waker(node, std::sync::Arc::clone(&waker));
+    let _registration = cancellation.map(|cancellation| cancellation.register_waker(&waker));
+    loop {
+        if jobs_ended(node) != seen || record_moved(&*watch) {
+            return true;
+        }
+        if cancellation.is_some_and(crate::DfsCancellationFlag::is_cancelled) {
+            return false;
+        }
+        let wait = match deadline {
+            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) => remaining,
+                None => return false,
+            },
+            // No timer: only a change, a job's end or the departure wakes it.
+            None => std::time::Duration::MAX,
+        };
+        if watch.wait_for_change(wait).is_err() {
+            // The projection closed with its node.
+            return false;
+        }
+    }
+}
+
+/// Wait until a job on `node` ends after the count `seen` was read, until
+/// `deadline` passes, or until `cancellation` fires. Returns whether a job
+/// ended.
+pub(crate) fn wait_for_job_end(
+    node: &NodeId,
+    seen: u64,
+    deadline: Option<Instant>,
+    cancellation: Option<&crate::DfsCancellationFlag>,
+) -> bool {
+    let waker: crate::service_state::DfsCancellationWaker = std::sync::Arc::new(|| {
+        let _ended = ENDED.lock().unwrap_or_else(|error| error.into_inner());
+        JOB_ENDED.notify_all();
+    });
+    let _registration = cancellation.map(|cancellation| cancellation.register_waker(&waker));
+    let mut ended = ENDED.lock().unwrap_or_else(|error| error.into_inner());
+    loop {
+        if ended.get(node).copied().unwrap_or_default() != seen {
+            return true;
+        }
+        if cancellation.is_some_and(crate::DfsCancellationFlag::is_cancelled) {
+            return false;
+        }
+        ended = match deadline {
+            Some(deadline) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                JOB_ENDED
+                    .wait_timeout(ended, remaining)
+                    .unwrap_or_else(|error| error.into_inner())
+                    .0
+            }
+            None => JOB_ENDED
+                .wait(ended)
+                .unwrap_or_else(|error| error.into_inner()),
+        };
+    }
 }
 
 /// A fence that refused a publication was dropped. Fences are the process's,
@@ -487,6 +655,144 @@ mod tests {
         drop(claim);
         assert!(crate::read_handoff::due_owners(&root).contains(&owner));
         crate::read_handoff::forget(&root, &owner);
+    }
+
+    #[test]
+    fn a_request_waiting_for_a_job_end_runs_on_an_end_after_its_count() {
+        let node = NodeId::from_legacy_named("job-claims-job-end").unwrap();
+        let other = NodeId::from_legacy_named("job-claims-job-end-other").unwrap();
+        let root = PathBuf::from("/nonexistent/job-claims-job-end");
+        let owner = DfsReadOwner::request(&other, "waiting-request");
+        let seen = jobs_ended(&node);
+        note_busy_wait_event(&node);
+        assert!(
+            !rerun_on_job_end(&node, seen, root.clone(), owner.clone()),
+            "an end since the count was read is not waited for"
+        );
+        assert!(wait_for_job_end(&node, seen, None, None));
+        let seen = jobs_ended(&node);
+        assert!(rerun_on_job_end(&node, seen, root.clone(), owner.clone()));
+        // Another node's end leaves the wait; a refusing fence's drop, which
+        // other tests make, wakes every node's waiters, so the due owner is
+        // not checked here.
+        note_busy_wait_event(&other);
+        let soon = Some(Instant::now() + Duration::from_millis(50));
+        assert!(
+            !wait_for_job_end(&node, seen, soon, None),
+            "another node's end, then the deadline"
+        );
+        let departed = crate::DfsCancellationFlag::new();
+        let waiter = std::thread::spawn({
+            let node = node.clone();
+            let departed = departed.clone();
+            move || wait_for_job_end(&node, seen, None, Some(&departed))
+        });
+        departed.cancel();
+        assert!(!waiter.join().unwrap(), "the departure ends the wait");
+        let waiter = std::thread::spawn({
+            let node = node.clone();
+            move || wait_for_job_end(&node, seen, None, None)
+        });
+        note_busy_wait_event(&node);
+        assert!(waiter.join().unwrap(), "an end on the node ends the wait");
+        assert!(crate::read_handoff::due_owners(&root).contains(&owner));
+        crate::read_handoff::forget(&root, &owner);
+    }
+
+    /// A configuration watch whose changes the test publishes.
+    #[derive(Clone, Default)]
+    struct PublishedChanges(std::sync::Arc<(Mutex<(u64, u64, bool, bool)>, Condvar)>);
+
+    impl PublishedChanges {
+        /// Publish a change; `moved` says the watched record moved in it.
+        fn publish(&self, moved: bool) {
+            let mut state = self.0.0.lock().unwrap();
+            state.0 += 1;
+            state.3 |= moved;
+            self.0.1.notify_all();
+        }
+    }
+
+    impl crate::DfsConfigurationChangeWatch for PublishedChanges {
+        fn wait_for_change(&mut self, wait: Duration) -> Result<bool, sinomo_core::kv::KvError> {
+            let end = Instant::now().checked_add(wait);
+            let mut state = self.0.0.lock().unwrap();
+            while state.0 == state.1 && !state.2 {
+                state = match end {
+                    Some(end) => match end.checked_duration_since(Instant::now()) {
+                        Some(remaining) => self.0.1.wait_timeout(state, remaining).unwrap().0,
+                        None => return Ok(false),
+                    },
+                    None => self.0.1.wait(state).unwrap(),
+                };
+            }
+            let changed = state.0 != state.1;
+            state.1 = state.0;
+            state.2 = false;
+            Ok(changed)
+        }
+
+        fn waker(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+            let shared = std::sync::Arc::clone(&self.0);
+            std::sync::Arc::new(move || {
+                shared.0.lock().unwrap().2 = true;
+                shared.1.notify_all();
+            })
+        }
+    }
+
+    #[test]
+    fn a_wait_on_a_record_ends_at_a_job_end_a_record_move_or_the_departure() {
+        let node = NodeId::from_legacy_named("job-claims-record-move").unwrap();
+        let moved = |changes: &PublishedChanges| changes.0.0.lock().unwrap().3;
+        let wait = |changes: PublishedChanges, departed: Option<crate::DfsCancellationFlag>| {
+            let node = node.clone();
+            std::thread::spawn(move || {
+                let mut watch = changes.clone();
+                let seen = jobs_ended(&node);
+                wait_for_job_end_or_record_move(
+                    &node,
+                    seen,
+                    None,
+                    departed.as_ref(),
+                    &mut watch,
+                    |_| moved(&changes),
+                )
+            })
+        };
+        let changes = PublishedChanges::default();
+        let waiter = wait(changes.clone(), None);
+        changes.publish(false);
+        changes.publish(true);
+        assert!(waiter.join().unwrap(), "the record's move ends the wait");
+
+        let changes = PublishedChanges::default();
+        let departed = crate::DfsCancellationFlag::new();
+        let waiter = wait(changes.clone(), Some(departed.clone()));
+        departed.cancel();
+        assert!(!waiter.join().unwrap(), "the departure ends the wait");
+
+        let changes = PublishedChanges::default();
+        let seen = jobs_ended(&node);
+        let waiter = {
+            let node = node.clone();
+            let mut watch = changes.clone();
+            std::thread::spawn(move || {
+                wait_for_job_end_or_record_move(&node, seen, None, None, &mut watch, |_| false)
+            })
+        };
+        note_busy_wait_event(&node);
+        assert!(
+            waiter.join().unwrap(),
+            "a job's end on the node ends the wait"
+        );
+        let soon = Some(Instant::now() + Duration::from_millis(50));
+        let mut watch = PublishedChanges::default();
+        let seen = jobs_ended(&node);
+        assert!(
+            !wait_for_job_end_or_record_move(&node, seen, soon, None, &mut watch, |_| false),
+            "the deadline ends the wait"
+        );
     }
 
     #[test]

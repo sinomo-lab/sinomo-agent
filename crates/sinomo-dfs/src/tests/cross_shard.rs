@@ -11,6 +11,7 @@ mod namespace_counts;
 mod parent_counts;
 mod parent_supersession_negatives;
 mod read_handoff;
+mod request_identity;
 
 /// Stamp the job phases `sender` sends with `shard`'s current record, as a
 /// job's coordinator stamps each phase it sends with its job's shard.

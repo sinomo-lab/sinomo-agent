@@ -1823,12 +1823,66 @@ pub(crate) enum RemoteNamespacePhase {
     /// step's claim to be released with its lanes and admission released,
     /// then runs again and reads its job afresh.
     AwaitJobStepClaim(AwaitJobStepClaimPhase),
+    /// A served request that met another request's running job at its own
+    /// paths waits, with its lanes and admission released, for a job on the
+    /// node to end, then runs again and reads its paths afresh.
+    AwaitJobEnd(AwaitJobEndPhase),
 }
 #[derive(Debug)]
 pub(crate) struct AwaitJobStepClaimPhase {
     pub(crate) node_id: sinomo_core::node::NodeId,
     pub(crate) job_id: String,
     pub(crate) deadline: Option<std::time::Instant>,
+}
+#[derive(Debug)]
+pub(crate) struct AwaitJobEndPhase {
+    pub(crate) node_id: sinomo_core::node::NodeId,
+    /// The node's count of ended jobs, read before the request read the job.
+    pub(crate) seen: u64,
+    /// The requester's budget, if it set one.
+    pub(crate) deadline: Option<std::time::Instant>,
+    /// The requester's departure, as the request's service observed it.
+    pub(crate) cancellation: Option<crate::DfsCancellationFlag>,
+    /// The record of the shard that holds the job, as this node's projection
+    /// showed it, and the watch on that projection: the wait also ends when
+    /// the projection shows another primary or epoch for the shard.
+    pub(crate) record: Option<AwaitedShardRecord>,
+}
+/// The shard record a wait for a job's end watches.
+pub(crate) struct AwaitedShardRecord {
+    pub(crate) shard: crate::DfsMetadataShardConfig,
+    pub(crate) watch: Box<dyn crate::DfsConfigurationChangeWatch>,
+}
+impl std::fmt::Debug for AwaitedShardRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AwaitedShardRecord")
+            .field("shard", &self.shard)
+            .finish_non_exhaustive()
+    }
+}
+/// Whether the publication `watch` observes shows `shard` at another primary
+/// or epoch. A publication that cannot tell has not moved it.
+fn shard_record_moved(
+    shard: &crate::DfsMetadataShardConfig,
+    watch: &dyn crate::DfsConfigurationChangeWatch,
+) -> bool {
+    watch
+        .observed_configuration()
+        .and_then(|snapshot| {
+            snapshot
+                .metadata_shards(&shard.file_system_id)
+                .ok()
+                .flatten()
+        })
+        .and_then(|shards| {
+            shards
+                .into_iter()
+                .find(|current| current.shard_id == shard.shard_id)
+        })
+        .is_some_and(|current| {
+            current.primary_node_id != shard.primary_node_id || current.epoch != shard.epoch
+        })
 }
 #[derive(Debug)]
 pub(crate) struct RemoteReadNamespacePhase {
@@ -1874,6 +1928,9 @@ pub(crate) enum CompletedRemoteNamespacePhase {
     /// The step claim a request waited for on the job `job_id` was
     /// released, or the request's deadline came.
     JobStepClaimReleased { job_id: String },
+    /// A job on the node ended while the request waited for another
+    /// request's job at its paths, or its requester's budget ended or it left.
+    JobEnded,
     /// A read the request yielded came back from its primary, or failed as
     /// its send would have failed on the request's own run.
     ReadAnswered {
@@ -1902,7 +1959,9 @@ impl RemoteNamespacePhase {
             Self::PrepareSource { job_claim, .. } => job_claim,
             Self::PublishTarget(phase) => &mut phase.job_claim,
             Self::ReadAtPrimary(phase) => &mut phase.read.job_claim,
-            Self::AwaitRepairProgress(_) | Self::AwaitJobStepClaim(_) => return Some(claim),
+            Self::AwaitRepairProgress(_) | Self::AwaitJobStepClaim(_) | Self::AwaitJobEnd(_) => {
+                return Some(claim);
+            }
         };
         let mut claim = claim;
         claim.enter_phase();
@@ -1916,7 +1975,9 @@ impl RemoteNamespacePhase {
             Self::PrepareSource { job_claim, .. } => job_claim.take(),
             Self::PublishTarget(phase) => phase.job_claim.take(),
             Self::ReadAtPrimary(phase) => phase.read.job_claim.take(),
-            Self::AwaitRepairProgress(_) | Self::AwaitJobStepClaim(_) => None,
+            Self::AwaitRepairProgress(_) | Self::AwaitJobStepClaim(_) | Self::AwaitJobEnd(_) => {
+                None
+            }
         };
         if let Some(mut claim) = claim {
             claim.leave_phase();
@@ -1940,7 +2001,8 @@ impl RemoteNamespacePhase {
             Self::PrepareSource { .. }
             | Self::AwaitRepairProgress(_)
             | Self::ReadAtPrimary(_)
-            | Self::AwaitJobStepClaim(_) => Ok(()),
+            | Self::AwaitJobStepClaim(_)
+            | Self::AwaitJobEnd(_) => Ok(()),
             Self::PublishTarget(phase) => match phase.source_offer()? {
                 Some(offer) => phase.actor.cancel_unclaimed(offer),
                 None => Ok(()),
@@ -2015,6 +2077,36 @@ impl RemoteNamespacePhase {
                 Ok(CompletedRemoteNamespacePhase::JobStepClaimReleased {
                     job_id: phase.job_id,
                 })
+            }
+            Self::AwaitJobEnd(phase) => {
+                let AwaitJobEndPhase {
+                    node_id,
+                    seen,
+                    deadline,
+                    cancellation,
+                    record,
+                } = phase;
+                match record {
+                    Some(AwaitedShardRecord { shard, mut watch }) => {
+                        crate::maintenance::job_claims::wait_for_job_end_or_record_move(
+                            &node_id,
+                            seen,
+                            deadline,
+                            cancellation.as_ref(),
+                            watch.as_mut(),
+                            |watch| shard_record_moved(&shard, watch),
+                        );
+                    }
+                    None => {
+                        crate::maintenance::job_claims::wait_for_job_end(
+                            &node_id,
+                            seen,
+                            deadline,
+                            cancellation.as_ref(),
+                        );
+                    }
+                }
+                Ok(CompletedRemoteNamespacePhase::JobEnded)
             }
             // The read's own failure is its answer: the re-run meets it where
             // the read would have been sent.
@@ -2390,6 +2482,8 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 self.awaited_namespace_job = Some(job_id);
                 return Ok(());
             }
+            // The re-run reads its paths afresh.
+            CompletedRemoteNamespacePhase::JobEnded => return Ok(()),
             CompletedRemoteNamespacePhase::RepairProgress {
                 object_id,
                 version,

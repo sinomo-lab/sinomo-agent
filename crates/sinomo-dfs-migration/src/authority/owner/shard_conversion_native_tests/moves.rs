@@ -138,11 +138,14 @@ fn native_a_move_parked_on_its_converting_destination_finishes_after_it_activate
     // The move adopts its root, with the reservation, into services and is
     // held before it scans the root's first page.
     let refusal = DfsDirectoryMoveScanRefusal::install(FROM);
+    // The rename's retries below reuse its operation id: they are the same
+    // request, so they resume its move.
+    let operation = sinomo_core::Id::generate().to_string();
     let held = cluster
         .native
         .client(&cluster.nodes[0])
         .unwrap()
-        .posix_rename(FROM, TO);
+        .posix_rename_with_operation_id(FROM, TO, &operation);
     assert!(
         matches!(
             &held,
@@ -257,7 +260,7 @@ fn native_a_move_parked_on_its_converting_destination_finishes_after_it_activate
             .native
             .client(&cluster.nodes[0])
             .unwrap()
-            .posix_rename(FROM, TO);
+            .posix_rename_with_operation_id(FROM, TO, &operation);
         match resumed {
             Ok(stat) => {
                 assert_eq!(stat.path, TO);
@@ -359,8 +362,13 @@ fn native_a_move_whose_next_adoption_addresses_its_closed_destination_converges(
         .pause_remote_namespace_phase(&coordinator)
         .unwrap();
     let mut mover = cluster.native.client(&cluster.nodes[0]).unwrap();
+    // The rename's retries below reuse its operation id: they are the same
+    // request, so they run its move again.
+    let operation = sinomo_core::Id::generate().to_string();
+    let moving_operation = operation.clone();
     let (held, reservation) = std::thread::scope(|scope| {
-        let moving = scope.spawn(move || mover.posix_rename(FROM, TO));
+        let moving =
+            scope.spawn(move || mover.posix_rename_with_operation_id(FROM, TO, &moving_operation));
         let mut held = None;
         for _ in 0..16 {
             let command = pause
@@ -419,7 +427,7 @@ fn native_a_move_whose_next_adoption_addresses_its_closed_destination_converges(
             .native
             .client(&cluster.nodes[0])
             .unwrap()
-            .posix_rename(FROM, TO);
+            .posix_rename_with_operation_id(FROM, TO, &operation);
         assert!(
             matches!(
                 &retried,
