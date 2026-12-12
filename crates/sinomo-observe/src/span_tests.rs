@@ -75,6 +75,41 @@ fn stages_retain_explicit_parent_updates_and_event_overrides() {
 }
 
 #[test]
+fn buffered_contexts_share_one_version_and_preserve_updates_across_export() {
+    let (dispatch, layer) = recorder(None);
+    tracing::dispatcher::with_default(&dispatch, || {
+        let parent = tracing::info_span!("parent", traceparent = "first", count = 1u64);
+        let _parent = parent.enter();
+        let _child = tracing::info_span!("child", label = "kept").entered();
+        tracing::info!("before");
+        tracing::info!("same");
+        parent.record("count", 2u64);
+        parent.record("traceparent", "second");
+        tracing::info!("after");
+    });
+    let snapshot = {
+        let mut ring = layer.traces.lock().unwrap();
+        let snapshot = trace_ring_response(&ring, &ObserveTracesRequest::default(), 0);
+        ring.clear();
+        snapshot
+    };
+    let records = &snapshot.records;
+    assert_eq!(records.len(), 3);
+    assert!(Arc::ptr_eq(&records[0].spans[0], &records[1].spans[0]));
+    assert!(Arc::ptr_eq(&records[0].spans[1], &records[2].spans[1]));
+    assert_eq!(records[0].spans[0].fields["count"], 1);
+    assert_eq!(records[2].spans[0].fields["count"], 2);
+    assert_eq!(records[0].traceparent.as_deref(), Some("first"));
+    assert_eq!(records[2].traceparent.as_deref(), Some("second"));
+
+    let codec = sinomo_core::network::SinomoObjectCodec::network_frame();
+    let bytes = codec.encode(&snapshot).unwrap();
+    let owned: ObserveTracesResponse = codec.decode(&bytes).unwrap();
+    assert_eq!(codec.encode(&owned).unwrap(), bytes);
+    assert_eq!(owned.records[0], records[0].as_ref().clone().into_owned());
+}
+
+#[test]
 fn capture_cut_is_censored_and_does_not_retag_old_span() {
     let (dispatch, layer) = recorder(Some("first"));
     tracing::dispatcher::with_default(&dispatch, || {
@@ -289,7 +324,7 @@ fn async_network_frames_record_matching_bytes_under_the_operation() {
 
 #[test]
 fn incremental_trace_cursor_reports_only_uncollected_loss() {
-    let template = ObserveTraceRecord {
+    let template = BufferedTraceRecord {
         sequence: 0,
         monotonic_ns: 0,
         spans: Vec::new(),
@@ -304,7 +339,7 @@ fn incremental_trace_cursor_reports_only_uncollected_loss() {
     };
     let ring = (10..=12)
         .map(|sequence| {
-            Arc::new(ObserveTraceRecord {
+            Arc::new(BufferedTraceRecord {
                 sequence,
                 ..template.clone()
             })

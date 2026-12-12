@@ -351,14 +351,23 @@ pub struct ObserveSpanContext {
     pub fields: serde_json::Value,
 }
 
+pub type ObserveTraceRecord = TraceRecord<ObserveSpanContext>;
+type BufferedTraceRecord = TraceRecord<Arc<ObserveSpanContext>>;
+
+/// The ring and RPC share each version of a span's context. The local reader
+/// returns owned contexts with the same serialized representation.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ObserveTraceRecord {
+#[serde(
+    rename = "ObserveTraceRecord",
+    bound(deserialize = "S: Deserialize<'de>")
+)]
+pub struct TraceRecord<S> {
     #[serde(default)]
     pub sequence: u64,
     #[serde(default)]
     pub monotonic_ns: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub spans: Vec<ObserveSpanContext>,
+    pub spans: Vec<S>,
     #[serde(default)]
     pub context_truncated: bool,
     #[serde(with = "sinomo_core::timestamp")]
@@ -374,6 +383,24 @@ pub struct ObserveTraceRecord {
     pub fields: serde_json::Value,
 }
 
+impl BufferedTraceRecord {
+    fn into_owned(self) -> ObserveTraceRecord {
+        ObserveTraceRecord {
+            sequence: self.sequence,
+            monotonic_ns: self.monotonic_ns,
+            spans: self.spans.into_iter().map(Arc::unwrap_or_clone).collect(),
+            context_truncated: self.context_truncated,
+            timestamp: self.timestamp,
+            level: self.level,
+            target: self.target,
+            name: self.name,
+            traceparent: self.traceparent,
+            capture_id: self.capture_id,
+            fields: self.fields,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ObserveRuntime {
     trace_capacity: usize,
@@ -383,7 +410,7 @@ struct ObserveRuntime {
     filter_handle: reload::Handle<EnvFilter, Registry>,
     metrics: Arc<ObserveMetricsRecorder>,
     logs: Arc<Mutex<crate::logs::LogBuffer>>,
-    traces: Arc<Mutex<VecDeque<Arc<ObserveTraceRecord>>>>,
+    traces: Arc<Mutex<VecDeque<Arc<BufferedTraceRecord>>>>,
     dropped_traces: Arc<AtomicU64>,
     capture: Arc<Mutex<Option<ActiveObserveCapture>>>,
     control_update: Arc<Mutex<()>>,
@@ -1489,7 +1516,7 @@ pub fn read_observe_traces(request: &ObserveTracesRequest) -> ObserveTracesRespo
         records: snapshot
             .records
             .into_iter()
-            .map(Arc::unwrap_or_clone)
+            .map(|record| Arc::unwrap_or_clone(record).into_owned())
             .collect(),
         capacity: snapshot.capacity,
         first_available_sequence: snapshot.first_available_sequence,
@@ -1505,7 +1532,7 @@ pub fn read_observe_traces(request: &ObserveTracesRequest) -> ObserveTracesRespo
 /// these same records after releasing the producer's ring lock.
 pub(crate) fn read_shared_observe_traces(
     request: &ObserveTracesRequest,
-) -> ObserveTracesResponse<Arc<ObserveTraceRecord>> {
+) -> ObserveTracesResponse<Arc<BufferedTraceRecord>> {
     let Some(runtime) = OBSERVE_RUNTIME.get() else {
         return ObserveTracesResponse {
             capacity: None,
@@ -1554,10 +1581,10 @@ pub(crate) fn read_shared_observe_traces(
 }
 
 fn trace_ring_response(
-    traces: &VecDeque<Arc<ObserveTraceRecord>>,
+    traces: &VecDeque<Arc<BufferedTraceRecord>>,
     request: &ObserveTracesRequest,
     dropped_records: u64,
-) -> ObserveTracesResponse<Arc<ObserveTraceRecord>> {
+) -> ObserveTracesResponse<Arc<BufferedTraceRecord>> {
     let first_available_sequence = traces.front().map(|record| record.sequence);
     let last_sequence = traces.back().map_or_else(
         || {
@@ -1831,7 +1858,7 @@ fn observe_quiet_filter_directives_from_env() -> Vec<String> {
 struct ObserveTraceLayer {
     trace_capacity: usize,
     logs: Arc<Mutex<crate::logs::LogBuffer>>,
-    traces: Arc<Mutex<VecDeque<Arc<ObserveTraceRecord>>>>,
+    traces: Arc<Mutex<VecDeque<Arc<BufferedTraceRecord>>>>,
     dropped_traces: Arc<AtomicU64>,
     capture: Arc<Mutex<Option<ActiveObserveCapture>>>,
 }
@@ -1864,8 +1891,7 @@ where
         ctx: Context<'_, S>,
     ) {
         let Some(span) = ctx.span(id) else { return };
-        let mut fields = JsonFieldVisitor::default();
-        attrs.record(&mut fields);
+        let (fields, budget) = collect_fields(|visitor| attrs.record(visitor));
         let capture = self.capture.lock().ok().and_then(|capture| {
             capture
                 .as_ref()
@@ -1876,7 +1902,6 @@ where
         let capture_lease = capture.map(|(_, lease)| lease);
         let own_observation = attrs.metadata().target() == "sinomo.perf"
             && fields
-                .fields
                 .get("observation")
                 .and_then(serde_json::Value::as_bool)
                 == Some(true);
@@ -1884,13 +1909,17 @@ where
             && !observation_scope(span.parent().as_ref())
             && attrs.metadata().target() == "sinomo.perf"
             && fields
-                .fields
                 .get("stage")
                 .is_some_and(serde_json::Value::is_string)
             && capture_id.is_some();
         span.extensions_mut().insert(ObserveSpanState {
-            id: NEXT_OBSERVE_SPAN_ID.fetch_add(1, Ordering::Relaxed),
-            fields,
+            context: Arc::new(ObserveSpanContext {
+                span_id: NEXT_OBSERVE_SPAN_ID.fetch_add(1, Ordering::Relaxed),
+                name: attrs.metadata().name().to_owned(),
+                target: attrs.metadata().target().to_owned(),
+                fields,
+            }),
+            budget,
             started_ns: timed.then(crate::performance::monotonic_ns),
             capture_id,
             capture_lease,
@@ -1910,21 +1939,9 @@ where
             let Some(state) = extensions.get_mut::<ObserveSpanState>() else {
                 return;
             };
-            let before = state
-                .fields
-                .fields
-                .get("observation")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
-            values.record(&mut state.fields);
-            !before
-                && span.metadata().target() == "sinomo.perf"
-                && state
-                    .fields
-                    .fields
-                    .get("observation")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
+            let before = state.is_observation();
+            values.record(&mut state.visitor());
+            !before && span.metadata().target() == "sinomo.perf" && state.is_observation()
         };
         if newly_observed {
             self.mark_observation_request(&span);
@@ -1950,11 +1967,9 @@ where
         {
             return;
         }
-        let mut visitor = JsonFieldVisitor::default();
-        event.record(&mut visitor);
+        let (fields, budget) = collect_fields(|visitor| event.record(visitor));
         let (spans, context_truncated) = observe_span_context(ctx.event_span(event).as_ref());
-        let traceparent = visitor
-            .fields
+        let traceparent = fields
             .get("traceparent")
             .and_then(serde_json::Value::as_str)
             .filter(|traceparent| !traceparent.is_empty())
@@ -1966,18 +1981,18 @@ where
                 .filter(|capture| !capture.is_expired())
                 .map(|capture| capture.id.clone())
         });
-        let record = ObserveTraceRecord {
+        let record = BufferedTraceRecord {
             sequence: 0,
             monotonic_ns: crate::performance::monotonic_ns(),
             spans,
-            context_truncated: context_truncated || visitor.truncated,
+            context_truncated: context_truncated || budget.truncated,
             timestamp: OffsetDateTime::now_utc(),
             level: metadata.level().to_string(),
             target: metadata.target().to_string(),
             name: metadata.name().to_string(),
             traceparent,
             capture_id,
-            fields: serde_json::Value::Object(visitor.fields),
+            fields,
         };
         if let Ok(mut logs) = self.logs.lock() {
             use crate::OperationalSeverity as Severity;
@@ -2008,7 +2023,7 @@ where
                     .map(ToString::to_string),
                 fields,
                 source: crate::ObserveLogSource::Runtime,
-                truncated: visitor.truncated,
+                truncated: budget.truncated,
             });
         }
         self.push_trace(record);
@@ -2019,11 +2034,34 @@ static NEXT_OBSERVE_SPAN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_OBSERVE_TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 struct ObserveSpanState {
-    id: u64,
-    fields: JsonFieldVisitor,
+    context: Arc<ObserveSpanContext>,
+    budget: FieldBudget,
     started_ns: Option<u64>,
     capture_id: Option<String>,
     capture_lease: Option<Instant>,
+}
+
+impl ObserveSpanState {
+    fn is_observation(&self) -> bool {
+        self.context
+            .fields
+            .get("observation")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    }
+
+    fn visitor(&mut self) -> JsonFieldVisitor<'_> {
+        // Updates must not change the context of events already in the ring
+        // or a snapshot that is being serialized after eviction.
+        let context = Arc::make_mut(&mut self.context);
+        JsonFieldVisitor {
+            fields: context
+                .fields
+                .as_object_mut()
+                .expect("span fields are an object"),
+            budget: &mut self.budget,
+        }
+    }
 }
 
 fn observe_trace_process() -> ObserveTraceProcess {
@@ -2038,7 +2076,7 @@ fn observe_trace_process() -> ObserveTraceProcess {
     }
 }
 
-fn inherited_traceparent(spans: &[ObserveSpanContext]) -> Option<String> {
+fn inherited_traceparent(spans: &[Arc<ObserveSpanContext>]) -> Option<String> {
     spans.iter().rev().find_map(|span| {
         span.fields
             .get("traceparent")
@@ -2058,21 +2096,14 @@ where
                 && span
                     .extensions()
                     .get::<ObserveSpanState>()
-                    .is_some_and(|state| {
-                        state
-                            .fields
-                            .fields
-                            .get("observation")
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true)
-                    })
+                    .is_some_and(ObserveSpanState::is_observation)
         })
     })
 }
 
 fn observe_span_context<S>(
     span: Option<&tracing_subscriber::registry::SpanRef<'_, S>>,
-) -> (Vec<ObserveSpanContext>, bool)
+) -> (Vec<Arc<ObserveSpanContext>>, bool)
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
@@ -2090,18 +2121,13 @@ where
             let Some(state) = extensions.get::<ObserveSpanState>() else {
                 continue;
             };
-            if bytes + state.fields.bytes > 16 * 1024 {
+            if bytes + state.budget.bytes > 16 * 1024 {
                 truncated = true;
                 break;
             }
-            bytes += state.fields.bytes;
-            truncated |= state.fields.truncated;
-            result.push(ObserveSpanContext {
-                span_id: state.id,
-                name: span.metadata().name().to_owned(),
-                target: span.metadata().target().to_owned(),
-                fields: serde_json::Value::Object(state.fields.fields.clone()),
-            });
+            bytes += state.budget.bytes;
+            truncated |= state.budget.truncated;
+            result.push(Arc::clone(&state.context));
         }
     }
     result.reverse();
@@ -2122,7 +2148,7 @@ impl ObserveTraceLayer {
                     .get::<ObserveSpanState>()
                     .is_some_and(|state| {
                         state
-                            .fields
+                            .context
                             .fields
                             .get("stage")
                             .and_then(serde_json::Value::as_str)
@@ -2132,7 +2158,7 @@ impl ObserveTraceLayer {
             .unwrap_or(0);
         for span in &scope[..=root] {
             if let Some(state) = span.extensions_mut().get_mut::<ObserveSpanState>() {
-                state.fields.insert_named("observation", true.into());
+                state.visitor().insert_named("observation", true.into());
             }
         }
         // One marker before the handler runs lets the snapshot exclude its own
@@ -2140,7 +2166,7 @@ impl ObserveTraceLayer {
         self.record_span(&scope[root], "observation", false);
     }
 
-    fn push_trace(&self, mut record: ObserveTraceRecord) {
+    fn push_trace(&self, mut record: BufferedTraceRecord) {
         if let Ok(mut traces) = self.traces.lock() {
             record.sequence = NEXT_OBSERVE_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let evicted = if traces.len() >= self.trace_capacity {
@@ -2174,9 +2200,14 @@ impl ObserveTraceLayer {
         let Some(started_ns) = state.started_ns else {
             return;
         };
-        let mut fields = state.fields.fields.clone();
+        let mut fields = state
+            .context
+            .fields
+            .as_object()
+            .expect("span fields are an object")
+            .clone();
         fields.insert("record_kind".into(), kind.into());
-        fields.insert("span_id".into(), state.id.into());
+        fields.insert("span_id".into(), state.context.span_id.into());
         fields.insert("started_monotonic_ns".into(), started_ns.into());
         if closed {
             fields.insert("duration_ns".into(), now.saturating_sub(started_ns).into());
@@ -2187,7 +2218,7 @@ impl ObserveTraceLayer {
             });
             fields.insert("capture_complete".into(), same_capture.into());
         }
-        self.push_trace(ObserveTraceRecord {
+        self.push_trace(BufferedTraceRecord {
             sequence: 0,
             monotonic_ns: now,
             timestamp: OffsetDateTime::now_utc(),
@@ -2204,29 +2235,46 @@ impl ObserveTraceLayer {
 }
 
 #[derive(Default)]
-struct JsonFieldVisitor {
-    fields: serde_json::Map<String, serde_json::Value>,
+struct FieldBudget {
     bytes: usize,
     truncated: bool,
 }
 
-impl JsonFieldVisitor {
+struct JsonFieldVisitor<'a> {
+    fields: &'a mut serde_json::Map<String, serde_json::Value>,
+    budget: &'a mut FieldBudget,
+}
+
+fn collect_fields(
+    record: impl FnOnce(&mut JsonFieldVisitor<'_>),
+) -> (serde_json::Value, FieldBudget) {
+    let mut fields = serde_json::Map::new();
+    let mut budget = FieldBudget::default();
+    record(&mut JsonFieldVisitor {
+        fields: &mut fields,
+        budget: &mut budget,
+    });
+    (serde_json::Value::Object(fields), budget)
+}
+
+impl JsonFieldVisitor<'_> {
     fn insert(&mut self, field: &field::Field, value: serde_json::Value) {
         self.insert_named(field.name(), value);
     }
 
     fn insert_named(&mut self, name: &str, value: serde_json::Value) {
         if let Some(previous) = self.fields.remove(name) {
-            self.bytes = self
+            self.budget.bytes = self
+                .budget
                 .bytes
-                .saturating_sub(name.len() + previous.to_string().len());
+                .saturating_sub(name.len() + crate::logs::json_size(&previous));
         }
-        let bytes = name.len() + value.to_string().len();
-        if self.fields.len() >= 64 || self.bytes + bytes > 16 * 1024 {
-            self.truncated = true;
+        let bytes = name.len() + crate::logs::json_size(&value);
+        if self.fields.len() >= 64 || self.budget.bytes + bytes > 16 * 1024 {
+            self.budget.truncated = true;
             return;
         }
-        self.bytes += bytes;
+        self.budget.bytes += bytes;
         self.fields.insert(name.to_string(), value);
     }
 }
@@ -2251,11 +2299,11 @@ impl std::fmt::Write for BoundedFieldText {
     }
 }
 
-impl field::Visit for JsonFieldVisitor {
+impl field::Visit for JsonFieldVisitor<'_> {
     fn record_debug(&mut self, field: &field::Field, value: &dyn std::fmt::Debug) {
         let mut text = BoundedFieldText::default();
         let _ = std::fmt::write(&mut text, format_args!("{value:?}"));
-        self.truncated |= text.truncated;
+        self.budget.truncated |= text.truncated;
         self.insert(field, serde_json::Value::String(text.text));
     }
     fn record_i64(&mut self, field: &field::Field, value: i64) {
@@ -2270,7 +2318,7 @@ impl field::Visit for JsonFieldVisitor {
     fn record_str(&mut self, field: &field::Field, value: &str) {
         let mut text = BoundedFieldText::default();
         let _ = std::fmt::Write::write_str(&mut text, value);
-        self.truncated |= text.truncated;
+        self.budget.truncated |= text.truncated;
         self.insert(field, serde_json::Value::String(text.text));
     }
 }
@@ -3206,7 +3254,7 @@ mod tests {
 
     #[test]
     fn trace_layer_counts_ring_overflow() {
-        let template = ObserveTraceRecord {
+        let template = BufferedTraceRecord {
             sequence: 0,
             monotonic_ns: 0,
             spans: Vec::new(),
