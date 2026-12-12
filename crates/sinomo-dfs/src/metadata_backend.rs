@@ -350,6 +350,8 @@ pub struct LocalSobjMetadataBackend {
     /// Scheduling hint for fresh holder prepares on this resident shard.
     /// Reopening the backend discards it. Durability checks never read it.
     last_holder_journal_append: Option<std::time::Duration>,
+    /// One deferred, journal-durable frame. Reopening always uses checked replay.
+    validated_replica: Option<Box<replay::ValidatedReplicaFrame>>,
     stat_read_snapshots: Vec<stat_snapshot::StatReadSnapshot>,
     /// This non-primary handle intentionally ignored an unreadable rebuildable
     /// table-log suffix. It may serve only its last self-contained snapshot
@@ -557,6 +559,7 @@ impl LocalSobjMetadataBackend {
             content_root_catalog_previous_snapshot_cache: None,
             consistent_read_snapshot_depth: 0,
             last_holder_journal_append: None,
+            validated_replica: None,
             stat_read_snapshots: Vec::new(),
             replica_repair_only: false,
             resident_cursor_status_projection: Arc::new(Mutex::new(
@@ -737,6 +740,7 @@ impl LocalSobjMetadataBackend {
             content_root_catalog_previous_snapshot_cache: None,
             consistent_read_snapshot_depth: 0,
             last_holder_journal_append: None,
+            validated_replica: None,
             stat_read_snapshots: Vec::new(),
             replica_repair_only: false,
             resident_cursor_status_projection: Arc::new(Mutex::new(
@@ -897,6 +901,7 @@ impl LocalSobjMetadataBackend {
             content_root_catalog_previous_snapshot_cache: None,
             consistent_read_snapshot_depth: 0,
             last_holder_journal_append: None,
+            validated_replica: None,
             stat_read_snapshots: Vec::new(),
             replica_repair_only: true,
             resident_cursor_status_projection: Arc::new(Mutex::new(
@@ -1133,6 +1138,7 @@ impl LocalSobjMetadataBackend {
             content_root_catalog_previous_snapshot_cache: None,
             consistent_read_snapshot_depth: 0,
             last_holder_journal_append: None,
+            validated_replica: None,
             stat_read_snapshots: Vec::new(),
             replica_repair_only: false,
             resident_cursor_status_projection: Arc::new(Mutex::new(
@@ -2205,13 +2211,22 @@ impl LocalSobjMetadataBackend {
         let has_unmaterialized_durable_tail =
             durable_journal_tail > self.materialized_through_sequence;
         let bootstrapped_prefix = self.ensure_metadata_prefix_proof_checkpoint_unlocked()?;
+        let validated = self.validated_replica.take();
         if has_unmaterialized_durable_tail {
             // Deferred cursor checkpoints are scheduling hints. Recovery must
             // begin at the exact durable table head whose prefix proof was
             // just loaded, whether the hint was behind or ahead of that head.
             // Carry that head directly into replay instead of synchronously
             // rewriting and rereading the derived hint before every suffix.
-            self.recover_unmaterialized_local_journal_entries_from_table_head()?;
+            if let Some(plan) = validated
+                && self.materialize_validated_replica_frame(*plan)?
+            {
+                self.checkpoint_recovered_local_materialization_cursor_if_due(
+                    durable_journal_tail,
+                )?;
+            } else {
+                self.recover_unmaterialized_local_journal_entries_from_table_head()?;
+            }
         } else if materialization_rewound {
             self.rewind_local_materialization_cursor_to_table_head_if_ahead()?;
             self.recover_unmaterialized_local_journal_entries()?;

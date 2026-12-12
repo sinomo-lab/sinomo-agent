@@ -42,6 +42,7 @@ use crate::metadata_records::{
 };
 
 mod prepared_operation;
+pub(crate) use prepared_operation::ValidatedTransition;
 #[cfg(test)]
 mod receipt_generation_tests;
 mod repair_index;

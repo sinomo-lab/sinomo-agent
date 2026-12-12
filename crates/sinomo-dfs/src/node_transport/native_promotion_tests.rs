@@ -201,6 +201,95 @@ fn native_promotion_exact_ack_settles_and_suppresses_duplicate_identity() {
 }
 
 #[test]
+fn native_deferred_policy_refreshes_once_per_adopted_worker_before_the_next_send() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut case = NativePromotions::new("native-deferred-policy", 2, 2);
+    let runtime = Arc::new(crate::runtime_message::DfsDetachedSendRuntime::new());
+    case.transport.detached_send_state = runtime.detached_state();
+    let worker = case.transport.fork_detached_send_worker();
+    // Put a real failed send beyond the test window without delaying the test.
+    case.fault(0, FaultAction::BudgetExhausted);
+    case.enqueue(0, 0);
+    let future = Instant::now() + Duration::from_secs(60);
+    assert!(
+        case.transport
+            .flush_detached_peer_sends_with_now(&|| future)
+            .is_err()
+    );
+    case.runtime.clear_faults();
+    let deadline = worker.scheduling_snapshot().unwrap().1.unwrap();
+    assert!(deadline > future);
+
+    let retry = Duration::from_millis(10);
+    let mut task = None;
+    runtime.schedule_deferred_work_owned(
+        worker.clone(),
+        || panic!("superseded policy must never be resolved"),
+        retry,
+        None,
+        |spawned| task = Some(spawned),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let offline = case.targets[0].clone();
+    let publisher = std::thread::current().id();
+    runtime.schedule_deferred_work_owned(
+        worker.clone(),
+        move || {
+            assert_ne!(std::thread::current().id(), publisher);
+            observed.fetch_add(1, Ordering::SeqCst);
+            BTreeSet::from([offline.clone()])
+        },
+        retry,
+        None,
+        |_| panic!("a replacement must use the existing watcher"),
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let executor = case.runtime.runtime_handle();
+    let task = executor.spawn(task.unwrap());
+    executor.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while runtime.worker_wait_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "policy ready before enqueue"
+            );
+            case.enqueue(1, 0);
+            while runtime.worker_wait_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "the send reused the policy"
+            );
+            assert_eq!(case.promotion_dispatch_count(), 1, "offline target parked");
+            runtime.schedule_deferred_work(worker.clone(), BTreeSet::new(), retry, |_| {
+                panic!("online publication must wake the same watcher")
+            });
+            while case.transport.settled_commit_promotion_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a fresh promotion wakes the cooling watcher and survives parking");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    });
+    assert_eq!(case.promotion_dispatch_count(), 2);
+    assert_eq!(worker.scheduling_snapshot().unwrap().1, Some(deadline));
+    case.transport
+        .flush_detached_peer_sends_with_now(&|| deadline)
+        .unwrap();
+    assert_eq!(case.transport.settled_commit_promotion_count(), 2);
+    case.finish();
+}
+
+#[test]
 fn native_deferred_worker_cancellation_releases_claim_and_preserves_real_outbox() {
     let mut case = NativePromotions::new("native-promotion-worker-cancellation", 2, 2);
     let runtime = Arc::new(crate::runtime_message::DfsDetachedSendRuntime::new());

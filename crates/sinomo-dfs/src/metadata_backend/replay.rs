@@ -2,6 +2,17 @@
 
 use super::*;
 use crate::DfsMetadataReplicaAlignment;
+use crate::metadata_tables::ValidatedTransition;
+
+/// A bounded optimization for one new frame on an already open writer. The
+/// journal, its prefix proof and the physical table generation remain decisive.
+#[derive(Clone, Debug)]
+pub(super) struct ValidatedReplicaFrame {
+    generation: MetadataTableStorageGeneration,
+    predecessor: DfsMetadataPrefixProof,
+    target: DfsMetadataPrefixProof,
+    transition: ValidatedTransition,
+}
 
 impl LocalSobjMetadataBackend {
     pub(crate) fn persist_journal_frames_with_replica_permit_report(
@@ -192,8 +203,15 @@ impl LocalSobjMetadataBackend {
         let suffix_start = batch
             .entries
             .partition_point(|entry| entry.sequence <= self.materialized_through_sequence);
-        if let Some(proof) = self
-            .validate_replica_journal_suffix(&batch.entries[suffix_start..], expected_operation, permit.source_epoch())?
+        let suffix = &batch.entries[suffix_start..];
+        let transition =
+            self.plan_single_replica_transition(suffix, expected_operation, permit.source_epoch())?;
+        if transition.is_none()
+            && let Some(proof) = self.validate_replica_journal_suffix(
+                suffix,
+                expected_operation,
+                permit.source_epoch(),
+            )?
         {
             namespace_authority_proof = Some(proof);
         }
@@ -510,6 +528,26 @@ impl LocalSobjMetadataBackend {
             self.next_sequence,
             Some(target_prefix.clone()),
         )?;
+        // Only a certified append can supply the materializer. A failed
+        // append, retry, or replacement never publishes speculative rows.
+        self.validated_replica = match (
+            transition,
+            &self.prefix_proof,
+            &self.table_storage_generation,
+        ) {
+            (Some(transition), Some(predecessor), Some(generation))
+                if newly_persisted == 1
+                    && predecessor.journal_sequence == persisted_through_sequence =>
+            {
+                Some(Box::new(ValidatedReplicaFrame {
+                    generation: generation.clone(),
+                    predecessor: predecessor.clone(),
+                    target: target_prefix.clone(),
+                    transition,
+                }))
+            }
+            _ => None,
+        };
         let journal_ms = journal_started.elapsed().as_millis();
         let materialization_started = Instant::now();
         if materialize_before_ack {
@@ -539,6 +577,152 @@ impl LocalSobjMetadataBackend {
         ));
         report.journal_ack = witness.filter(|_| ack_certified).map(|w| w.ack);
         Ok(report)
+    }
+
+    fn validate_ingress_counts(
+        &self,
+        entry: &DfsMetadataJournalEntry,
+        source_epoch: Option<u64>,
+    ) -> Result<()> {
+        if let DfsMetadataMutation::PrepareOperationV7 { record, .. } = &entry.mutation
+            && source_epoch == Some(record.owner_epoch)
+            && !self
+                .tables
+                .prepared_operations_v7
+                .get(&record.operation_id)
+                .is_some_and(|known| {
+                    known.digest == record.digest && known.payload == record.payload
+                })
+        {
+            // Count-aware authoring is required for a new operation in
+            // the active source epoch. Archived prior-epoch bodies and
+            // exact known operations keep their immutable replay path.
+            // A peer missing the initialized cut needs the existing
+            // snapshot-repair path, not permission to infer counts.
+            crate::namespace_counts::validate_new_counted_publication(
+                &self.tables,
+                &record.payload,
+            )
+            .map_err(|error| {
+                MetadataBackendError::prefix_mismatch(format!(
+                    "counted metadata snapshot required before current-epoch ingress: {error}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// For a fresh prepare the checked insert is infallible. Ordinary content
+    /// commits have only the filesystem effect in addition to their row writes.
+    /// Keep ordered speculative replay for dependent batches, duplicate records
+    /// and commits whose effects can still reject during projection.
+    fn plan_single_replica_transition(
+        &mut self,
+        suffix: &[DfsMetadataJournalEntry],
+        operation: Option<&crate::DfsMetadataAuthorityOperation>,
+        source_epoch: u64,
+    ) -> Result<Option<ValidatedTransition>> {
+        let [entry] = suffix else { return Ok(None) };
+        if self.materialized_through_sequence.checked_add(1) != Some(entry.sequence)
+            || self.buffered_projection.bytes != 0
+        {
+            return Ok(None);
+        }
+        match &entry.mutation {
+            DfsMetadataMutation::PrepareOperationV7 { record, .. } => {
+                if let Some(operation) = operation {
+                    let crate::DfsMetadataAuthorityOperation::PreparedOperation {
+                        operation_id,
+                        ..
+                    } = operation;
+                    if operation_id != &record.operation_id {
+                        return Ok(None);
+                    }
+                    crate::metadata_api::validated_metadata_authority_operation_digest(
+                        record, operation,
+                    )?;
+                }
+                self.validate_ingress_counts(entry, Some(source_epoch))?;
+                self.tables.validate_prepare_for_insert((**record).clone())
+            }
+            DfsMetadataMutation::CommitPreparedOperationV7 { digest, .. }
+                if operation.is_none()
+                    && self
+                        .tables
+                        .prepared_operations_v7
+                        .get(&digest.operation_id)
+                        .is_some_and(|record| {
+                            record.terminal_intent.is_some()
+                                && record.metadata_effects.iter().all(|effect| {
+                                    matches!(
+                                        effect,
+                                        DfsPreparedMetadataEffect::PutFileSystem { .. }
+                                    )
+                                })
+                        }) =>
+            {
+                let commit = DfsPreparedOperationCommitReference::from_journal_entry(entry)?;
+                self.tables.validate_commit_for_install(digest, &commit)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The writer has refreshed the physical table generation. Recompute the
+    /// exact journal prefix from the durable frame before consuming any plan.
+    pub(super) fn materialize_validated_replica_frame(
+        &mut self,
+        plan: ValidatedReplicaFrame,
+    ) -> Result<bool> {
+        let sequence = plan.target.journal_sequence;
+        if self.table_storage_generation.as_ref() != Some(&plan.generation)
+            || self.prefix_proof.as_ref() != Some(&plan.predecessor)
+            || self.materialized_through_sequence != plan.predecessor.journal_sequence
+            || self.buffered_projection.bytes != 0
+            || sequence.checked_add(1) != Some(self.next_sequence)
+            || plan.predecessor.journal_sequence.checked_add(1) != Some(sequence)
+        {
+            return Ok(false);
+        }
+
+        let Some(frame) = read_segmented_journal_frame_at_sequence(&self.root, sequence)? else {
+            return Ok(false);
+        };
+        if metadata_prefix_proof_after_exact_frame(
+            &plan.predecessor,
+            frame.entry(),
+            &self.shard_id,
+            frame.exact_bytes(),
+        )? != plan.target
+        {
+            return Ok(false);
+        }
+
+        let mut rollback = DfsMetadataTableRollback::default();
+        let op = match self
+            .tables
+            .install_validated_transition(plan.transition, &mut rollback)
+        {
+            Ok(op) => op,
+            Err(error) => {
+                rollback.rollback(&mut self.tables);
+                return Err(error);
+            }
+        };
+        self.prefix_proof = Some(plan.target);
+        if let Err(error) = self.append_preapplied_table_ops(sequence, vec![op], rollback) {
+            // A failed append restores the rows. A later checkpoint error
+            // leaves the appended batch and its advanced prefix in place.
+            if self.materialized_through_sequence < sequence {
+                self.prefix_proof = Some(plan.predecessor);
+            }
+            return Err(error);
+        }
+        metadata_backend_perf_trace(format_args!(
+            "metadata-replica-transition-reused shard={} sequence={sequence}",
+            self.shard_id.0
+        ));
+        Ok(true)
     }
 
     /// Validate the incoming cut through the same checked transitions as replay,
@@ -659,20 +843,7 @@ impl LocalSobjMetadataBackend {
         let mut rollback = DfsMetadataTableRollback::default();
         let plan = crate::metadata_records::with_prepared_payload_validation(|| {
             for entry in entries {
-                if let DfsMetadataMutation::PrepareOperationV7 { record, .. } = &entry.mutation
-                    && source_epoch == Some(record.owner_epoch)
-                    && !self.tables.prepared_operations_v7.get(&record.operation_id)
-                        .is_some_and(|known| known.digest == record.digest && known.payload == record.payload)
-                {
-                    // Count-aware authoring is required for a new operation in
-                    // the active source epoch. Archived prior-epoch bodies and
-                    // exact known operations keep their immutable replay path.
-                    // A peer missing the initialized cut needs the existing
-                    // snapshot-repair path, not permission to infer counts.
-                    crate::namespace_counts::validate_new_counted_publication(&self.tables, &record.payload)
-                        .map_err(|error| MetadataBackendError::prefix_mismatch(format!(
-                            "counted metadata snapshot required before current-epoch ingress: {error}")))?;
-                }
+                self.validate_ingress_counts(entry, source_epoch)?;
                 self.materialize_replayed_journal_entry_into_batch(
                     entry,
                     &mut table_ops,

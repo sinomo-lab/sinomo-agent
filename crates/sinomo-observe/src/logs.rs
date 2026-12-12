@@ -22,8 +22,7 @@ pub(crate) struct LogBuffer {
 
 impl LogBuffer {
     pub(crate) fn push(&mut self, mut record: OperationalLogRecord) {
-        bound_record(&mut record);
-        let bytes = record_size(&record);
+        let bytes = bound_record(&mut record);
         while self.records.len() >= LOG_BUFFER_RECORDS || self.bytes + bytes > LOG_BUFFER_BYTES {
             let Some((_, old_bytes)) = self.records.pop_front() else {
                 break;
@@ -54,10 +53,24 @@ impl LogBuffer {
     }
 }
 
-fn record_size(record: &OperationalLogRecord) -> usize {
-    serde_json::to_vec(record)
-        .expect("log records serialize")
-        .len()
+/// Apply the same escaping and number formatting as the exported JSON without
+/// allocating a temporary string or byte buffer just to measure it.
+pub(crate) fn json_size(value: &impl serde::Serialize) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).expect("observe fields and records serialize");
+    counter.0
 }
 
 pub(crate) fn truncate_text(value: &mut String, bytes: usize) -> bool {
@@ -72,20 +85,23 @@ pub(crate) fn truncate_text(value: &mut String, bytes: usize) -> bool {
     true
 }
 
-fn bound_record(record: &mut OperationalLogRecord) {
+fn bound_record(record: &mut OperationalLogRecord) -> usize {
     record.truncated |= truncate_text(&mut record.message, 4_096);
     record.truncated |= truncate_text(&mut record.component, 256);
     if let Some(id) = record.operation_id.as_mut() {
         record.truncated |= truncate_text(id, 256);
     }
-    if record_size(record) > LOG_RECORD_BYTES {
+    let bytes = json_size(record);
+    if bytes > LOG_RECORD_BYTES {
         // Keep a readable prefix and explicitly identify omitted structured data.
         let mut fields = record.fields.to_string();
         truncate_text(&mut fields, 1_024);
         record.fields = serde_json::json!({"truncated_fields": fields});
         truncate_text(&mut record.message, 1_024);
         record.truncated = true;
+        return json_size(record);
     }
+    bytes
 }
 
 /// Collect enabled runtime logging and retained operational diagnostics. This
@@ -120,7 +136,7 @@ pub fn read_observe_logs(data_dir: &Path, request: &ObserveLogsRequest) -> Obser
     let mut bytes = 4_096;
     let mut keep = 0;
     for record in response.records.iter().rev() {
-        bytes += record_size(record) + 1;
+        bytes += json_size(record) + 1;
         if bytes > crate::OBSERVE_LOGS_MAX_RESPONSE_BYTES {
             break;
         }
@@ -252,6 +268,28 @@ mod tests {
     }
 
     #[test]
+    fn retained_byte_count_matches_export_after_escaping_and_truncation() {
+        let mut buffer = LogBuffer::default();
+        for length in [1, 100, 4096] {
+            let mut entry = record("quotes \" and a newline\n".into());
+            entry.fields = serde_json::json!({
+                "string": "界\u{0001}".repeat(length),
+                "values": [null, false, 0.125, u64::MAX]
+            });
+            buffer.push(entry);
+        }
+        let mut total = 0;
+        for (entry, size) in &buffer.records {
+            let exported = serde_json::to_vec(entry).unwrap();
+            assert_eq!(*size, exported.len());
+            total += exported.len();
+        }
+        assert_eq!(buffer.bytes, total);
+        assert!(!buffer.records[0].0.truncated);
+        assert!(buffer.records[2].0.truncated);
+    }
+
+    #[test]
     fn collection_bounds_bytes_and_records_and_preserves_utf8() {
         let mut buffer = LogBuffer::default();
         for _ in 0..5_000 {
@@ -269,7 +307,7 @@ mod tests {
         assert!(
             records
                 .iter()
-                .all(|r| r.truncated && record_size(r) <= LOG_RECORD_BYTES)
+                .all(|r| r.truncated && json_size(r) <= LOG_RECORD_BYTES)
         );
     }
 
