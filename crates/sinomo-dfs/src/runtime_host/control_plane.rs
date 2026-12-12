@@ -833,6 +833,10 @@ impl sinomo_dfs::DfsConfigurationChangeWatch for DaemonDfsConfigurationChangeWat
         let wake = Arc::clone(&self.wake);
         Arc::new(move || wake.notify_one())
     }
+
+    fn observed_configuration(&self) -> Option<Arc<sinomo_dfs::DfsConfigurationSnapshot>> {
+        Some(Arc::clone(&self.published.borrow()))
+    }
 }
 
 impl sinomo_dfs::DfsControlPlaneKvClient for DaemonDfsControlPlaneKvClient {

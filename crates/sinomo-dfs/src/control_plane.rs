@@ -1364,6 +1364,12 @@ pub trait DfsConfigurationChangeWatch: Send {
     ) -> Option<DfsMetadataShardConfig> {
         None
     }
+
+    /// The configuration publication this watch observes now. `None` when
+    /// the watch holds none or cannot lend it.
+    fn observed_configuration(&self) -> Option<Arc<crate::DfsConfigurationSnapshot>> {
+        None
+    }
 }
 
 pub trait DfsControlPlaneKvClient: std::fmt::Debug + Send {

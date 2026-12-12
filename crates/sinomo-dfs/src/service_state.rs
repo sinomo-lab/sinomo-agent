@@ -772,8 +772,9 @@ pub(crate) struct DfsReadHandoff {
     /// that job's own, and the job runs again with its answer.
     pub(crate) job: Option<String>,
     /// The request maintenance recovers met its job claimed by another
-    /// driver's step: the request stays pending, and the claim's release
-    /// marks it due.
+    /// driver's step, or another request's running job at its paths: the
+    /// request stays pending, and the claim's release, or a job's end on the
+    /// node, marks it due.
     pub(crate) awaits_job_claim: bool,
     /// The job step that ran parked on a shard whose storage activated before
     /// the park was recorded: the job runs again first.

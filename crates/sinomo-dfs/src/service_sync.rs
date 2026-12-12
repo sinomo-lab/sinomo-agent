@@ -1605,12 +1605,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     }
 
     /// Certify `target`, a checkpoint of a namespace job or one of its phases
-    /// on a shard this node is primary of, as a commit there is certified:
-    /// against the shard's write set at the current generation once the
-    /// shard is switched, so a configured member outside the write set, such
-    /// as a lost primary, is not waited for; against the configured members
-    /// on the all-member rule. A write set below the shard's W floor
-    /// certifies nothing, and the checkpoint stays retryable.
+    /// or an advisory-lock transition on a shard this node is primary of, as
+    /// a commit there is certified: against the shard's write set at the
+    /// current generation once the shard is switched, so a configured member
+    /// outside the write set, such as a lost primary, is not waited for;
+    /// against the configured members on the all-member rule. A write set
+    /// below the shard's W floor certifies nothing, and the checkpoint stays
+    /// retryable.
     pub(crate) fn sync_metadata_checkpoint_to_commit_rule(
         &mut self,
         target: &DfsMetadataQuorumSyncTarget,

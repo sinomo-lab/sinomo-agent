@@ -1890,8 +1890,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 continue;
             }
             if std::mem::take(&mut self.read_handoff.awaits_job_claim) {
-                // Another driver steps its job: the request stays pending,
-                // and the claim's release marks it due.
+                // Another driver steps its job, or another request's job runs
+                // at its paths: the request stays pending, and the claim's
+                // release, or a job's end on the node, marks it due.
                 continue;
             }
             let cut_short = self
@@ -3455,10 +3456,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                     }
                                 }
                                 // A request that waits for another driver's
-                                // step of its job stays pending.
+                                // step of its job, or for another request's
+                                // job at its paths to end, stays pending.
                                 let awaits_job = matches!(
                                     self.remote_namespace_phase.as_deref(),
-                                    Some(crate::source_adoption::RemoteNamespacePhase::AwaitJobStepClaim(_))
+                                    Some(
+                                        crate::source_adoption::RemoteNamespacePhase::AwaitJobStepClaim(_)
+                                            | crate::source_adoption::RemoteNamespacePhase::AwaitJobEnd(_)
+                                    )
                                 );
                                 let retryable_error = read_yield_without_effects
                                     || awaits_job
