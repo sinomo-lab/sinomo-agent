@@ -371,3 +371,173 @@ fn native_private_interval_reopens_before_background_snapshot_install() {
     assert_eq!(reopened.tables, expected);
     assert_eq!(reopened.prefix_proof, prefix);
 }
+
+#[test]
+fn native_replica_reuses_only_the_validated_predecessor_and_durable_frame() {
+    let (runtime, mut service, config) = native_case("native-validated-replica", 3);
+    let shard = DfsMetadataShardId::new(&config.shard_id);
+    let primary = &config.primary_node_id;
+    let member = &config.replica_node_ids[0];
+    runtime
+        .wait_published_configuration_current(member)
+        .unwrap();
+    let context = runtime
+        .with_main_maintenance_service(member, |reader| {
+            reader.retained_metadata_replica_context(&config.file_system_id, &shard)
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(context.shard, config);
+    let source = crate::local_dfs_metadata_shard_path(runtime.data_dir(primary), &shard);
+    let reader = LocalSobjMetadataBackend::open_for_inspection(shard.clone(), &source).unwrap();
+    directory(&mut service, "/services/validated");
+    let live = sinomo_testdir::TestDir::new("validated-live");
+    let replaced = sinomo_testdir::TestDir::new("validated-replaced");
+    let restart = sinomo_testdir::TestDir::new("validated-restart");
+    for root in [&live, &replaced, &restart] {
+        copy_native_shard(&runtime, &config, root.path());
+    }
+    let open = |root: &Path| LocalSobjMetadataBackend::new(shard.clone(), root).unwrap();
+    let mut receiver = open(live.path());
+    let mut changed = open(replaced.path());
+    let mut cold = open(restart.path());
+    let before = receiver.metadata_prefix_proof().unwrap();
+    let stat = service
+        .posix_write_file(
+            "/services/validated/file",
+            b"one checked transition",
+            crate::DfsWriteOptions::replicated_eventual(vec![primary.clone()]),
+        )
+        .unwrap();
+    let backend = service.metadata_backend().unwrap();
+    let batch = backend
+        .journal_batch_for_shard_since_limited(
+            &shard,
+            before.journal_sequence,
+            64,
+            crate::DEFAULT_METADATA_JOURNAL_BATCH_BYTE_LIMIT,
+        )
+        .unwrap()
+        .unwrap();
+    let digest = batch
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.mutation {
+            DfsMetadataMutation::PrepareOperationV7 { record, .. }
+                if record.terminal_intent.as_ref().is_some_and(|intent| {
+                    intent.object_id == stat.object_id && intent.target_version == stat.version
+                }) =>
+            {
+                Some(record.digest.clone())
+            }
+            _ => None,
+        })
+        .expect("the original content prepare");
+    let frames =
+        crate::metadata_replication::prepare_dfs_metadata_journal_frame_batch(backend, &batch)
+            .unwrap();
+    let mut commit = None;
+    for (entry, frame) in batch.entries.iter().zip(frames.journal_frames) {
+        let is_prepare = entry.sequence == digest.prepare_sequence;
+        let is_commit = matches!(&entry.mutation,
+            DfsMetadataMutation::CommitPreparedOperationV7 { digest: published, .. } if published == &digest);
+        let target = is_prepare || is_commit;
+        let command = crate::metadata_replication::dfs_metadata_durable_journal_batch_command(
+            primary,
+            member,
+            &config.file_system_id,
+            config.epoch,
+            crate::DfsMetadataJournalFrameBatch {
+                shard_id: shard.clone(),
+                next_after_sequence: frame.sequence,
+                journal_frames: vec![frame],
+            },
+            false,
+        );
+        for replica in [&mut receiver, &mut changed, &mut cold] {
+            let old = replica.metadata_prefix_proof().unwrap();
+            let tables = replica.tables.clone();
+            let response =
+                crate::process_dfs_metadata_journal_batch(replica, Some(&context), command.clone());
+            assert_eq!(
+                response.result,
+                crate::DfsMetadataJournalBatchResult::Applied
+            );
+            assert_eq!(response.applied_entries, 1);
+            assert_eq!(replica.metadata_prefix_proof().unwrap(), old);
+            assert_eq!(
+                replica.tables, tables,
+                "ingest must leave the published cut intact"
+            );
+            if target {
+                assert!(
+                    replica.validated_replica.is_some(),
+                    "missing plan for frame {}",
+                    entry.sequence
+                );
+            }
+        }
+        crate::metadata_records::reset_prepared_payload_digest_count();
+        assert_eq!(
+            receiver.try_materialize_resident_journal().unwrap(),
+            Some(1)
+        );
+        if target {
+            assert_eq!(
+                crate::metadata_records::prepared_payload_digest_count(),
+                0,
+                "the exact live transition must not revalidate the prepared body"
+            );
+        }
+        assert!(receiver.validated_replica.is_none());
+        assert_eq!(
+            receiver.try_materialize_resident_journal().unwrap(),
+            Some(0)
+        );
+
+        // A physically new checkpoint, even at the same cut, requires checked replay.
+        let path = metadata_table_snapshot_path(replaced.path());
+        let new = path.with_extension("replacement");
+        fs::copy(&path, &new).unwrap();
+        fs::rename(&new, &path).unwrap();
+        crate::metadata_records::reset_prepared_payload_digest_count();
+        assert_eq!(changed.try_materialize_resident_journal().unwrap(), Some(1));
+        if target {
+            assert!(crate::metadata_records::prepared_payload_digest_count() > 0);
+        }
+        drop(cold);
+        cold = open(restart.path());
+        assert_eq!(receiver.tables, cold.tables);
+        assert_eq!(receiver.tables, changed.tables);
+        assert_eq!(
+            receiver.metadata_prefix_proof().unwrap(),
+            cold.metadata_prefix_proof().unwrap()
+        );
+        assert_eq!(
+            receiver.metadata_prefix_proof().unwrap(),
+            changed.metadata_prefix_proof().unwrap()
+        );
+        if is_prepare {
+            assert!(!receiver.tables.objects.contains_key(&stat.object_id));
+        }
+        if is_commit {
+            commit = Some(command);
+            break;
+        }
+    }
+    assert_eq!(
+        receiver.tables.objects[&stat.object_id].version,
+        stat.version
+    );
+    let retry = crate::process_dfs_metadata_journal_batch(
+        &mut receiver,
+        Some(&context),
+        commit.expect("the matching commit"),
+    );
+    assert_eq!(retry.result, crate::DfsMetadataJournalBatchResult::Applied);
+    assert_eq!(retry.applied_entries, 0);
+    assert!(receiver.validated_replica.is_none());
+    drop((service, reader));
+    runtime.close().unwrap();
+}

@@ -4,12 +4,45 @@ use crate::metadata_records::{
     DfsPreparedOperationCommitReference, DfsPreparedOperationDigest, DfsPreparedOperationRecord,
     DfsPreparedOperationStatus,
 };
+
+/// The checked effect of one frame against its predecessor tables. Only the
+/// replica that proves that same cut may retain it across writer acquisitions.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedTransition {
+    record: DfsPreparedOperationRecord,
+    outcome: Option<DfsPreparedOperationEviction>,
+}
+
+impl ValidatedTransition {
+    fn table_op(&self) -> DfsMetadataTableOp {
+        match &self.record.committed_entry {
+            Some(entry) => DfsMetadataTableOp::CommitPreparedOperationV7 {
+                digest: self.record.digest.clone(),
+                committed_entry: entry.clone(),
+            },
+            None => DfsMetadataTableOp::PutPreparedOperationV7 {
+                record: Box::new(self.record.clone()),
+            },
+        }
+    }
+}
+
 impl DfsMetadataTables {
     pub(super) fn apply_prepared_operation_v7_with_rollback(
         &mut self,
         record: DfsPreparedOperationRecord,
         rollback: &mut DfsMetadataTableRollback,
     ) -> Result<()> {
+        if let Some(prepare) = self.validate_prepare_for_insert(record)? {
+            self.install_validated_transition(prepare, rollback)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_prepare_for_insert(
+        &mut self,
+        record: DfsPreparedOperationRecord,
+    ) -> Result<Option<ValidatedTransition>> {
         record.validate()?;
         if let Some(outcome) = self.prepared_operation_evictions.get(&record.operation_id) {
             // The digest binds the body: the prepare of a committed write,
@@ -19,7 +52,7 @@ impl DfsMetadataTables {
                 && outcome.status == DfsPreparedOperationStatus::Committed
                 && record.payload.commit_leaves_outcome_in_rows()
             {
-                return Ok(());
+                return Ok(None);
             }
             return Err(MetadataBackendError::Serde(
                 "prepared identity has already been terminally evicted".into(),
@@ -31,7 +64,7 @@ impl DfsMetadataTables {
                     "current operation id reuses another immutable body".into(),
                 ));
             }
-            return Ok(());
+            return Ok(None);
         }
         if record.status != DfsPreparedOperationStatus::Prepared {
             return Err(MetadataBackendError::Serde(
@@ -43,12 +76,17 @@ impl DfsMetadataTables {
             &record.shard_id,
             &record,
         )?;
-        rollback.record(
-            self,
-            &DfsMetadataTableOp::PutPreparedOperationV7 {
-                record: Box::new(record.clone()),
-            },
-        );
+        Ok(Some(ValidatedTransition {
+            record,
+            outcome: None,
+        }))
+    }
+
+    fn install_validated_prepare(
+        &mut self,
+        record: DfsPreparedOperationRecord,
+        rollback: &mut DfsMetadataTableRollback,
+    ) {
         if let Some(intent) = &record.prepared_intent {
             self.apply_with_rollback(
                 DfsMetadataTableOp::PutIntent {
@@ -90,8 +128,8 @@ impl DfsMetadataTables {
             }
         }
         self.put_prepared_operation_indexed(record);
-        Ok(())
     }
+
     pub(super) fn validate_prepared_operation_v7_commit(
         &self,
         digest: &DfsPreparedOperationDigest,
@@ -135,18 +173,30 @@ impl DfsMetadataTables {
         }
         Ok(())
     }
+
     pub(super) fn commit_prepared_operation_v7_with_rollback(
         &mut self,
         digest: &DfsPreparedOperationDigest,
         entry: &DfsPreparedOperationCommitReference,
         rollback: &mut DfsMetadataTableRollback,
     ) -> Result<()> {
+        if let Some(commit) = self.validate_commit_for_install(digest, entry)? {
+            self.install_validated_transition(commit, rollback)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_commit_for_install(
+        &self,
+        digest: &DfsPreparedOperationDigest,
+        entry: &DfsPreparedOperationCommitReference,
+    ) -> Result<Option<ValidatedTransition>> {
         self.validate_prepared_operation_v7_commit(digest, entry)?;
         if self
             .prepared_operation_evictions
             .contains_key(&digest.operation_id)
         {
-            return Ok(());
+            return Ok(None);
         }
         let mut record = self
             .prepared_operations_v7
@@ -154,13 +204,43 @@ impl DfsMetadataTables {
             .expect("checked current record")
             .clone();
         if record.committed_entry.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         crate::metadata_backend::prepared_operation::validate_prepared_operation_commit(
             self,
             &record,
             &entry.unconfirmed_holders,
         )?;
+        record.status = DfsPreparedOperationStatus::Committed;
+        record.committed_entry = Some(Box::new(entry.clone()));
+        record.validate()?;
+        let outcome = if record.payload.commit_leaves_outcome_in_rows() {
+            let outcome = DfsPreparedOperationEviction {
+                digest: record.digest.clone(),
+                status: record.status,
+                committed_entry: record.committed_entry.clone(),
+            };
+            outcome.validate()?;
+            Some(outcome)
+        } else {
+            None
+        };
+        Ok(Some(ValidatedTransition { record, outcome }))
+    }
+
+    pub(crate) fn install_validated_transition(
+        &mut self,
+        transition: ValidatedTransition,
+        rollback: &mut DfsMetadataTableRollback,
+    ) -> Result<DfsMetadataTableOp> {
+        let op = transition.table_op();
+        rollback.record(self, &op);
+        let ValidatedTransition { record, outcome } = transition;
+        let Some(entry) = record.committed_entry.as_deref() else {
+            self.install_validated_prepare(record, rollback);
+            return Ok(op);
+        };
+        let digest = &record.digest;
         // The commit point counted W confirmed holders without the ones its
         // record lists: they get no receipt and are no location of the
         // version, in the same table batch that makes the version visible.
@@ -170,13 +250,6 @@ impl DfsMetadataTables {
                 &entry.unconfirmed_holders,
             );
         let transaction = without_unconfirmed.as_ref().unwrap_or(&record.transaction);
-        rollback.record(
-            self,
-            &DfsMetadataTableOp::CommitPreparedOperationV7 {
-                digest: digest.clone(),
-                committed_entry: Box::new(entry.clone()),
-            },
-        );
         for effect in &record.metadata_effects {
             crate::metadata_backend::prepared_operation::apply_metadata_effect_with_rollback(
                 self, effect, rollback,
@@ -237,20 +310,7 @@ impl DfsMetadataTables {
         if let Some(op) = request_op {
             self.apply_with_rollback(op, rollback);
         }
-        record.status = DfsPreparedOperationStatus::Committed;
-        record.committed_entry = Some(Box::new(entry.clone()));
-        record.validate()?;
-        if record.payload.commit_leaves_outcome_in_rows() {
-            // The rows above are this write's whole outcome. The table keeps
-            // the operation's identity and commit slot, not its body.
-            // The record was validated just above; its outcome is its
-            // identity, status and commit slot.
-            let outcome = DfsPreparedOperationEviction {
-                digest: record.digest.clone(),
-                status: record.status,
-                committed_entry: record.committed_entry.clone(),
-            };
-            outcome.validate()?;
+        if let Some(outcome) = outcome {
             if let Some(prepared) = self.prepared_operations_v7.remove(&digest.operation_id) {
                 self.unindex_namespace_prepare_footprint(&prepared);
                 self.unindex_namespace_prepare_request(&prepared);
@@ -260,6 +320,6 @@ impl DfsMetadataTables {
         } else {
             self.put_prepared_operation_indexed(record);
         }
-        Ok(())
+        Ok(op)
     }
 }
