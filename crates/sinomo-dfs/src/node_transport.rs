@@ -1660,6 +1660,9 @@ fn report_background_repair_send_failure(
 pub struct DfsNodeDetachedSendWorker {
     transport: DfsNodeTransport,
     deferred_target_node_ids: BTreeSet<NodeId>,
+    /// A newly published worker resolves this once, on its first drain.
+    /// The selected exclusions then govern both dispatch and parking.
+    pending_target_policy: Option<Arc<dyn Fn() -> BTreeSet<NodeId> + Send + Sync>>,
     prepared_replica_calls: Arc<std::sync::Mutex<Vec<DfsCheckpointedReplicaCall>>>,
     background_response_handler: Option<
         Arc<
@@ -1939,10 +1942,41 @@ impl DfsNodeDetachedSendWorker {
             .map_err(DfsError::from_network)
     }
 
+    pub(crate) fn defer_target_policy(
+        &mut self,
+        resolve: impl Fn() -> BTreeSet<NodeId> + Send + Sync + 'static,
+    ) {
+        // A replacement must reconsider previously excluded targets.
+        self.deferred_target_node_ids.clear();
+        self.pending_target_policy = Some(Arc::new(resolve));
+    }
+
+    /// Called on the blocking drain task, without the scheduler or outbox
+    /// lock. Return the policy used by this attempt so the watcher parks
+    /// against the same exclusions, including after a failed send.
+    pub(crate) fn drain_scheduled(
+        mut self,
+    ) -> (Result<(), DfsError>, bool, Option<BTreeSet<NodeId>>) {
+        let pending = self.pending_target_policy.take();
+        if let Some(resolve) = &pending {
+            // Resolve even when idle. Waiting until the next enqueue would
+            // leave that send queued during the lookup, so its publisher
+            // could repeatedly see pending work and request another refresh.
+            self.deferred_target_node_ids = resolve();
+        }
+        let (result, retry) = self.drain_exclusive_with_retry_observation();
+        (
+            result,
+            retry,
+            pending.map(|_| self.deferred_target_node_ids),
+        )
+    }
+
     /// Replace the targets that this worker must leave parked in the shared
     /// outbox. The sends and their promotion identities remain pending so a
     /// later worker can resume them after connectivity recovers.
     pub fn set_deferred_target_node_ids(&mut self, target_node_ids: BTreeSet<NodeId>) {
+        self.pending_target_policy = None;
         self.deferred_target_node_ids = target_node_ids;
     }
 
@@ -2303,6 +2337,7 @@ impl DfsNodeTransport {
         DfsNodeDetachedSendWorker {
             transport,
             deferred_target_node_ids: BTreeSet::new(),
+            pending_target_policy: None,
             prepared_replica_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             background_response_handler: None,
         }

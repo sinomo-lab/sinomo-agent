@@ -2117,18 +2117,18 @@ pub(crate) fn schedule_daemon_dfs_message_deferred_work(
             })
         });
     }
-    let deferred_target_node_ids =
-        sinomo_core::cluster::read_cluster_state_without_kv(cluster_paths)
-            .map(|state| daemon_dfs_offline_node_ids(cluster_paths, &state))
-            // Unknown/unreadable cluster state remains fail-open. Durable
-            // detached work must never be discarded because a local status
-            // projection is temporarily unavailable.
-            .unwrap_or_default();
+    let paths = cluster_paths.clone();
     schedule_daemon_dfs_message_deferred_work_with_policy_and_owner(
         tokio_runtime,
         runtime,
         worker,
-        deferred_target_node_ids,
+        move || {
+            sinomo_core::cluster::read_cluster_state_without_kv(&paths)
+                .map(|state| daemon_dfs_offline_node_ids(&paths, &state))
+                // Missing local status cannot exclude a target. The actual
+                // send still enforces its ordinary admission and deadline.
+                .unwrap_or_default()
+        },
         dfs_runtime_host_for_cluster_paths(cluster_paths).ok(),
     );
 }
@@ -2144,7 +2144,7 @@ pub(crate) fn schedule_daemon_dfs_message_deferred_work_with_policy(
         tokio_runtime,
         runtime,
         worker,
-        deferred_target_node_ids,
+        move || deferred_target_node_ids.clone(),
         None,
     );
 }
@@ -2153,12 +2153,12 @@ fn schedule_daemon_dfs_message_deferred_work_with_policy_and_owner(
     tokio_runtime: &tokio::runtime::Handle,
     runtime: Arc<DaemonDfsDetachedSendRuntime>,
     worker: DfsNodeDetachedSendWorker,
-    deferred_target_node_ids: BTreeSet<NodeId>,
+    resolve_targets: impl Fn() -> BTreeSet<NodeId> + Send + Sync + 'static,
     task_owner: Option<Arc<DfsRuntimeHost>>,
 ) {
     runtime.schedule_deferred_work_owned(
         worker,
-        deferred_target_node_ids,
+        resolve_targets,
         DAEMON_DFS_PROMOTION_RETRY_DELAY,
         task_owner.clone(),
         move |task| {
