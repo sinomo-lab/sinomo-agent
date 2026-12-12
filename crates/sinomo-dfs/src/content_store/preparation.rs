@@ -68,6 +68,10 @@ impl LocalContentStore {
     /// Current coverage DATA, not authority to release references or collect bytes.
     pub fn inventory_import_pending(&self) -> Result<Option<String>> {
         let _owner = self.content_mutation_guard()?;
+        self.pending_inventory_under_owner()
+    }
+
+    fn pending_inventory_under_owner(&self) -> Result<Option<String>> {
         Ok(self
             .inline_sentinel_unlocked()?
             .and_then(|sentinel| match sentinel.inventory {
@@ -94,10 +98,10 @@ impl LocalContentStore {
     pub(super) fn prepare_version_if_missing(&self, object_id: &str, version: &str) -> Result<()> {
         let needed = {
             let _owner = self.content_mutation_guard()?;
-            if self.inline_version_state(object_id, version)?.is_some() {
-                return Ok(());
-            }
-            self.inventory_import_pending()?.is_some()
+            // Only a pending import can supply missing data. Otherwise leave
+            // the catalog lookup to the actual read or mutation under its owner.
+            self.pending_inventory_under_owner()?.is_some()
+                && self.inline_version_state(object_id, version)?.is_none()
         };
         if needed {
             self.request_content_preparation(crate::DfsStoragePreparationScope::ContentVersion {
@@ -113,14 +117,13 @@ impl LocalContentStore {
             return Ok(());
         }
         let needed = {
-            let _owner = self.content_mutation_guard()?;
-            if self.inline_blob_entry(hash)?.is_some()
-                || self.inline_blob_deleted(hash)?
-                || self.blob_path(hash)?.is_file()
-            {
-                return Ok(());
-            }
-            self.inventory_import_pending()?.is_some()
+            let owner = self.content_mutation_guard()?;
+            self.pending_inventory_under_owner()?.is_some()
+                && matches!(
+                    self.lookup_inline_blob(hash, &owner)?,
+                    InlineBlobLookup::Untracked
+                )
+                && !self.blob_path(hash)?.is_file()
         };
         if needed {
             self.request_content_preparation(crate::DfsStoragePreparationScope::ContentBlob {
@@ -134,12 +137,7 @@ impl LocalContentStore {
     /// outside that lock; a new import must not race destructive work after
     /// its earlier readiness observation.
     pub(super) fn require_complete_inventory_under_owner(&self) -> Result<()> {
-        if self.inline_sentinel_unlocked()?.is_some_and(|sentinel| {
-            matches!(
-                sentinel.inventory,
-                Some(ContentInventoryState::Pending { .. })
-            )
-        }) {
+        if self.pending_inventory_under_owner()?.is_some() {
             return Err(pending(&self.root));
         }
         Ok(())
@@ -215,5 +213,44 @@ mod tests {
             assert!(LocalContentStore::new(&root).is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn pending_inventory_only_requests_preparation_for_missing_units() {
+        let root = sinomo_testdir::TestDir::new("content-partial-inventory");
+        let store = LocalContentStore::new(&root).unwrap();
+        let manifest = store.put_object_version("object", "v1", b"local").unwrap();
+        let missing = content_hash(b"not imported");
+        assert!(content_error_is_not_found(
+            &store.read_manifest("object", "v2").unwrap_err()
+        ));
+        assert!(content_error_is_not_found(
+            &store.read_blob(&missing).unwrap_err()
+        ));
+
+        let mut sentinel = store.inline_sentinel_unlocked().unwrap().unwrap();
+        sentinel.inventory = Some(ContentInventoryState::Pending {
+            identity: "partial".into(),
+        });
+        fs::write(
+            store.content_reservation_batch_sentinel_path(),
+            encode_content_reservation_batch_sentinel(&sentinel).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(store.read_manifest("object", "v1").unwrap(), manifest);
+        assert_eq!(
+            store.read_blob_range(&manifest.content_hash, 1, 3).unwrap(),
+            b"oca"
+        );
+        // Without a provider, pending units cannot be treated as absent.
+        assert!(matches!(
+            store.read_manifest("object", "v2"),
+            Err(ContentStoreError::StoragePreparationPending { .. })
+        ));
+        assert!(matches!(
+            store.read_blob(&missing),
+            Err(ContentStoreError::StoragePreparationPending { .. })
+        ));
     }
 }

@@ -245,6 +245,23 @@ fn inline_delete_shadows_files_copies_and_blob_only_republish_has_no_manifest() 
     }
     assert!(store.manifests_for_object("object").unwrap().is_empty());
     assert!(!store.has_blob(&manifest.content_hash).unwrap());
+    assert!(
+        !store
+            .blob_storage_candidate_exists(&manifest.content_hash)
+            .unwrap()
+    );
+    assert_eq!(
+        store.readable_blob_size(&manifest.content_hash).unwrap(),
+        None
+    );
+    assert!(content_error_is_not_found(
+        &store.read_blob(&manifest.content_hash).unwrap_err()
+    ));
+    assert!(content_error_is_not_found(
+        &store
+            .read_blob_range(&manifest.content_hash, 1, 2)
+            .unwrap_err()
+    ));
     assert_eq!(store.stats().unwrap().manifest_count, 0);
     assert!(
         !store
@@ -634,4 +651,44 @@ fn expected_hash_large_files_and_public_quarantine_keep_file_ingest() {
         &store.read_manifest("anonymous", "v1").unwrap_err()
     ));
     drop(quarantine);
+}
+
+#[test]
+fn inline_readers_serve_only_the_bytes_verified_at_open() {
+    let (_root, _owner, store) = active_store("dfs-inline-verified-reader");
+    let payload = b"verified inline payload";
+    let manifest = store.put_object_version("object", "v1", payload).unwrap();
+    let hash = manifest.content_hash.as_str();
+    let entry = store.inline_blob_entry(hash).unwrap().unwrap();
+    let mut full = store.open_blob_stream(hash).unwrap();
+    let mut range = store.open_blob_range_stream(hash, 2, 5).unwrap();
+    let snapshot = store.capture_read_snapshot([hash]).unwrap();
+    let mut extent = snapshot.open_range(hash, 2, 5).unwrap();
+
+    // Simulate disk damage between verification and the caller's first read.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(&entry.path)
+        .unwrap();
+    file.seek(SeekFrom::Start(entry.payload_offset + 3))
+        .unwrap();
+    file.write_all(b"!").unwrap();
+    file.sync_all().unwrap();
+
+    let mut bytes = Vec::new();
+    full.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, payload);
+    for reader in [&mut range, &mut extent] {
+        assert_eq!(reader.size_bytes(), payload.len() as u64);
+        assert_eq!(reader.offset(), 2);
+        assert_eq!(reader.remaining_bytes(), 5);
+        let mut bytes = [0; 5];
+        reader.read_exact(&mut bytes[..1]).unwrap();
+        reader.read_exact(&mut bytes[1..]).unwrap();
+        assert_eq!(bytes, payload[2..7]);
+        assert_eq!(reader.read(&mut bytes).unwrap(), 0);
+    }
+    // A new open still checks the whole payload, even outside its range.
+    assert!(snapshot.open_range(hash, 0, 1).is_err());
+    assert!(store.open_blob_range_stream(hash, 0, 1).is_err());
 }

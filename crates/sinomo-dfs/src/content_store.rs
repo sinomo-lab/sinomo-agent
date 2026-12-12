@@ -27,7 +27,9 @@ use fs_ops::{
     write_file_create_new_atomic, write_files_create_new_relaxed, write_reader_to_file,
 };
 use fs2::FileExt;
-use inline_bindings::{InlineReservationState, InlineStoreLease, InlineVersionState};
+use inline_bindings::{
+    InlineBlobLookup, InlineReservationState, InlineStoreLease, InlineVersionState,
+};
 pub use readers::{BlobRangeReader, BlobReader, ObjectVersionReader};
 use serde::{Deserialize, Serialize};
 use sinomo_core::object::{LengthMode, serde_ext as sinomo_object_serde};
@@ -2330,39 +2332,28 @@ impl LocalContentStore {
         Ok(bytes)
     }
 
-    /// Opens a blob without rehashing stored bytes. Scrub owns content verification.
+    /// Open a verified inline payload or a length-checked loose file.
     pub fn open_blob_reader(&self, hash: &str) -> Result<BlobReader> {
         self.open_blob_stream(hash)
     }
 
-    /// Opens a blob for a single read pass, validating its stored length only.
-    /// Content digests are checked by scrub, not by foreground reads.
+    /// Opens a blob for a single read pass. Scrub owns loose file digest checks.
     pub fn open_blob_stream(&self, hash: &str) -> Result<BlobReader> {
         self.prepare_blob_if_missing(hash)?;
         self.open_current_blob_stream(hash)
     }
 
     fn open_current_blob_stream(&self, hash: &str) -> Result<BlobReader> {
-        let _owner = self.content_mutation_guard()?;
+        let owner = self.content_mutation_guard()?;
         #[cfg(test)]
         self.blob_stream_open_count.fetch_add(1, Ordering::Relaxed);
         if hash == intrinsic_empty_content_hash() {
             return Ok(BlobReader::empty().retain_store(self.inline_store.clone()));
         }
-        if let Some((file, size, remaining, generation)) =
-            self.open_inline_blob(hash, 0, usize::MAX)?
-        {
-            return Ok(BlobReader::with_remaining(file, size, remaining)
-                .retain_inline_generation(generation));
-        }
-        if self.inline_blob_deleted(hash)? {
-            return Err(ContentStoreError::Io {
-                path: self.blob_path(hash)?,
-                source: io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "content hash was durably collected",
-                ),
-            });
+        if let Some((bytes, generation)) = self.open_inline_blob(hash, &owner)? {
+            return Ok(
+                BlobReader::inline(bytes, 0, usize::MAX).retain_inline_generation(generation)
+            );
         }
         let path = self.blob_path(hash)?;
         if path.is_file() {
@@ -2385,8 +2376,8 @@ impl LocalContentStore {
     /// Opens a bounded range of a content-addressed blob for streaming.
     ///
     /// This has the same trust model as [`Self::open_blob_stream`]: the path is
-    /// derived from the validated content identity. Scrub verifies stored bytes;
-    /// ordinary reads use bounded memory without a full-blob verification pass.
+    /// derived from the validated content identity. Inline payloads are verified
+    /// in full. Loose files are read only within the requested range.
     pub fn open_blob_range_stream(
         &self,
         hash: &str,
@@ -2403,28 +2394,15 @@ impl LocalContentStore {
         offset: u64,
         max_bytes: usize,
     ) -> Result<BlobRangeReader> {
-        let _owner = self.content_mutation_guard()?;
+        let owner = self.content_mutation_guard()?;
         #[cfg(test)]
         self.blob_stream_open_count.fetch_add(1, Ordering::Relaxed);
         if hash == intrinsic_empty_content_hash() {
             return Ok(BlobRangeReader::empty().retain_store(self.inline_store.clone()));
         }
-        if let Some((file, size, remaining, generation)) =
-            self.open_inline_blob(hash, offset, max_bytes)?
-        {
-            return Ok(
-                BlobRangeReader::new(file, offset.min(size), size, remaining)
-                    .retain_inline_generation(generation),
-            );
-        }
-        if self.inline_blob_deleted(hash)? {
-            return Err(ContentStoreError::Io {
-                path: self.blob_path(hash)?,
-                source: io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "content hash was durably collected",
-                ),
-            });
+        if let Some((bytes, generation)) = self.open_inline_blob(hash, &owner)? {
+            return Ok(BlobRangeReader::inline(bytes, offset, max_bytes)
+                .retain_inline_generation(generation));
         }
         let path = self.blob_path(hash)?;
         let mut file = fs::File::open(&path).map_err(|source| ContentStoreError::Io {
@@ -2692,7 +2670,6 @@ impl LocalContentStore {
     }
 
     fn read_current_manifest(&self, object_id: &str, version: &str) -> Result<ContentManifest> {
-        let _owner = self.content_mutation_guard()?;
         match self.inline_version_state(object_id, version)? {
             Some(InlineVersionState::Live(entry)) => Ok(entry.manifest),
             Some(InlineVersionState::Deleted { .. }) | None => Err(ContentStoreError::Io {
@@ -3581,15 +3558,17 @@ impl LocalContentStore {
     }
 
     pub fn has_blob(&self, hash: &str) -> Result<bool> {
-        let _owner = self.content_mutation_guard()?;
+        let owner = self.content_mutation_guard()?;
         if hash == intrinsic_empty_content_hash() {
             return Ok(true);
         }
-        if self.inline_blob_deleted(hash)? {
-            return Ok(false);
-        }
-        if self.inline_blob_entry(hash)?.is_some() {
-            return Ok(self.open_inline_blob(hash, 0, 0)?.is_some());
+        match self.lookup_inline_blob(hash, &owner)? {
+            InlineBlobLookup::Live(entry) => {
+                self.open_inline_entry(hash, entry, &owner)?;
+                return Ok(true);
+            }
+            InlineBlobLookup::Deleted => return Ok(false),
+            InlineBlobLookup::Untracked => {}
         }
         let path = self.blob_path(hash)?;
         if path.is_file() {
@@ -3605,15 +3584,14 @@ impl LocalContentStore {
     /// hash the blob bytes. Callers that consume the content remain responsible
     /// for end-to-end integrity validation.
     pub fn blob_storage_candidate_exists(&self, hash: &str) -> Result<bool> {
-        let _owner = self.content_mutation_guard()?;
+        let owner = self.content_mutation_guard()?;
         if hash == intrinsic_empty_content_hash() {
             return Ok(true);
         }
-        if self.inline_blob_deleted(hash)? {
-            return Ok(false);
-        }
-        if let Some(entry) = self.inline_blob_entry(hash)? {
-            return Ok(entry.readable_size()?.is_some());
+        match self.lookup_inline_blob(hash, &owner)? {
+            InlineBlobLookup::Live(entry) => return Ok(entry.readable_size()?.is_some()),
+            InlineBlobLookup::Deleted => return Ok(false),
+            InlineBlobLookup::Untracked => {}
         }
         let path = self.blob_path(hash)?;
         match fs::metadata(&path) {
@@ -4350,7 +4328,7 @@ impl LocalContentStore {
             size_bytes: bytes.len() as u64,
             extents: Vec::new(),
         };
-        self.inline_check_manifest_conflict(&manifest)?;
+        self.checked_inline_version(&manifest)?;
         self.ensure_content_reservation(object_id, version, &manifest.content_hash)?;
         let path = self.blob_path(&manifest.content_hash)?;
         if !self.has_blob(&manifest.content_hash)? {
@@ -4379,7 +4357,7 @@ impl LocalContentStore {
             size_bytes,
             extents: Vec::new(),
         };
-        self.inline_check_manifest_conflict(&manifest)?;
+        self.checked_inline_version(&manifest)?;
         self.ensure_content_reservation(object_id, version, &manifest.content_hash)?;
         let path = self.blob_path(&manifest.content_hash)?;
         if !self.has_blob(&manifest.content_hash)? {
@@ -4399,7 +4377,7 @@ impl LocalContentStore {
         synced_file: &durable_file::SyncedPrivateStagedFile,
         blob_path: &Path,
     ) -> Result<()> {
-        let _owner = self.content_mutation_guard()?;
+        let owner = self.content_mutation_guard()?;
         let temporary_path = synced_file.path();
         ensure_loose_blob_parent(blob_path)?;
         let before_len = file_len_if_exists(blob_path)?;
@@ -4419,7 +4397,10 @@ impl LocalContentStore {
         }
         if let Some(hex) = blob_path.file_name().and_then(|name| name.to_str()) {
             let hash = format!("{HASH_PREFIX}{hex}");
-            if self.inline_blob_deleted(&hash)? {
+            if matches!(
+                self.lookup_inline_blob(&hash, &owner)?,
+                InlineBlobLookup::Deleted
+            ) {
                 let bytes =
                     durable_file::read_object_file_bytes(blob_path, INLINE_BLOB_SMALL_LIMIT_BYTES)
                         .map_err(content_durable_file_error)?;
@@ -4450,10 +4431,7 @@ impl LocalContentStore {
             size_bytes: bytes.len() as u64,
             extents: Vec::new(),
         };
-        self.inline_check_manifest_conflict(&proposed)?;
-        if let Some(InlineVersionState::Live(entry)) =
-            self.inline_version_state(object_id, version)?
-        {
+        if let Some(entry) = self.checked_inline_version(&proposed)? {
             self.ensure_content_reservation(object_id, version, &proposed.content_hash)?;
             let content_valid = if entry.manifest.extents.is_empty() {
                 self.has_blob(&proposed.content_hash)?
@@ -4795,7 +4773,7 @@ impl LocalContentStore {
             size_bytes,
             extents: Vec::new(),
         };
-        self.inline_check_manifest_conflict(&manifest)?;
+        self.checked_inline_version(&manifest)?;
         self.ensure_content_reservation(object_id, version, &manifest.content_hash)?;
         let path = self.blob_path(&manifest.content_hash)?;
         if !self.has_blob(&manifest.content_hash)? {
@@ -5175,15 +5153,14 @@ impl LocalContentStore {
     }
 
     fn readable_blob_size(&self, hash: &str) -> Result<Option<u64>> {
-        let _owner = self.content_mutation_guard()?;
+        let owner = self.content_mutation_guard()?;
         if hash == intrinsic_empty_content_hash() {
             return Ok(Some(0));
         }
-        if let Some(entry) = self.inline_blob_entry(hash)? {
-            return entry.readable_size();
-        }
-        if self.inline_blob_deleted(hash)? {
-            return Ok(None);
+        match self.lookup_inline_blob(hash, &owner)? {
+            InlineBlobLookup::Live(entry) => return entry.readable_size(),
+            InlineBlobLookup::Deleted => return Ok(None),
+            InlineBlobLookup::Untracked => {}
         }
         let path = self.blob_path(hash)?;
         if let Some(size_bytes) = file_len_if_exists(&path)? {
@@ -5524,10 +5501,7 @@ impl LocalContentStore {
 
     fn publish_current_manifest(&self, manifest: ContentManifest) -> Result<ContentManifest> {
         let _owner = self.content_mutation_guard()?;
-        self.inline_check_manifest_conflict(&manifest)?;
-        if let Some(InlineVersionState::Live(entry)) =
-            self.inline_version_state(&manifest.object_id, &manifest.version)?
-        {
+        if let Some(entry) = self.checked_inline_version(&manifest)? {
             if manifest.content_hash != intrinsic_empty_content_hash() {
                 self.ensure_content_reservation(
                     &manifest.object_id,

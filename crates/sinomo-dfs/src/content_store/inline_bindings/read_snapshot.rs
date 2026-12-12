@@ -101,18 +101,17 @@ impl ContentReadSnapshot {
         else {
             return Ok(BlobRangeReader::empty().retain_snapshot(Arc::clone(self)));
         };
-        let mut file = if *inline {
-            // Verify the complete bounded inline payload even for a subrange.
-            // A retained sealed-generation locator must not serve corruption
-            // merely because its offsets still fit the file. Capture stays
-            // lazy: this is the first payload descriptor for this extent.
-            open_verified_inline_payload(path, *payload_offset, *size_bytes, hash)?
-        } else {
-            fs::File::open(path).map_err(|source| ContentStoreError::Io {
-                path: path.clone(),
-                source,
-            })?
-        };
+        if *inline {
+            // Keep verification lazy and retain the generation pin for this reader.
+            let bytes = read_verified_inline_payload(path, *payload_offset, *size_bytes, hash)?;
+            return Ok(
+                BlobRangeReader::inline(bytes, offset, max_bytes).retain_snapshot(Arc::clone(self))
+            );
+        }
+        let mut file = fs::File::open(path).map_err(|source| ContentStoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
         validate_locator(
             path,
             *payload_offset,
@@ -134,11 +133,7 @@ impl ContentReadSnapshot {
         let remaining = size_bytes
             .saturating_sub(start)
             .min(u64::try_from(max_bytes).unwrap_or(u64::MAX));
-        let reader = if *inline {
-            BlobRangeReader::new(file, start, *size_bytes, remaining)
-        } else {
-            BlobRangeReader::loose(file, start, *size_bytes, remaining)
-        };
+        let reader = BlobRangeReader::loose(file, start, *size_bytes, remaining);
         Ok(reader.retain_snapshot(Arc::clone(self)))
     }
 }

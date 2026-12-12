@@ -18,17 +18,28 @@ pub struct BlobReader {
     inline_generation: Option<InlineReaderLease>,
 }
 
-#[derive(Debug)]
 enum BlobFile {
     Plain(fs::File),
     Streaming(StreamingFileReader),
+    Inline(io::Cursor<Vec<u8>>),
+}
+
+impl std::fmt::Debug for BlobFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(file) => file.fmt(f),
+            Self::Streaming(file) => file.fmt(f),
+            Self::Inline(_) => f.write_str("Inline"),
+        }
+    }
 }
 
 impl Read for BlobFile {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Plain(file) => file.read(buffer),
-            Self::Streaming(file) => file.read(buffer),
+            Self::Plain(file) => sinomo_core::storage::io_trace::read(file, buffer),
+            Self::Streaming(file) => sinomo_core::storage::io_trace::read(file, buffer),
+            Self::Inline(bytes) => bytes.read(buffer),
         }
     }
 }
@@ -44,6 +55,18 @@ impl BlobReader {
 
     pub(super) fn with_remaining(file: fs::File, size_bytes: u64, remaining_bytes: u64) -> Self {
         Self::with_file(BlobFile::Plain(file), size_bytes, remaining_bytes)
+    }
+
+    pub(super) fn inline(bytes: Vec<u8>, offset: u64, max_bytes: usize) -> Self {
+        let size = bytes.len() as u64;
+        let start = offset.min(size);
+        let mut cursor = io::Cursor::new(bytes);
+        cursor.set_position(start);
+        Self::with_file(
+            BlobFile::Inline(cursor),
+            size,
+            (size - start).min(max_bytes as u64),
+        )
     }
 
     fn with_file(file: BlobFile, size_bytes: u64, remaining_bytes: u64) -> Self {
@@ -91,7 +114,7 @@ impl BlobReader {
             .file
             .as_mut()
             .ok_or_else(|| io::Error::other(missing_file))?;
-        let read = sinomo_core::storage::io_trace::read(file, &mut buffer[..limit])?;
+        let read = file.read(&mut buffer[..limit])?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -121,10 +144,11 @@ pub struct BlobRangeReader {
 }
 
 impl BlobRangeReader {
-    pub(super) fn new(file: fs::File, offset: u64, size_bytes: u64, remaining_bytes: u64) -> Self {
+    pub(super) fn inline(bytes: Vec<u8>, offset: u64, max_bytes: usize) -> Self {
+        let reader = BlobReader::inline(bytes, offset, max_bytes);
         Self {
-            reader: BlobReader::with_remaining(file, size_bytes, remaining_bytes),
-            offset,
+            offset: offset.min(reader.size_bytes()),
+            reader,
             snapshot: None,
         }
     }
@@ -440,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn positioned_inline_and_range_readers_remain_plain_and_bounded() {
+    fn positioned_verification_and_inline_range_readers_are_bounded() {
         let root = sinomo_testdir::TestDir::new("plain-range-reader-bounds");
         let path = root.join("segment");
         fs::write(&path, b"prefixPAYLOADsuffix").unwrap();
@@ -452,10 +476,8 @@ mod tests {
         inline.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"PAYLOAD");
 
-        let mut range_file = fs::File::open(&path).unwrap();
-        range_file.seek(SeekFrom::Start(8)).unwrap();
-        let mut range = BlobRangeReader::new(range_file, 2, 7, 3);
-        assert!(matches!(&range.reader.file, Some(BlobFile::Plain(_))));
+        let mut range = BlobRangeReader::inline(bytes.clone(), 2, 3);
+        assert!(matches!(&range.reader.file, Some(BlobFile::Inline(_))));
         bytes.clear();
         range.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"YLO");

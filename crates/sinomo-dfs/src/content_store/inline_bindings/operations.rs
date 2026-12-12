@@ -1,14 +1,13 @@
 use super::*;
 
-/// Open and verify one bounded authoritative inline payload. Capturing a lazy
-/// read snapshot does not call this; the payload is checked when its file is
-/// actually opened. The returned descriptor is positioned at payload start.
-pub(in crate::content_store) fn open_verified_inline_payload(
+/// Verify the complete bounded payload, including bytes outside a requested
+/// range. Return the bytes we hashed so a reader never re-reads the segment.
+pub(in crate::content_store) fn read_verified_inline_payload(
     path: &Path,
     payload_offset: u64,
     size_bytes: u64,
     content_hash: &str,
-) -> Result<fs::File> {
+) -> Result<Vec<u8>> {
     if size_bytes > INLINE_BLOB_SMALL_LIMIT_BYTES {
         return Err(inline_error(
             "inline payload exceeds its bounded representation",
@@ -33,22 +32,18 @@ pub(in crate::content_store) fn open_verified_inline_payload(
     }
     let mut bytes = vec![0; size_bytes as usize];
     file.seek(SeekFrom::Start(payload_offset))
-        .and_then(|_| file.read_exact(&mut bytes))
+        .and_then(|_| {
+            BlobReader::with_remaining(file, size_bytes, size_bytes).read_exact(&mut bytes)
+        })
         .map_err(|source| ContentStoreError::Io {
             path: path.to_owned(),
             source,
         })?;
     ensure_bytes_match_hash(content_hash, &bytes)?;
-    file.seek(SeekFrom::Start(payload_offset))
-        .map_err(|source| ContentStoreError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-    Ok(file)
+    Ok(bytes)
 }
 
 impl LocalContentStore {
-
     pub(in crate::content_store) fn inline_sentinel_unlocked(
         &self,
     ) -> Result<Option<ContentStoreReservationBatchSentinel>> {
@@ -183,9 +178,20 @@ impl LocalContentStore {
         &self,
         hash: &str,
     ) -> Result<Option<InlineBlobEntry>> {
-        let _owner = self.content_mutation_guard()?;
+        let owner = self.content_mutation_guard()?;
+        Ok(match self.lookup_inline_blob(hash, &owner)? {
+            InlineBlobLookup::Live(entry) => Some(entry),
+            InlineBlobLookup::Deleted | InlineBlobLookup::Untracked => None,
+        })
+    }
+
+    pub(in crate::content_store) fn lookup_inline_blob(
+        &self,
+        hash: &str,
+        _owner: &ContentMutationGuard,
+    ) -> Result<InlineBlobLookup> {
         let Some(sentinel) = self.inline_sentinel_unlocked()? else {
-            return Ok(None);
+            return Ok(InlineBlobLookup::Untracked);
         };
         hash_hex(hash)?;
         let mut state = self
@@ -200,27 +206,13 @@ impl LocalContentStore {
             &mut state,
             false,
         )?;
-        Ok(state.view.blobs.get(hash).cloned())
-    }
-
-    pub(in crate::content_store) fn inline_blob_deleted(&self, hash: &str) -> Result<bool> {
-        let _owner = self.content_mutation_guard()?;
-        let Some(sentinel) = self.inline_sentinel_unlocked()? else {
-            return Ok(false);
-        };
-        let mut state = self
-            .inline_store
-            .owner
-            .state
-            .lock()
-            .map_err(|_| inline_error("resident binding mutex poisoned"))?;
-        refresh_resident(
-            &self.inline_store.owner.root,
-            &sentinel.store_incarnation,
-            &mut state,
-            false,
-        )?;
-        Ok(state.view.deleted_blobs.contains(hash))
+        Ok(if state.view.deleted_blobs.contains(hash) {
+            InlineBlobLookup::Deleted
+        } else if let Some(entry) = state.view.blobs.get(hash) {
+            InlineBlobLookup::Live(entry.clone())
+        } else {
+            InlineBlobLookup::Untracked
+        })
     }
 
     pub(in crate::content_store) fn inline_remove_blob_unlocked(&self, hash: &str) -> Result<bool> {
@@ -262,12 +254,12 @@ impl LocalContentStore {
         hash: &str,
         bytes: &[u8],
     ) -> Result<bool> {
-        let _owner = self.content_mutation_guard()?;
+        let owner = self.content_mutation_guard()?;
         if bytes.len() as u64 > INLINE_BLOB_SMALL_LIMIT_BYTES {
             return Ok(false);
         }
         ensure_bytes_match_hash(hash, bytes)?;
-        if self.inline_blob_entry(hash)?.is_some() && self.open_inline_blob(hash, 0, 0)?.is_some() {
+        if self.verified_inline_blob_exists(hash, &owner)? {
             return Ok(true);
         }
         self.ensure_quota_delta(ContentStoreQuotaDelta {
@@ -324,16 +316,46 @@ impl LocalContentStore {
         Ok(state.view.reservations.get(identity).cloned())
     }
 
+    pub(super) fn verified_inline_blob_exists(
+        &self,
+        hash: &str,
+        owner: &ContentMutationGuard,
+    ) -> Result<bool> {
+        let InlineBlobLookup::Live(entry) = self.lookup_inline_blob(hash, owner)? else {
+            return Ok(false);
+        };
+        self.open_inline_entry(hash, entry, owner)?;
+        Ok(true)
+    }
+
     pub(in crate::content_store) fn open_inline_blob(
         &self,
         hash: &str,
-        offset: u64,
-        max_bytes: usize,
-    ) -> Result<Option<(fs::File, u64, u64, InlineReaderLease)>> {
-        let _owner = self.content_mutation_guard()?;
-        let Some(entry) = self.inline_blob_entry(hash)? else {
-            return Ok(None);
+        owner: &ContentMutationGuard,
+    ) -> Result<Option<(Vec<u8>, InlineReaderLease)>> {
+        let entry = match self.lookup_inline_blob(hash, owner)? {
+            InlineBlobLookup::Untracked => return Ok(None),
+            InlineBlobLookup::Deleted => {
+                return Err(ContentStoreError::Io {
+                    path: self.blob_path(hash)?,
+                    source: io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "content hash was durably collected",
+                    ),
+                });
+            }
+            InlineBlobLookup::Live(entry) => entry,
         };
+        self.open_inline_entry(hash, entry, owner).map(Some)
+    }
+
+    // A reuse check must also be able to acquire the reader's generation lease.
+    pub(in crate::content_store) fn open_inline_entry(
+        &self,
+        hash: &str,
+        entry: InlineBlobEntry,
+        _owner: &ContentMutationGuard,
+    ) -> Result<(Vec<u8>, InlineReaderLease)> {
         let lock_path =
             generation_root(&self.inline_store.owner.root, entry.generation).join("readers.lock");
         let generation_lock = fs::OpenOptions::new()
@@ -348,34 +370,22 @@ impl LocalContentStore {
             path: lock_path,
             source,
         })?;
-        let mut file = open_verified_inline_payload(
-            &entry.path,
-            entry.payload_offset,
-            entry.size_bytes,
-            hash,
-        )?;
-        let start = offset.min(entry.size_bytes);
-        file.seek(SeekFrom::Start(entry.payload_offset + start))
-            .map_err(|source| ContentStoreError::Io {
-                path: entry.path,
-                source,
-            })?;
-        let remaining = entry.size_bytes.saturating_sub(start).min(max_bytes as u64);
-        Ok(Some((
-            file,
-            entry.size_bytes,
-            remaining,
+        let bytes = entry.verified_payload(hash)?;
+        Ok((
+            bytes,
             InlineReaderLease {
                 _store: self.inline_store.clone(),
                 generation_lock,
             },
-        )))
+        ))
     }
 
-    pub(in crate::content_store) fn inline_check_manifest_conflict(
+    /// Check the tuple against live and retired versions. The caller can reuse
+    /// the live entry while it holds the mutation guard for this operation.
+    pub(in crate::content_store) fn checked_inline_version(
         &self,
         manifest: &ContentManifest,
-    ) -> Result<()> {
+    ) -> Result<Option<InlineVersionEntry>> {
         if let Some(prior) = self.inline_version_state(&manifest.object_id, &manifest.version)? {
             let existing_hash = version_hash(&prior);
             if existing_hash != manifest.content_hash {
@@ -386,15 +396,16 @@ impl LocalContentStore {
                     new_hash: manifest.content_hash.clone(),
                 });
             }
-            if let InlineVersionState::Live(entry) = prior
-                && entry.manifest.size_bytes != manifest.size_bytes
-            {
-                return Err(inline_error(
-                    "same tuple/hash has a different declared size",
-                ));
+            if let InlineVersionState::Live(entry) = prior {
+                if entry.manifest.size_bytes != manifest.size_bytes {
+                    return Err(inline_error(
+                        "same tuple/hash has a different declared size",
+                    ));
+                }
+                return Ok(Some(entry));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(in crate::content_store) fn try_write_inline_binding(
@@ -416,7 +427,7 @@ impl LocalContentStore {
         if bytes.len() as u64 > INLINE_BLOB_SMALL_LIMIT_BYTES {
             return Ok(None);
         }
-        let _owner = self.content_mutation_guard()?;
+        let owner = self.content_mutation_guard()?;
         let Some(_) = self.inline_sentinel_unlocked()? else {
             return Ok(None);
         };
@@ -428,31 +439,18 @@ impl LocalContentStore {
             size_bytes: bytes.len() as u64,
             extents: Vec::new(),
         };
-        self.inline_check_manifest_conflict(&manifest)?;
-        let existing = match self.read_current_manifest(object_id, version) {
-            Ok(existing) => {
-                if existing.content_hash != manifest.content_hash
-                    || existing.size_bytes != manifest.size_bytes
-                {
-                    return Err(ContentStoreError::VersionHashConflict {
-                        object_id: object_id.to_owned(),
-                        version: version.to_owned(),
-                        existing_hash: existing.content_hash,
-                        new_hash: manifest.content_hash.clone(),
-                    });
-                }
-                if preserve_extents && !existing.extents.is_empty() {
-                    return Ok(None);
-                }
-                Some(existing)
-            }
-            Err(error) if content_error_is_not_found(&error) => None,
-            Err(error) => return Err(error),
-        };
-        let published_at = match self.inline_version_state(object_id, version)? {
-            Some(InlineVersionState::Live(entry)) => entry.published_at_unix_nanos,
-            _ => system_time_nanos_since_epoch_saturating(SystemTime::now()),
-        };
+        let existing = self.checked_inline_version(&manifest)?;
+        if preserve_extents
+            && existing
+                .as_ref()
+                .is_some_and(|entry| !entry.manifest.extents.is_empty())
+        {
+            return Ok(None);
+        }
+        let published_at = existing.as_ref().map_or_else(
+            || system_time_nanos_since_epoch_saturating(SystemTime::now()),
+            |entry| entry.published_at_unix_nanos,
+        );
         let encoded_manifest_bytes = encode_manifest(&manifest)?.len() as u64;
         // Quota admission rebuilds a coherent union under the mutation owner.
         // A durable append followed by a stats error is rebuilt, never counted
@@ -499,8 +497,7 @@ impl LocalContentStore {
                 causal_stamp: reservation_guard.sentinel.stamp(),
             })
         };
-        let reuse_payload = self.inline_blob_entry(&manifest.content_hash)?.is_some()
-            && self.has_blob(&manifest.content_hash)?;
+        let reuse_payload = self.verified_inline_blob_exists(&manifest.content_hash, &owner)?;
         let operation = if reuse_payload {
             InlineOperation::Link {
                 manifest: manifest.clone(),

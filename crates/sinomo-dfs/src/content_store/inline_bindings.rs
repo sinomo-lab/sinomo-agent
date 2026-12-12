@@ -9,7 +9,7 @@ mod blob_stage;
 mod compaction;
 mod completion;
 mod operations;
-pub(super) use operations::open_verified_inline_payload;
+use operations::read_verified_inline_payload;
 mod read_snapshot;
 mod root_identity;
 #[cfg(test)]
@@ -142,7 +142,18 @@ pub(super) struct InlineBlobEntry {
     generation: u64,
 }
 
+/// Only an untracked hash may fall back to a loose file.
+pub(super) enum InlineBlobLookup {
+    Live(InlineBlobEntry),
+    Deleted,
+    Untracked,
+}
+
 impl InlineBlobEntry {
+    fn verified_payload(&self, hash: &str) -> Result<Vec<u8>> {
+        read_verified_inline_payload(&self.path, self.payload_offset, self.size_bytes, hash)
+    }
+
     pub(super) fn readable_size(&self) -> Result<Option<u64>> {
         let metadata = match fs::metadata(&self.path) {
             Ok(metadata) => metadata,

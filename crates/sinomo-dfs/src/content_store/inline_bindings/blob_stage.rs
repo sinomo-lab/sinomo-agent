@@ -14,7 +14,7 @@ impl LocalContentStore {
         if bytes.len() as u64 > INLINE_BLOB_SMALL_LIMIT_BYTES {
             return Ok(None);
         }
-        let _owner = self.content_mutation_guard()?;
+        let owner = self.content_mutation_guard()?;
         if self.inline_sentinel_unlocked()?.is_none() {
             return Ok(None);
         }
@@ -26,29 +26,16 @@ impl LocalContentStore {
             size_bytes: bytes.len() as u64,
             extents: Vec::new(),
         };
-        self.inline_check_manifest_conflict(&proposed)?;
-        let existing = match self.read_current_manifest(object_id, version) {
-            Ok(manifest) => {
-                // Existing patch layouts retain their original blob-only
-                // behavior; staging must not flatten or duplicate extents.
-                if !manifest.extents.is_empty() {
-                    return Ok(None);
-                }
-                if manifest.content_hash != proposed.content_hash
-                    || manifest.size_bytes != proposed.size_bytes
-                {
-                    return Err(ContentStoreError::VersionHashConflict {
-                        object_id: object_id.to_owned(),
-                        version: version.to_owned(),
-                        existing_hash: manifest.content_hash,
-                        new_hash: proposed.content_hash,
-                    });
-                }
-                Some(manifest)
-            }
-            Err(error) if content_error_is_not_found(&error) => None,
-            Err(error) => return Err(error),
-        };
+        let existing = self
+            .checked_inline_version(&proposed)?
+            .map(|entry| entry.manifest);
+        // Staging must not flatten or duplicate an existing patch layout.
+        if existing
+            .as_ref()
+            .is_some_and(|manifest| !manifest.extents.is_empty())
+        {
+            return Ok(None);
+        }
         if bytes.is_empty() {
             return Ok(Some(existing.unwrap_or(proposed)));
         }
@@ -69,12 +56,7 @@ impl LocalContentStore {
             reserved_at_unix_nanos: refreshed_reservation_timestamp(prior_time),
             causal_stamp: reservation_guard.sentinel.stamp(),
         };
-        let reuse_payload = self.inline_blob_entry(&proposed.content_hash)?.is_some();
-        if reuse_payload && !self.has_blob(&proposed.content_hash)? {
-            return Err(inline_error(
-                "existing inline payload is unavailable for blob-only staging",
-            ));
-        }
+        let reuse_payload = self.verified_inline_blob_exists(&proposed.content_hash, &owner)?;
         let prior_bytes = self
             .readable_blob_size(&proposed.content_hash)?
             .unwrap_or(0);
@@ -151,14 +133,7 @@ impl LocalContentStore {
                 "explicit manifest size differs from its staged payload",
             ));
         }
-        let mut file =
-            open_verified_inline_payload(&blob.path, blob.payload_offset, blob.size_bytes, hash)?;
-        let mut bytes = vec![0; blob.size_bytes as usize];
-        file.read_exact(&mut bytes)
-            .map_err(|source| ContentStoreError::Io {
-                path: blob.path,
-                source,
-            })?;
+        let bytes = blob.verified_payload(hash)?;
         // The shared full-binding path publishes a Link to this certified
         // payload and renews the exact reservation in the same one-sync frame.
         self.try_write_inline_binding(object_id, version, &bytes)
