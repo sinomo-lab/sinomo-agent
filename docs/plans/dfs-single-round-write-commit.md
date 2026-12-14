@@ -189,9 +189,13 @@ in parallel:
 - to a write-set member that is not a holder, the journal frames;
 - to a named holder outside the write set, the content.
 
-A member validates the holder and the journal prefix. It may overlap the
-content write with a fresh single prepare append when journal persistence
-warrants a second worker. Both operations finish before it answers. Catch-up batches and repeated frames use the serial path.
+A member validates the holder and the complete journal prefix. When storage
+latency warrants a second worker, it may persist the content alongside a
+fresh prepare, alone or preceded by one fresh commit. For a pair, the
+writer must verify that the earlier write belongs to the same epoch and
+reserves no row for the new holder's object. Other catch-up batches and
+repeated frames use serial persistence. Both operations finish before the
+member answers.
 The acknowledgement identifies the durable prepared change and, where it names
 the member a holder, says whether the member durably holds the content. The
 primary counts the acknowledgement for the write set and the statement as the
