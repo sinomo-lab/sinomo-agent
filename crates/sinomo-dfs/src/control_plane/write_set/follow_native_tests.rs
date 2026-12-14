@@ -1735,3 +1735,273 @@ fn native_pending_write_completes_once_past_a_lost_primary() {
     assert_written_once(&runtime, &winner, &c, path, operation, &again);
     runtime.close().unwrap();
 }
+
+/// The requester's distinct write calls to `target` in the observation
+/// window, which holds only the test's one write. A call held before
+/// dispatch is never decoded, so it carries no request id to match.
+fn write_calls_to(runtime: &DfsTestRuntime, from: &NodeId, target: &NodeId) -> usize {
+    runtime
+        .rpc_observations()
+        .iter()
+        .filter(|call| {
+            call.source == *from
+                && call.target == *target
+                && call.route == crate::DFS_DATA_DISTRIBUTED_WRITE_ROUTE
+        })
+        .map(|call| call.call_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+/// A daemon-backed write from `c` whose call to the primary is held in
+/// flight: its first call is held and then fails undelivered, the requester
+/// follows the record, and its re-send timer sends the write to the same
+/// primary again, where the returned gate holds that call before dispatch.
+fn write_with_a_held_resend(
+    runtime: &DfsTestRuntime,
+    config: &DfsMetadataShardConfig,
+    c: &NodeId,
+    path: &'static str,
+    operation: &'static str,
+) -> (
+    Arc<tokio::sync::Semaphore>,
+    mpsc::Receiver<Result<crate::DfsStat, crate::DfsPosixError>>,
+) {
+    let p = config.primary_node_id.clone();
+    let first = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    for (gate, hits) in [(&first, 1), (&held, 8)] {
+        runtime.install_fault(FaultRule {
+            source: Some(c.clone()),
+            target: Some(p.clone()),
+            route: Some(crate::DFS_DATA_DISTRIBUTED_WRITE_ROUTE.into()),
+            call_id: None,
+            origin: None,
+            remaining_hits: hits,
+            action: FaultAction::PauseBeforeDispatch(Arc::clone(gate)),
+        });
+    }
+    runtime.checkpoint_rpc_observation_window().unwrap();
+    let write = write_from(runtime, config, Some((2, 3)), c, path, operation, None);
+    // Once the first call has taken its rule, the rule goes, so the re-send
+    // meets the second one.
+    let started = Instant::now();
+    while runtime.remove_faults_matching(|rule| {
+        rule.remaining_hits == 0
+            && rule.source.as_ref() == Some(c)
+            && rule.target.as_ref() == Some(&p)
+            && rule.route.as_deref() == Some(crate::DFS_DATA_DISTRIBUTED_WRITE_ROUTE)
+    }) == 0
+    {
+        assert!(
+            started.elapsed() < EVENT_BOUND,
+            "the write reaches the primary"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    first.close();
+    while write_calls_to(runtime, c, &p) < 2 {
+        assert!(
+            started.elapsed() < EVENT_BOUND,
+            "the re-send timer sends the write to the primary again: {:?}",
+            calls_from(runtime, c)
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    (held, write)
+}
+
+/// The shard record `observer`'s own projection holds once `done` accepts
+/// it, waiting on its node's configuration publication.
+fn projected_record_once(
+    runtime: &DfsTestRuntime,
+    observer: &NodeId,
+    config: &DfsMetadataShardConfig,
+    what: &str,
+    done: impl Fn(&DfsMetadataShardConfig) -> bool,
+) -> DfsMetadataShardConfig {
+    let mut client = runtime.client(observer).unwrap();
+    let started = Instant::now();
+    loop {
+        // Taken before the read, so a publication after it ends the wait.
+        let mut watch = client
+            .control_plane
+            .as_ref()
+            .and_then(|control_plane| control_plane.watch_configuration_changes())
+            .expect("a daemon-backed client watches its node's publication");
+        if let Some(record) = client
+            .projected_shard_record(&config.file_system_id, &config.shard_id)
+            .ok()
+            .flatten()
+            .filter(|record| done(record))
+        {
+            return record;
+        }
+        let remaining = EVENT_BOUND
+            .checked_sub(started.elapsed())
+            .unwrap_or_else(|| panic!("{what} did not happen"));
+        let _ = watch.wait_for_change(remaining);
+    }
+}
+
+/// A daemon-backed requester's re-send held in flight at a primary that is
+/// then lost: the requester's projection moves to the member that took over,
+/// which ends the held call, and the same write goes to that member at once,
+/// not when the re-send timer is next due. Nothing more goes to the old
+/// primary, and it never releases the held call.
+#[test]
+fn native_held_resend_follows_the_record_at_once() {
+    let (runtime, config) = switched_with_kv_voters("native-follow-held-resend", Some((2, 3)));
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    let c = config.replica_node_ids[1].clone();
+    {
+        let mut service = primary(&runtime);
+        directory(&mut service, "/services/held");
+    }
+    for member in [&b, &c] {
+        catch_up(&runtime, &config, member);
+    }
+    // Only B keeps the shard, so B takes over and C is only the requester.
+    keep_with_paths(&runtime, &config, &[&b]);
+    let path = "/services/held/resend.txt";
+    let operation = "follow-held-resend";
+    let (held, write) = write_with_a_held_resend(&runtime, &config, &c, path, operation);
+    runtime.partition_node(
+        &p,
+        Partition {
+            kv: true,
+            dfs: true,
+        },
+    );
+    lose(&runtime, &[&b, &c], &p);
+    projected_record_once(&runtime, &c, &config, "B takes over", |record| {
+        record.primary_node_id == b && record.epoch > config.epoch
+    });
+    let projected_at = Instant::now();
+    let sent_at = loop {
+        if write_calls_to(&runtime, &c, &b) > 0 {
+            break Instant::now();
+        }
+        assert!(
+            projected_at.elapsed() < STILL_WAITING,
+            "the held call ends at the record change and the write goes to B: {:?}\n{}",
+            calls_from(&runtime, &c),
+            event_log(&runtime, &[&b, &c])
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(
+        sent_at.duration_since(projected_at)
+            < crate::service_record_follow::DFS_RECORD_FOLLOW_RESEND_FIRST,
+        "the write goes to B at the record change, not on the re-send timer: {:?}",
+        sent_at.duration_since(projected_at)
+    );
+    assert_eq!(
+        write_calls_to(&runtime, &c, &p),
+        2,
+        "nothing more goes to the lost primary: {:?}",
+        calls_from(&runtime, &c)
+    );
+    assert_eq!(
+        held.available_permits(),
+        0,
+        "P never released the held call"
+    );
+    let answered = committed_across_takeover(
+        write
+            .recv_timeout(EVENT_BOUND * 2)
+            .expect("the caller is answered by the member that took over"),
+        || event_log(&runtime, &[&b, &c]),
+    );
+    runtime.clear_faults();
+    heal(&runtime, &config, &p, [&b, &c]);
+    // The same call again is answered from the one commit.
+    let again = write_from(&runtime, &config, Some((2, 3)), &c, path, operation, None)
+        .recv_timeout(EVENT_BOUND)
+        .expect("a retry of a committed operation is answered")
+        .expect("a retry of a committed operation succeeds");
+    if let Some(answered) = answered {
+        assert_eq!(answered.version, again.version);
+    }
+    assert_written_once(&runtime, &b, &c, path, operation, &again);
+    runtime.close().unwrap();
+}
+
+/// The negative control of [`native_held_resend_follows_the_record_at_once`]:
+/// while the re-send is held at a primary that keeps its role, a
+/// configuration change that leaves the shard's record as it is replaces the
+/// requester's publication. The held call is not ended: once the primary
+/// takes it, the write commits there under its two calls, and nothing goes to
+/// another member.
+#[test]
+fn native_held_resend_stays_at_its_primary_while_the_record_stands() {
+    let (runtime, config) = switched_with_kv_voters("native-follow-held-stands", Some((2, 3)));
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    let c = config.replica_node_ids[1].clone();
+    {
+        let mut service = primary(&runtime);
+        directory(&mut service, "/services/stands");
+    }
+    for member in [&b, &c] {
+        catch_up(&runtime, &config, member);
+    }
+    // P keeps its shard: it raises the shard's N for the W=2 write it holds.
+    keep_with_paths(&runtime, &config, &[&p, &b]);
+    let path = "/services/stands/resend.txt";
+    let operation = "follow-held-stands";
+    let (held, write) = write_with_a_held_resend(&runtime, &config, &c, path, operation);
+    let observer = runtime.client(&c).unwrap();
+    let mut publication = observer
+        .control_plane
+        .as_ref()
+        .and_then(|control_plane| control_plane.watch_configuration_changes())
+        .expect("a daemon-backed client watches its node's publication");
+    runtime
+        .apply_placement_policy(
+            &p,
+            "/users",
+            crate::DfsPlacementScope::Subtree,
+            crate::DfsPlacementPolicy::new(sinomo_core::DfsObjectPolicy::ReplicatedEventual, 1, 2)
+                .unwrap(),
+        )
+        .unwrap();
+    let started = Instant::now();
+    while !publication
+        .wait_for_change(EVENT_BOUND.saturating_sub(started.elapsed()))
+        .unwrap()
+    {
+        assert!(
+            started.elapsed() < EVENT_BOUND,
+            "the change replaces C's publication"
+        );
+    }
+    let standing = projected_record_once(&runtime, &c, &config, "C reads the record", |_| true);
+    assert_eq!(
+        (standing.primary_node_id, standing.epoch),
+        (p.clone(), config.epoch),
+        "the shard's record stands"
+    );
+    held.add_permits(8);
+    let answered = write
+        .recv_timeout(EVENT_BOUND)
+        .unwrap_or_else(|_| {
+            panic!(
+                "the primary answers the held write: {:?}\n{}",
+                calls_from(&runtime, &c),
+                event_log(&runtime, &[&p, &b])
+            )
+        })
+        .expect("the write commits at the primary");
+    assert_eq!(
+        write_calls_to(&runtime, &c, &p),
+        2,
+        "the held call was not ended: {:?}",
+        calls_from(&runtime, &c)
+    );
+    assert_eq!(write_calls_to(&runtime, &c, &b), 0);
+    runtime.clear_faults();
+    assert_written_once(&runtime, &p, &c, path, operation, &answered);
+    runtime.close().unwrap();
+}

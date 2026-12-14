@@ -834,8 +834,20 @@ impl sinomo_dfs::DfsConfigurationChangeWatch for DaemonDfsConfigurationChangeWat
         Arc::new(move || wake.notify_one())
     }
 
-    fn observed_configuration(&self) -> Option<Arc<sinomo_dfs::DfsConfigurationSnapshot>> {
-        Some(Arc::clone(&self.published.borrow()))
+    /// Read from the node's own publication, as every other read of this
+    /// watch is: no KV read.
+    fn held_shard_record(
+        &self,
+        file_system_id: &sinomo_dfs::DfsFileSystemId,
+        shard_id: &str,
+    ) -> Option<sinomo_dfs::DfsMetadataShardConfig> {
+        let published = Arc::clone(&self.published.borrow());
+        published
+            .metadata_shards(file_system_id)
+            .ok()
+            .flatten()?
+            .into_iter()
+            .find(|shard| shard.shard_id == shard_id)
     }
 }
 

@@ -52,9 +52,9 @@
 //! waits in place. The node's count of ended jobs, read before the request
 //! reads the job, keeps an end in between from being missed. A served
 //! request's wait also ends when the node's projection shows the shard that
-//! holds that job at another primary or epoch: a takeover moves the job
-//! elsewhere, so no end of it comes to this node, and the request then ends
-//! as one that met a lost primary does.
+//! holds that job at a higher epoch: a takeover moves the job elsewhere, so
+//! no end of it comes to this node, and the request then ends as one that
+//! met a lost primary does.
 //!
 //! A served namespace request has a driver of its own: the served call. While
 //! a call serves the request, across every phase it hands to its host,

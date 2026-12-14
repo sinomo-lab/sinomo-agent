@@ -1910,7 +1910,7 @@ pub(crate) struct AwaitJobEndPhase {
     pub(crate) cancellation: Option<crate::DfsCancellationFlag>,
     /// The record of the shard that holds the job, as this node's projection
     /// showed it, and the watch on that projection: the wait also ends when
-    /// the projection shows another primary or epoch for the shard.
+    /// the projection shows the shard at a higher epoch.
     pub(crate) record: Option<AwaitedShardRecord>,
 }
 /// The shard record a wait for a job's end watches.
@@ -1926,28 +1926,16 @@ impl std::fmt::Debug for AwaitedShardRecord {
             .finish_non_exhaustive()
     }
 }
-/// Whether the publication `watch` observes shows `shard` at another primary
-/// or epoch. A publication that cannot tell has not moved it.
+/// Whether the publication `watch` observes holds `shard` at a higher epoch.
+/// A publication that cannot tell, that lags the record, or whose record
+/// keeps its epoch has not moved it.
 fn shard_record_moved(
     shard: &crate::DfsMetadataShardConfig,
     watch: &dyn crate::DfsConfigurationChangeWatch,
 ) -> bool {
     watch
-        .observed_configuration()
-        .and_then(|snapshot| {
-            snapshot
-                .metadata_shards(&shard.file_system_id)
-                .ok()
-                .flatten()
-        })
-        .and_then(|shards| {
-            shards
-                .into_iter()
-                .find(|current| current.shard_id == shard.shard_id)
-        })
-        .is_some_and(|current| {
-            current.primary_node_id != shard.primary_node_id || current.epoch != shard.epoch
-        })
+        .held_shard_record(&shard.file_system_id, &shard.shard_id)
+        .is_some_and(|current| crate::service_record_follow::record_moved_past(shard, &current))
 }
 #[derive(Debug)]
 pub(crate) struct RemoteReadNamespacePhase {
@@ -2883,6 +2871,115 @@ mod requester_departure_tests {
             ),
             "{:?}",
             ended.as_ref().err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod record_move_tests {
+    use super::shard_record_moved;
+    use crate::maintenance::job_claims::{jobs_ended, wait_for_job_end_or_record_move};
+    use crate::{DfsFileSystemId, DfsMetadataShardConfig};
+    use sinomo_core::node::NodeId;
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    /// A projection that holds `held` and replaces it with each of `changes`
+    /// in turn, one per wait; after the last one nothing changes.
+    struct ScriptedProjection {
+        held: DfsMetadataShardConfig,
+        changes: VecDeque<DfsMetadataShardConfig>,
+    }
+
+    impl crate::DfsConfigurationChangeWatch for ScriptedProjection {
+        fn wait_for_change(&mut self, wait: Duration) -> Result<bool, sinomo_core::kv::KvError> {
+            match self.changes.pop_front() {
+                Some(next) => {
+                    self.held = next;
+                    Ok(true)
+                }
+                None => {
+                    // The wait's own deadline bounds this.
+                    std::thread::sleep(wait);
+                    Ok(false)
+                }
+            }
+        }
+
+        fn waker(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+            std::sync::Arc::new(|| {})
+        }
+
+        fn held_shard_record(
+            &self,
+            file_system_id: &DfsFileSystemId,
+            shard_id: &str,
+        ) -> Option<DfsMetadataShardConfig> {
+            (self.held.file_system_id == *file_system_id && self.held.shard_id == shard_id)
+                .then(|| self.held.clone())
+        }
+    }
+
+    fn record(epoch: u64, primary: &str, replicas: &[&str]) -> DfsMetadataShardConfig {
+        DfsMetadataShardConfig {
+            file_system_id: crate::sifs_file_system_id(),
+            shard_id: "job-end-record".into(),
+            primary_node_id: NodeId::from_legacy_named(primary).unwrap(),
+            replica_node_ids: replicas
+                .iter()
+                .map(|replica| NodeId::from_legacy_named(*replica).unwrap())
+                .collect(),
+            epoch,
+            assignment: crate::DfsMetadataShardAssignment::Root,
+            default_policy: sinomo_core::DfsObjectPolicy::ReplicatedEventual,
+        }
+    }
+
+    /// Wait, until a short deadline, for a job's end on a node where none
+    /// ends or for the shard holding the job to move past `shard`. Returns
+    /// whether the wait woke before its deadline.
+    fn woken(
+        shard: &DfsMetadataShardConfig,
+        held: DfsMetadataShardConfig,
+        changes: Vec<DfsMetadataShardConfig>,
+    ) -> bool {
+        let node = NodeId::from_legacy_named("job-end-record-node").unwrap();
+        let mut projection = ScriptedProjection {
+            held,
+            changes: changes.into(),
+        };
+        let seen = jobs_ended(&node);
+        let deadline = Some(Instant::now() + Duration::from_millis(50));
+        wait_for_job_end_or_record_move(&node, seen, deadline, None, &mut projection, |watch| {
+            shard_record_moved(shard, watch)
+        })
+    }
+
+    /// The served request's wait for another request's job ends only when
+    /// the shard that holds the job moves to a higher epoch: not on a change
+    /// that keeps the epoch, and not on a projection that lags the record the
+    /// request read.
+    #[test]
+    fn a_job_end_wait_wakes_only_when_the_shard_moves_to_a_higher_epoch() {
+        let shard = record(3, "job-end-b", &["job-end-a", "job-end-c"]);
+        let same_epoch = record(3, "job-end-b", &["job-end-c", "job-end-d"]);
+        let lagging = record(2, "job-end-a", &["job-end-b", "job-end-c"]);
+        let moved = record(4, "job-end-c", &["job-end-b", "job-end-d"]);
+        assert!(
+            !woken(&shard, shard.clone(), vec![same_epoch.clone()]),
+            "a change that keeps the epoch does not wake the wait"
+        );
+        assert!(
+            !woken(&shard, lagging.clone(), vec![shard.clone()]),
+            "a projection behind the record does not wake the wait"
+        );
+        assert!(
+            woken(&shard, shard.clone(), vec![same_epoch, moved.clone()]),
+            "a record at a higher epoch wakes the wait"
+        );
+        assert!(
+            woken(&shard, lagging, vec![moved]),
+            "so does one that arrives after a lagging projection"
         );
     }
 }

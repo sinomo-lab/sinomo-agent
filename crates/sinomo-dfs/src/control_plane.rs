@@ -1356,18 +1356,14 @@ pub trait DfsConfigurationChangeWatch: Send {
 
     /// The record of `shard_id` in `file_system_id` that the publication
     /// this watch observes holds now. `None` when the watch cannot tell, for
-    /// example while it holds no publication.
+    /// example while it holds no publication. The publication can lag a
+    /// record its requester read through its own client, so a caller counts
+    /// only a record at a higher epoch than the one it holds as a move.
     fn held_shard_record(
         &self,
         _file_system_id: &DfsFileSystemId,
         _shard_id: &str,
     ) -> Option<DfsMetadataShardConfig> {
-        None
-    }
-
-    /// The configuration publication this watch observes now. `None` when
-    /// the watch holds none or cannot lend it.
-    fn observed_configuration(&self) -> Option<Arc<crate::DfsConfigurationSnapshot>> {
         None
     }
 }
