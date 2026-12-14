@@ -1187,6 +1187,23 @@ impl ResidentLocalMetadataShardHandle {
         }
     }
 
+    /// Check a warm inline mutation at the actual pre-effect boundary. A
+    /// missing current cut must be prepared outside mutation admission.
+    pub(crate) fn try_read_open_genesis_for_ingress(
+        &self,
+        expected: &DfsMetadataShardConfig,
+        operation_id: &str,
+    ) -> Result<Option<Option<DfsPreparedOperationRecord>>> {
+        let (config, mode) = self.slot.effective_descriptor();
+        if config != *expected || mode != LocalMetadataShardOpenMode::Strict {
+            return Ok(None);
+        }
+        let Some(lease) = self.try_checkout_open()? else {
+            return Ok(None);
+        };
+        lease.try_read_certified_prepared_record_for_ingress(operation_id)
+    }
+
     /// Use the SAME strict primary slot to prepare storage for ingress, without
     /// entering a service lane or semantic prepare recovery. None means another
     /// owner is opening/using the slot; callers wait after releasing admission.

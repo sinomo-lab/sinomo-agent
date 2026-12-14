@@ -154,7 +154,7 @@ impl DfsMutationLaneKey {
 pub(crate) struct DfsMutationScheduler {
     global: Arc<tokio::sync::RwLock<()>>,
     answers: Arc<DfsAnswerGate>,
-    shard_gates: Mutex<BTreeMap<DfsMutationLaneKey, Arc<tokio::sync::Semaphore>>>,
+    shard_gates: Mutex<BTreeMap<DfsMutationLaneKey, Arc<ShardGate>>>,
     shard_gate_limit: usize,
     maintenance_interest_count: AtomicUsize,
     foreground_generation: Arc<crate::service_state::DfsCancellationGeneration>,
@@ -162,6 +162,15 @@ pub(crate) struct DfsMutationScheduler {
     /// Counts the admissions this scheduler's work has released. Work that
     /// yielded to foreground work waits here for that work to finish.
     admission_releases: tokio::sync::watch::Sender<u64>,
+}
+
+#[derive(Debug)]
+struct ShardGate {
+    /// Only the first ordinary waiter competes for this lane. A single-shard
+    /// request keeps its turn while yielding the permit to a global writer,
+    /// but releases it before execution. Peer answers bypass the turn.
+    turn: tokio::sync::Mutex<()>,
+    permit: Arc<tokio::sync::Semaphore>,
 }
 
 /// The node held against every admission by [`DfsMutationScheduler::try_hold_node`].
@@ -272,7 +281,7 @@ impl DfsMutationScheduler {
                 .lock()
                 .expect("DFS mutation scheduler shard-gate map")
                 .get(key)
-                .is_some_and(|gate| gate.available_permits() == 0)
+                .is_some_and(|gate| gate.permit.available_permits() == 0)
     }
 
     /// A global admission taken without waiting, when the node is free.
@@ -311,10 +320,7 @@ impl DfsMutationScheduler {
         }
     }
 
-    fn shard_gate(
-        &self,
-        key: &DfsMutationLaneKey,
-    ) -> Result<Option<Arc<tokio::sync::Semaphore>>, DfsError> {
+    fn shard_gate(&self, key: &DfsMutationLaneKey) -> Result<Option<Arc<ShardGate>>, DfsError> {
         let mut gates = self.shard_gates.lock().map_err(|_| DfsError::Network {
             message: "DFS mutation scheduler shard-gate map is poisoned".to_string(),
         })?;
@@ -324,7 +330,10 @@ impl DfsMutationScheduler {
         if gates.len() >= self.shard_gate_limit {
             return Ok(None);
         }
-        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let gate = Arc::new(ShardGate {
+            turn: tokio::sync::Mutex::new(()),
+            permit: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
         gates.insert(key.clone(), Arc::clone(&gate));
         Ok(Some(gate))
     }
@@ -359,9 +368,12 @@ impl DfsMutationScheduler {
                 key.file_system_id, key.shard_id.0
             ),
         };
+        let gate_started = crate::dfs_perf_trace_enabled().then(Instant::now);
+        let _turn = shard_gate.turn.lock().await;
+        trace_dfs_admission_gate(self, scope, "shard-turn", gate_started);
         let (shard, global) = loop {
             let gate_started = crate::dfs_perf_trace_enabled().then(Instant::now);
-            let shard = Arc::clone(&shard_gate)
+            let shard = Arc::clone(&shard_gate.permit)
                 .acquire_owned()
                 .await
                 .map_err(|_| closed())?;
@@ -377,7 +389,7 @@ impl DfsMutationScheduler {
             drop(shard);
             let global = Arc::clone(&self.global).read_owned().await;
             trace_dfs_admission_gate(self, scope, "global-read", gate_started);
-            match Arc::clone(&shard_gate).try_acquire_owned() {
+            match Arc::clone(&shard_gate.permit).try_acquire_owned() {
                 Ok(shard) => break (shard, global),
                 Err(tokio::sync::TryAcquireError::Closed) => return Err(closed()),
                 Err(tokio::sync::TryAcquireError::NoPermits) => {
@@ -433,7 +445,11 @@ impl DfsMutationScheduler {
                     held.push(waited.take().expect("waited lane").1);
                     continue;
                 }
-                match Arc::clone(gate).try_acquire_owned() {
+                // Respect earlier waiters, but never wait with another lane.
+                let Ok(_turn) = gate.turn.try_lock() else {
+                    return Ok(Err(index));
+                };
+                match Arc::clone(&gate.permit).try_acquire_owned() {
                     Ok(permit) => held.push(permit),
                     Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(Err(index)),
                     Err(tokio::sync::TryAcquireError::Closed) => return Err(closed()),
@@ -479,7 +495,8 @@ impl DfsMutationScheduler {
                 Err(busy) => busy,
             };
             // Wait for the busy lane holding nothing else.
-            let permit = Arc::clone(&gates[busy])
+            let _turn = gates[busy].turn.lock().await;
+            let permit = Arc::clone(&gates[busy].permit)
                 .acquire_owned()
                 .await
                 .map_err(|_| closed())?;
@@ -504,7 +521,7 @@ impl DfsMutationScheduler {
             return self.admit(scope).await;
         };
         let gate_started = crate::dfs_perf_trace_enabled().then(Instant::now);
-        let shard = shard_gate
+        let shard = Arc::clone(&shard_gate.permit)
             .acquire_owned()
             .await
             .map_err(|_| DfsError::Network {
@@ -1164,6 +1181,93 @@ mod tests {
                 .unwrap()
                 .is_exact()
         );
+    }
+
+    #[tokio::test]
+    async fn exact_waiters_keep_their_turn_across_global_contention() {
+        let node = Arc::new(DfsMutationScheduler::new());
+        let lane = scope("turn-order", "services");
+        let global = node.try_admit_global().unwrap();
+        let mut first = Box::pin(node.admit(&lane));
+        let mut second = Box::pin(node.admit(&lane));
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(second.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(global);
+        // Poll the later waiter first. It must not take the permit in
+        // between the first waiter's global read and shard reacquisition.
+        std::future::poll_fn(|cx| {
+            assert!(second.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let held = tokio::time::timeout(Duration::from_secs(1), first)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(held);
+        drop(
+            tokio::time::timeout(Duration::from_secs(1), second)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+
+        // A cancelled head waiter hands the turn on without holding either
+        // resource. An answer can take the shard even before that handoff.
+        let global = node.try_admit_global().unwrap();
+        let mut head = Box::pin(node.admit(&lane));
+        let mut next = Box::pin(node.admit(&lane));
+        std::future::poll_fn(|cx| {
+            assert!(head.as_mut().poll(cx).is_pending());
+            assert!(next.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(global);
+        let answer = tokio::time::timeout(Duration::from_secs(1), node.admit_answer(&lane))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(head);
+        drop(answer);
+        drop(
+            tokio::time::timeout(Duration::from_secs(1), next)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(node.try_admit_global().is_some());
+    }
+
+    #[tokio::test]
+    async fn several_lanes_cannot_pass_an_earlier_waiter_on_the_busy_lane() {
+        let node = Arc::new(DfsMutationScheduler::new());
+        let root = scope("mixed-order", "root");
+        let keys = [lane("mixed-order", "root"), lane("mixed-order", "services")];
+        let held = node.admit(&root).await.unwrap();
+        let mut first = Box::pin(node.admit(&root));
+        let mut second = Box::pin(node.admit(&root));
+        let mut several = Box::pin(node.admit_shards(&keys));
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(second.as_mut().poll(cx).is_pending());
+            assert!(several.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        drop(first.await.unwrap());
+        std::future::poll_fn(|cx| {
+            assert!(several.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(second.await.unwrap());
+        assert_eq!(several.await.unwrap().exact_shards().unwrap(), keys);
     }
 
     #[tokio::test]

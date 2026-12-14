@@ -69,6 +69,8 @@ pub(crate) enum DaemonDfsPreDispatchTestPoint<'a> {
         version: &'a crate::DfsVersion,
     },
     ExactLaneCacheAccess,
+    #[cfg(test)]
+    BeforeInlineGenesisCheck,
     BeforePreflightFence,
     AfterPreflightFence,
     PublishPlanningAuthorityCaptured {
@@ -4020,6 +4022,14 @@ pub(super) enum DaemonDfsMessageDispatchAttempt {
         Box<crate::source_adoption::RemoteNamespacePhase>,
     ),
     AuthorityPreflightStale(Box<DaemonDfsUnexecutedMessage>),
+    /// The initial exact inline write found no open, certified cut.
+    /// Nothing has been bound and no content has been received.
+    PrepareInlineWrite(
+        Box<(
+            DfsMessageCommand,
+            Option<DaemonDfsMetadataAuthorityPreflight>,
+        )>,
+    ),
     /// An unexecuted reply owned by a shard lane's write service.
     ReadmitOnWriteLane(Box<DaemonDfsUnexecutedReply>),
     WriteSetPending {
@@ -4187,6 +4197,7 @@ pub(super) fn attempt_daemon_dfs_message_command_on_runtime(
         false,
         false,
         None,
+        false,
     )
 }
 
@@ -4212,6 +4223,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     retain_write: bool,
     readmit_owned_replies: bool,
     served: Option<&sinomo_dfs::DfsServedRequestScope>,
+    try_inline_genesis: bool,
 ) -> Result<DaemonDfsMessageDispatchAttempt, sinomo_dfs::DfsError> {
     // One message's execution reads the prepared body it publishes many times:
     // admission, preparation, the authority round and the commit each validate
@@ -4219,14 +4231,28 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     let _prepared_payload_validation =
         crate::metadata_records::PreparedPayloadValidationScope::enter();
     let trace_started = Instant::now();
-    match reject_daemon_dfs_incomplete_genesis_before_effects(
-        data_dir, peer_snapshot, &command, metadata_authority_preflight.as_ref(), completed_phase.as_ref(),
+    match check_daemon_dfs_genesis_before_effects(
+        data_dir,
+        peer_snapshot,
+        &command,
+        metadata_authority_preflight.as_ref(),
+        completed_phase.as_ref(),
+        try_inline_genesis,
     ) {
-        Ok(()) => {}
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(DaemonDfsMessageDispatchAttempt::PrepareInlineWrite(
+                Box::new((command, metadata_authority_preflight)),
+            ));
+        }
         Err(DaemonDfsAuthorityPreExecutionError::AuthorityPreflightStale(stale)) => {
-            return Ok(DaemonDfsMessageDispatchAttempt::AuthorityPreflightStale(Box::new(
-                DaemonDfsUnexecutedMessage { stale, command, preingested_blob },
-            )));
+            return Ok(DaemonDfsMessageDispatchAttempt::AuthorityPreflightStale(
+                Box::new(DaemonDfsUnexecutedMessage {
+                    stale,
+                    command,
+                    preingested_blob,
+                }),
+            ));
         }
         Err(DaemonDfsAuthorityPreExecutionError::Failed(error)) => return Err(error),
     }
@@ -5015,18 +5041,27 @@ fn reject_known_native_genesis_record(
     Ok(())
 }
 
-/// Final nonopening check after preparation and immediately before effects.
-/// Unknown state remains unavailable; no Core recovery runs through this gate.
-fn reject_daemon_dfs_incomplete_genesis_before_effects(
+/// Final nonopening check immediately before effects. Only an inline write
+/// that has not yet prepared storage may return false to request preparation.
+/// Unknown state never authorizes work, and this guard never recovers storage.
+fn check_daemon_dfs_genesis_before_effects(
     data_dir: &SinomoDataDir,
     peer_snapshot: &DaemonDfsMessagePeerSnapshot,
     command: &DfsMessageCommand,
     preflight: Option<&DaemonDfsMetadataAuthorityPreflight>,
     completed_phase: Option<&crate::source_adoption::CompletedRemoteNamespacePhase>,
-) -> Result<(), DaemonDfsAuthorityPreExecutionError> {
+    try_inline_genesis: bool,
+) -> Result<bool, DaemonDfsAuthorityPreExecutionError> {
     let affected = daemon_dfs_genesis_ingress_scopes(peer_snapshot, command, preflight)?;
+    if try_inline_genesis
+        && !matches!(&command.routed_message.message,
+            crate::DfsNetworkMessage::NamespaceRequest(namespace)
+                if affected == namespace.authority_shards)
+    {
+        return Ok(false);
+    }
     if affected.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let unavailable = |message: &str| sinomo_dfs::DfsError::Metadata {
         message: format!("native mutation genesis observation unavailable: {message}"),
@@ -5052,6 +5087,12 @@ fn reject_daemon_dfs_incomplete_genesis_before_effects(
             "resident scope belongs to another native authority owner",
         ).into());
     }
+    if try_inline_genesis
+        && (!entry.resident_metadata_initialized
+            || entry.signature.metadata_authority_generation != preflight.generation)
+    {
+        return Ok(false);
+    }
     let resident = entry
         .resident_metadata_backend
         .clone()
@@ -5066,6 +5107,21 @@ fn reject_daemon_dfs_incomplete_genesis_before_effects(
         }
         let handle = resident.scope_shard(&current.file_system_id, &shard)?;
         let id = crate::default_cluster::genesis::genesis_operation_id(&current);
+        if try_inline_genesis {
+            #[cfg(test)]
+            if let Some(hook) = daemon_dfs_pre_dispatch_test_hook(data_dir) {
+                hook(
+                    DaemonDfsPreDispatchTestPoint::BeforeInlineGenesisCheck,
+                    Some(command),
+                    Some(preflight),
+                )?;
+            }
+            let Some(record) = handle.try_read_open_genesis_for_ingress(&current, &id)? else {
+                return Ok(false);
+            };
+            reject_known_native_genesis_record(&current, record)?;
+            continue;
+        }
         let custody = match (completed_phase, &command.routed_message.message) {
             (Some(crate::source_adoption::CompletedRemoteNamespacePhase::SourcePrepared { prepared, .. }),
              sinomo_dfs::DfsNetworkMessage::NamespaceRequest(namespace)) => {
@@ -5079,7 +5135,8 @@ fn reject_daemon_dfs_incomplete_genesis_before_effects(
             .ok_or_else(|| unavailable("affected resident shard is busy or unopened"))?;
         reject_known_native_genesis_record(&current, record)?;
     }
-    daemon_dfs_require_retained_authority(&preflight.authority, preflight.generation)
+    daemon_dfs_require_retained_authority(&preflight.authority, preflight.generation)?;
+    Ok(true)
 }
 
 /// Prepare only the existing strict resident owners, before the request owns
@@ -5781,30 +5838,68 @@ async fn handle_served_daemon_dfs_message(
     // rejection spends the SAME two-refresh budget as lane admission below.
     // Keep the original peer deadline and exact command/attachment untouched.
     let mut authority_refresh_retries = 0;
-    loop {
-        match prepare_daemon_dfs_genesis_ingress(
-            &data_dir, &cluster_paths, &peer_snapshot, &command, origin,
-            metadata_authority_preflight.as_ref(), runtime, &data_owner_lock,
-        ).await {
-            Ok(()) => break,
-            Err(DaemonDfsAuthorityPreExecutionError::Failed(error)) => return Err(error.into()),
-            Err(DaemonDfsAuthorityPreExecutionError::AuthorityPreflightStale(stale)) => {
-                if authority_refresh_retries >= 2 {
-                    return Err(stale.into_dfs_error().into());
+    let prepare_ingress = async |command: &DfsMessageCommand,
+                                 preflight: &mut Option<DaemonDfsMetadataAuthorityPreflight>,
+                                 retries: &mut usize|
+           -> Result<(), DaemonError> {
+        loop {
+            match prepare_daemon_dfs_genesis_ingress(
+                &data_dir,
+                &cluster_paths,
+                &peer_snapshot,
+                command,
+                origin,
+                preflight.as_ref(),
+                runtime,
+                &data_owner_lock,
+            )
+            .await
+            {
+                Ok(()) => return Ok(()),
+                Err(DaemonDfsAuthorityPreExecutionError::Failed(error)) => return Err(error.into()),
+                Err(DaemonDfsAuthorityPreExecutionError::AuthorityPreflightStale(stale)) => {
+                    if *retries >= 2 {
+                        return Err(stale.into_dfs_error().into());
+                    }
+                    *retries += 1;
+                    daemon_dfs_record_authority_replan(
+                        &data_dir,
+                        "message-genesis",
+                        *retries,
+                        stale,
+                    )?;
+                    *preflight = Some(
+                        warm_daemon_dfs_metadata_authority_for_peer_snapshot_before(
+                            &cluster_paths,
+                            &peer_snapshot,
+                            runtime,
+                            peer_deadline,
+                            #[cfg(test)]
+                            Some(command),
+                        )
+                        .await?,
+                    );
                 }
-                authority_refresh_retries += 1;
-                daemon_dfs_record_authority_replan(
-                    &data_dir, "message-genesis", authority_refresh_retries, stale,
-                )?;
-                metadata_authority_preflight = Some(
-                    warm_daemon_dfs_metadata_authority_for_peer_snapshot_before(
-                        &cluster_paths, &peer_snapshot, runtime, peer_deadline,
-                        #[cfg(test)]
-                        Some(&command),
-                    ).await?,
-                );
             }
         }
+    };
+    // A stamped inline file write has no attachment to ingest and takes no
+    // placement permit. Queue for its exact lane directly. The first worker
+    // must check the actual certified genesis record before doing anything.
+    let mut try_inline_genesis = attachment.is_none()
+        && matches!(&command.routed_message.message,
+        crate::DfsNetworkMessage::NamespaceRequest(namespace)
+        if namespace.authority_shards.len() == 1
+            && matches!(namespace.operation, crate::DfsNamespaceOperation::WriteFile {
+                bytes: crate::protocol::DfsOwnerWriteContent::Inline(_), ..
+            }));
+    if !try_inline_genesis {
+        prepare_ingress(
+            &command,
+            &mut metadata_authority_preflight,
+            &mut authority_refresh_retries,
+        )
+        .await?;
     }
     let inline_stage_permit =
         crate::runtime_message::receive_inline_stage(&mut command, &mut attachment).await?;
@@ -6158,6 +6253,18 @@ async fn handle_served_daemon_dfs_message(
             Some(&admission),
         );
         let mut exact_service_lane = exact?;
+        if try_inline_genesis && !exact_service_lane {
+            drop(admission);
+            metadata_authority_preflight = process_metadata_authority_preflight;
+            try_inline_genesis = false;
+            prepare_ingress(
+                &command,
+                &mut metadata_authority_preflight,
+                &mut authority_refresh_retries,
+            )
+            .await?;
+            continue;
+        }
         if exact_service_lane_candidate && !exact_service_lane {
             if namespace_change_poll {
                 drop(admission);
@@ -6378,6 +6485,7 @@ async fn handle_served_daemon_dfs_message(
                     true,
                     process_reply_readmission,
                     Some(&process_served),
+                    try_inline_genesis,
                 )
             });
             // A blocking task keeps running when its async JoinHandle is dropped.
@@ -6429,7 +6537,23 @@ async fn handle_served_daemon_dfs_message(
         if !matches!(result, DaemonDfsMessageDispatchAttempt::Complete(_)) {
             drop(execution);
         }
+        try_inline_genesis &= matches!(
+            result,
+            DaemonDfsMessageDispatchAttempt::AuthorityPreflightStale(_)
+        );
         let result = match result {
+            DaemonDfsMessageDispatchAttempt::PrepareInlineWrite(original) => {
+                // Admission and execution have both ended. Strict preparation
+                // may wait or replay storage. Keep the same operation and budget.
+                (command, metadata_authority_preflight) = *original;
+                prepare_ingress(
+                    &command,
+                    &mut metadata_authority_preflight,
+                    &mut authority_refresh_retries,
+                )
+                .await?;
+                continue;
+            }
             DaemonDfsMessageDispatchAttempt::Complete(result) => result,
             DaemonDfsMessageDispatchAttempt::WriteSetPending {
                 command: original,
@@ -6904,6 +7028,7 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
         false,
         background_response,
         None,
+        false,
     );
     if let Some(placement) = placement {
         drop(mutation_admission.take());
@@ -6951,9 +7076,13 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
             false,
             false,
             None,
+            false,
         )?;
     }
     let result = match attempt {
+        DaemonDfsMessageDispatchAttempt::PrepareInlineWrite(_) => {
+            unreachable!("only served inline writes may defer genesis preparation")
+        }
         DaemonDfsMessageDispatchAttempt::ReadmitOnWriteLane(_) => {
             return Err(crate::DfsError::Metadata {
                 message: "a reply readmitted on its write lane was redirected again".into(),

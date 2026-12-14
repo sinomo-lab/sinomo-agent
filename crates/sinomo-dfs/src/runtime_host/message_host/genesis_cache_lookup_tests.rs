@@ -58,8 +58,17 @@ fn required_genesis_lookup_waits_for_cache_ownership(contention: u8) {
         .unwrap()
     });
     let preflight = preflight.for_admission(&admission);
-    reject_daemon_dfs_incomplete_genesis_before_effects(&data, &peer, &command, Some(&preflight), None)
-        .unwrap();
+    assert!(
+        check_daemon_dfs_genesis_before_effects(
+            &data,
+            &peer,
+            &command,
+            Some(&preflight),
+            None,
+            false
+        )
+        .unwrap()
+    );
     // Setup borrows the resident through normal ownership below. An
     // opportunistic status peek may legitimately be unavailable while another
     // native fixture updates the shared cache; the controlled status assertion
@@ -116,12 +125,13 @@ fn required_genesis_lookup_waits_for_cache_ownership(contention: u8) {
     let worker = std::thread::spawn(move || {
         let _entered = worker_runtime.enter();
         entered_tx.send(()).unwrap();
-        let result = reject_daemon_dfs_incomplete_genesis_before_effects(
+        let result = check_daemon_dfs_genesis_before_effects(
             &worker_data,
             &worker_peer,
             &worker_command,
             Some(&worker_preflight),
             None,
+            false,
         )
         .map_err(|error| error.into_dfs_error().to_string());
         result_tx.send(result).unwrap();
@@ -190,7 +200,7 @@ fn required_genesis_lookup_waits_for_cache_ownership(contention: u8) {
         "required genesis validation must use normal cache ownership, not an opportunistic status peek: {result:?}"
     );
     assert!(
-        result.is_ok(),
+        matches!(result, Ok(true)),
         "initialized native genesis remains usable after contention: {result:?}"
     );
     assert!(
@@ -275,17 +285,18 @@ fn genesis_preparation_and_final_fence_preserve_typed_stale_authority() {
         Err(DaemonDfsAuthorityPreExecutionError::AuthorityPreflightStale(_))
     ));
     assert!(matches!(
-        reject_daemon_dfs_incomplete_genesis_before_effects(
+        check_daemon_dfs_genesis_before_effects(
             &data,
             &peer,
             &command,
             Some(&preflight),
             None,
+            false,
         ),
         Err(DaemonDfsAuthorityPreExecutionError::AuthorityPreflightStale(_))
     ));
     assert!(matches!(
-        reject_daemon_dfs_incomplete_genesis_before_effects(&data, &peer, &command, None, None),
+        check_daemon_dfs_genesis_before_effects(&data, &peer, &command, None, None, false),
         Err(DaemonDfsAuthorityPreExecutionError::Failed(_))
     ));
     drop(owner);
@@ -403,3 +414,148 @@ fn prepared_genesis_cut_waits_for_inspection_fence_after_actual_preparation() {
 
 #[path = "genesis_cache_lookup_tests/warm_foreground.rs"]
 mod warm_foreground;
+
+#[test]
+fn inline_write_yields_admission_for_a_busy_genesis_owner_then_executes_once() {
+    let _control = CONTENTION_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    let path = "/services/inline-write-genesis";
+    let (native, owner, shard) =
+        crate::test_support::current_native_metadata_service("inline-write-genesis", 3, path)
+            .unwrap();
+    drop(owner);
+    let primary = &shard.primary_node_id;
+    let caller = &shard.replica_node_ids[0];
+    let mut client = native.client(caller).unwrap();
+    client
+        .try_route_browser_write(path, b"original", None)
+        .unwrap()
+        .unwrap();
+    native
+        .wait_published_configuration_current(primary)
+        .unwrap();
+    let data = native.data_dir(primary);
+    let slot = daemon_dfs_message_service_cache()
+        .existing_root(&data.root())
+        .unwrap()
+        .unwrap();
+    let resident = slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .resident_metadata_backend
+        .clone()
+        .unwrap();
+    let handle = resident
+        .scope_shard(
+            &shard.file_system_id,
+            &crate::DfsMetadataShardId::new(&shard.shard_id),
+        )
+        .unwrap();
+    for (id, busy) in [("busy", true), ("warm", false)] {
+        let body = bytes::Bytes::copy_from_slice(id.as_bytes());
+        let (request, _) = client
+            .prepare_routed_namespace_request(
+                id,
+                shard.file_system_id.clone(),
+                primary,
+                crate::DfsNamespaceOperation::WriteFile {
+                    path: path.into(),
+                    bytes: crate::protocol::DfsOwnerWriteContent::Inline(body),
+                    expected: None,
+                },
+                false,
+                false,
+            )
+            .unwrap();
+        let message = crate::DfsMessageCommand {
+            request_id: id.into(),
+            routed_message: crate::routes::build_dfs_routed_message(
+                caller,
+                primary,
+                1,
+                1,
+                crate::DfsNetworkMessage::NamespaceRequest(request),
+            ),
+        };
+        let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+        let (tx, rx) = mpsc::channel();
+        let (resume, proceed) = mpsc::channel();
+        let proceed = Mutex::new(proceed);
+        let hook = install_daemon_dfs_pre_dispatch_test_hook(
+            data,
+            Arc::new(move |point, command, _| {
+                if command.is_some_and(|command| command.request_id == id) {
+                    match point {
+                        DaemonDfsPreDispatchTestPoint::BeforeInlineGenesisCheck => {
+                            tx.send("check").unwrap();
+                            if busy {
+                                proceed
+                                    .lock()
+                                    .unwrap()
+                                    .recv_timeout(
+                                        deadline.saturating_duration_since(Instant::now()),
+                                    )
+                                    .unwrap();
+                            }
+                        }
+                        DaemonDfsPreDispatchTestPoint::BeforeExecute { admission_held } => {
+                            assert!(admission_held);
+                            tx.send("execute").unwrap();
+                        }
+                        DaemonDfsPreDispatchTestPoint::ReplicaAdmissionReleased { released } => {
+                            assert!(released);
+                            tx.send("release").unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }),
+        );
+        let runtime = native.runtime_handle();
+        let task = runtime.spawn(native.rpc_result_future(
+            caller,
+            primary,
+            sinomo_core::network::ObjectRpcCall::value(
+                crate::dfs_message_rpc_request(&message).unwrap(),
+            ),
+            deadline.saturating_duration_since(Instant::now()),
+        ));
+        // Only block the checkout once this exact command owns admission.
+        // Holding it earlier can strand an unrelated maintenance turn ahead of it.
+        let observe = || rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        assert_eq!(observe().unwrap(), "check");
+        if busy {
+            let held = handle.checkout().unwrap();
+            resume.send(()).unwrap();
+            let first = observe();
+            drop(held);
+            assert_eq!(
+                first.unwrap(),
+                "release",
+                "a busy owner must return the lane before preparation"
+            );
+        }
+        let reply: crate::DfsMessageResponse = runtime.block_on(async {
+            task.await
+                .unwrap()
+                .unwrap()
+                .into_materialized_value_response(64 * 1024)
+                .await
+                .unwrap()
+                .decode_body()
+                .unwrap()
+        });
+        assert!(reply.outbound_messages.iter().any(|r| matches!(&r.message,
+            crate::DfsNetworkMessage::NamespaceResponse(answer) if answer.request_id == id && answer.result == crate::DfsNamespaceResult::Applied)));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["execute", "release"]);
+        drop(hook);
+        assert_eq!(
+            client.posix_read_file_distributed(path).unwrap(),
+            id.as_bytes()
+        );
+    }
+    drop((client, handle, resident, slot));
+    native.close().unwrap();
+}

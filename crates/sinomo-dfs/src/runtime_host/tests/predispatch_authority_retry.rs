@@ -180,6 +180,7 @@ impl RetryFixture {
                     | DaemonDfsPreDispatchTestPoint::AwaitRepairProgress { .. } => {}
                     DaemonDfsPreDispatchTestPoint::PlacementRecoveryOwnerAcquired
                     | DaemonDfsPreDispatchTestPoint::ContentStoreCacheAccess
+                    | DaemonDfsPreDispatchTestPoint::BeforeInlineGenesisCheck
                     | DaemonDfsPreDispatchTestPoint::ExactLaneCacheAccess
                     | DaemonDfsPreDispatchTestPoint::AfterPreflightFence
                     | DaemonDfsPreDispatchTestPoint::BeforeResidentPreflight
