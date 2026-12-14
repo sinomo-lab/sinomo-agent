@@ -1175,37 +1175,76 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // cannot authorize publication.
             return Ok(acknowledged_node_ids);
         };
-        if let Some(answers) = self
+        let parked = || {
+            let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } = operation;
+            DfsError::MetadataCommitOutcomeUnknown {
+                file_system_id: shard.file_system_id.clone(),
+                shard_id: shard.shard_id.clone(),
+                epoch: shard.epoch,
+                operation_id: operation_id.clone(),
+                cause: crate::DfsCommitOutcomeUnknownCause::Interrupted {
+                    detail: "inline authority exchange pending".into(),
+                },
+                current_primary_node_id: None,
+            }
+        };
+        if let Some(mut answers) = self
             .namespace_execution
             .inline_write
             .exchange()
             .and_then(InlineExchange::take_answers)
             && let Some(round) = holders.as_deref_mut()
-            && let Some(prefix) = answers.validate(shard, operation, requirement, &targets, round)
-            && (prefix == &prepared_prefix
-                || (prefix.journal_sequence < prepared_prefix.journal_sequence
-                    && self
-                        .metadata_backend
-                        .as_ref()
-                        .expect("verified backend")
-                        .historical_metadata_prefix_proof(
-                            &prepared_batch.shard_id,
-                            prefix.journal_sequence,
-                        )?
-                        .as_ref()
-                        == Some(prefix)))
-            && answers.confirm_outside(self, round)
         {
-            answers.record(&self.node_id, &prepared_batch.shard_id, round);
-            self.record_metadata_authority_replication_cursors(
-                &prepared_batch.shard_id,
-                &targets
-                    .iter()
-                    .map(|t| (t.clone(), prefix.journal_sequence))
-                    .collect::<Vec<_>>(),
-            );
-            acknowledged_node_ids.extend(targets);
-            return Ok(acknowledged_node_ids);
+            let prefix = answers
+                .scope(shard, operation, requirement, &targets, round)
+                .cloned();
+            let advanced = prefix.as_ref() != Some(&prepared_prefix);
+            if let Some(prefix) = prefix {
+                // Prove only the intervening exact bytes, never replay a
+                // checkpoint or a long journal while holding admission.
+                let shard_id = &prepared_batch.shard_id;
+                let backend = self.metadata_backend.as_deref().expect("verified backend");
+                let same_history = || -> Result<bool, DfsError> {
+                    if !advanced { return Ok(true); }
+                    if prepared_prefix.journal_sequence.saturating_sub(prefix.journal_sequence)
+                        > DEFAULT_METADATA_JOURNAL_BATCH_ENTRY_LIMIT as u64
+                    {
+                        return Ok(false);
+                    }
+                    crate::metadata_journal::metadata_prefix_descends(
+                        backend, shard_id, &prefix, &prepared_prefix, |after| {
+                            Ok(backend.journal_batch_for_shard_since_limited(
+                                shard_id, after,
+                                DEFAULT_METADATA_JOURNAL_BATCH_ENTRY_LIMIT,
+                                DEFAULT_METADATA_JOURNAL_BATCH_BYTE_LIMIT,
+                            )?)
+                        },
+                    )
+                };
+                if answers.acknowledged(&targets) && same_history()? && answers.confirm_outside(self, round) {
+                    answers.record(&self.node_id, &prepared_batch.shard_id, round);
+                    self.record_metadata_authority_replication_cursors(
+                        &prepared_batch.shard_id,
+                        &targets
+                            .iter()
+                            .map(|t| (t.clone(), prefix.journal_sequence))
+                            .collect::<Vec<_>>(),
+                    );
+                    acknowledged_node_ids.extend(targets);
+                    return Ok(acknowledged_node_ids);
+                }
+                if !advanced && answers.continue_calls(self) {
+                    *self.namespace_execution.inline_write.exchange().unwrap() =
+                        InlineExchange::Waiting(answers);
+                    return Err(parked());
+                }
+            }
+            // A newer cut can arrive first. Start again at today's certified
+            // prefix with fresh nonces for the unchanged original operation.
+            // A same-cut refusal still uses the ordinary catch-up machinery.
+            if advanced {
+                *self.namespace_execution.inline_write.exchange().unwrap() = InlineExchange::Ready;
+            }
         }
         let result = (|| {
             let mut targets_by_replicated_through_sequence = BTreeMap::<u64, Vec<NodeId>>::new();
@@ -1401,19 +1440,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     authority_groups,
                     fanout.take().unwrap(),
                     outside,
+                    round,
+                    hedge_after,
                 );
-                let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
-                    operation;
-                return Err(DfsError::MetadataCommitOutcomeUnknown {
-                    file_system_id: shard.file_system_id.clone(),
-                    shard_id: shard.shard_id.clone(),
-                    epoch: shard.epoch,
-                    operation_id: operation_id.clone(),
-                    cause: crate::DfsCommitOutcomeUnknownCause::Interrupted {
-                        detail: "inline authority exchange pending".into(),
-                    },
-                    current_primary_node_id: None,
-                });
+                return Err(parked());
             }
             // Hedges and routed re-sends back off to the network's own
             // liveness interval; neither ends a call.

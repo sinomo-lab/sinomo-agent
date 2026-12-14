@@ -201,6 +201,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         else {
             return Ok(false);
         };
+        if self
+            .publication_execution
+            .current()
+            .is_some_and(|owner| owner.serves_prepare(&record.digest))
+        {
+            return Ok(true);
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return Ok(false);
         };
@@ -252,10 +259,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let (mut tx, rx) = channel();
             self.replication.recovery_exchanges.insert(id, rx);
             runtime.spawn(async move {
-                let request = crate::DfsServedRequestScope::default();
                 tokio::select! {
                     _ = tx.closed() => return,
-                    _ = exchange.wait(&request) => {}
+                    _ = exchange.wait(None) => {}
                 }
                 if tx.send(exchange).is_ok() {
                     let paths = crate::runtime_host::DfsRuntimePaths::new(&data);

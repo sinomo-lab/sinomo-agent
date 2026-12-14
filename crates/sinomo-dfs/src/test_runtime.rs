@@ -403,6 +403,14 @@ fn captured_write_reply(
 pub(crate) async fn pause_decoded_write_commit_publication(
     command: &crate::DfsMetadataJournalBatchCommand,
 ) -> Result<(), ServiceError> {
+    #[cfg(test)]
+    if let Some(probe) = &command.authority_probe {
+        let crate::DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
+            &probe.operation;
+        if let Some(gate) = write_gate(operation_id, true) {
+            gate.pause().await?;
+        }
+    }
     // The transport observer cannot inspect streamed metadata requests. Capture
     // only the identity after the native decoder and signer checks.
     if command.verify_prefix_only && command.prefix_probe.is_some() {
@@ -556,26 +564,48 @@ pub(crate) fn authority_reply_gate(
 
 #[cfg(test)]
 pub(crate) fn write_reply_gate(operation_id: &str) -> Option<AuthorityReplyGate> {
-    NATIVE_RPC_CALL_CONTEXT.try_with(|ctx| {
-        let fabric = ctx.fabric.upgrade()?;
-        let event = &ctx.observation;
-        let mut rules = fabric.faults.lock().unwrap();
-        let rule = rules.iter_mut().find(|rule| {
-            matches!(&rule.action, FaultAction::PauseAuthorityReply { operation_id: id, .. } if id == operation_id)
-                && rule.source.as_ref().is_none_or(|id| id == &event.source)
-                && rule.target.as_ref().is_none_or(|id| id == &event.target)
-                && rule.route.as_ref().is_none_or(|route| route == &event.route)
-                && rule.origin.is_none_or(|origin| origin == event.origin)
-                && rule.call_id.is_none_or(|id| id == event.call_id)
-        })?;
-        if rule.remaining_hits == 0 {
-            fabric.exhausted_budgets.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        rule.remaining_hits -= 1;
-        let FaultAction::PauseAuthorityReply { reached, gate, .. } = &rule.action else { unreachable!() };
-        Some(AuthorityReplyGate(reached.clone(), gate.clone()))
-    }).ok().flatten()
+    write_gate(operation_id, false)
+}
+
+#[cfg(test)]
+fn write_gate(operation_id: &str, before: bool) -> Option<AuthorityReplyGate> {
+    NATIVE_RPC_CALL_CONTEXT
+        .try_with(|ctx| {
+            let fabric = ctx.fabric.upgrade()?;
+            let event = &ctx.observation;
+            let mut rules = fabric.faults.lock().unwrap();
+            let rule = rules.iter_mut().find(|rule| {
+                (match &rule.action {
+                    FaultAction::PauseAuthorityReply {
+                        operation_id: id, ..
+                    } => !before && id == operation_id,
+                    FaultAction::PauseAuthorityDelivery {
+                        operation_id: id, ..
+                    } => before && id == operation_id,
+                    _ => false,
+                }) && rule.source.as_ref().is_none_or(|id| id == &event.source)
+                    && rule.target.as_ref().is_none_or(|id| id == &event.target)
+                    && rule
+                        .route
+                        .as_ref()
+                        .is_none_or(|route| route == &event.route)
+                    && rule.origin.is_none_or(|origin| origin == event.origin)
+                    && rule.call_id.is_none_or(|id| id == event.call_id)
+            })?;
+            if rule.remaining_hits == 0 {
+                fabric.exhausted_budgets.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            rule.remaining_hits -= 1;
+            let (FaultAction::PauseAuthorityReply { reached, gate, .. }
+            | FaultAction::PauseAuthorityDelivery { reached, gate, .. }) = &rule.action
+            else {
+                unreachable!()
+            };
+            Some(AuthorityReplyGate(reached.clone(), gate.clone()))
+        })
+        .ok()
+        .flatten()
 }
 
 /// Bounded negative changes to replies already produced by native read RPC.
@@ -696,6 +726,11 @@ pub enum FaultAction {
     },
     /// Hold the actual receiver's response after its native execution completes.
     PauseAfterDispatch(Arc<Semaphore>),
+    PauseAuthorityDelivery {
+        operation_id: String,
+        reached: std::sync::mpsc::Sender<()>,
+        gate: Arc<Semaphore>,
+    },
     PauseAuthorityReply {
         operation_id: String,
         reached: std::sync::mpsc::Sender<()>,
@@ -865,6 +900,7 @@ impl Fabric {
                 | FaultAction::PauseWriteCommitPublication { gate, .. }
                 | FaultAction::PauseWriteCommitCarriage { gate, .. }
                 | FaultAction::PauseExactWriteCommitPublication { gate, .. }
+                | FaultAction::PauseAuthorityDelivery { gate, .. }
                 | FaultAction::PauseAuthorityReply { gate, .. }
                 | FaultAction::PauseAfterDispatch(gate)
                 | FaultAction::BreakStreamDuringDispatch(gate)
@@ -942,6 +978,7 @@ impl Fabric {
                     FaultAction::PauseWriteCommitPublication { .. }
                     | FaultAction::PauseWriteCommitCarriage { .. }
                     | FaultAction::PauseExactWriteCommitPublication { .. }
+                    | FaultAction::PauseAuthorityDelivery { .. }
                     | FaultAction::PauseAuthorityReply { .. }
                     | FaultAction::HoldHandoffProbe { .. } => false,
                     FaultAction::CaptureTransferReplyAndLoseAfterDispatch { intent_id, .. } => {

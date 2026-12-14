@@ -788,6 +788,14 @@ impl DfsPublicationExecutionOwners {
                 DfsMessageExecutionScope::ReadOnly => false,
             }
     }
+    pub(crate) fn serves_prepare(&self, digest: &crate::DfsPreparedOperationDigest) -> bool {
+        self.admission.lock().is_ok_and(|admission| {
+            admission
+                .as_ref()
+                .is_some_and(|a| a.scheduler().serves_prepare(digest))
+        })
+    }
+
     pub(crate) fn concurrent_inline_enabled(&self) -> bool {
         self.admission.lock().is_ok_and(|admission| {
             admission
@@ -2153,6 +2161,11 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                     || self.source_adoption.witness().is_some())
             {
                 self.namespace_execution.inline_write = Default::default();
+            }
+            if let crate::inline_preparation::InlineWrite::Exchanging(stored) =
+                &self.namespace_execution.inline_write
+            {
+                stored.reserve(&record.digest);
             }
             let authorization = self.authorize_metadata_shard_operation(
                 &shard,

@@ -4058,7 +4058,7 @@ pub(super) enum DaemonDfsMessageDispatchAttempt {
         Box<(
             DfsMessageCommand,
             Option<sinomo_dfs::ContentStoreQuarantinedBlob>,
-            tokio::sync::watch::Receiver<crate::inline_preparation::Progress>,
+            crate::inline_preparation::InlineWait,
         )>,
     ),
     /// An unexecuted reply owned by a shard lane's write service.
@@ -4256,7 +4256,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     readmit_owned_replies: bool,
     served: Option<&sinomo_dfs::DfsServedRequestScope>,
     try_inline_genesis: bool,
-    stored: &mut Option<Box<StoredContent>>,
+    stored: &mut Option<InlineWrite>,
 ) -> Result<DaemonDfsMessageDispatchAttempt, sinomo_dfs::DfsError> {
     // One message's execution reads the prepared body it publishes many times:
     // admission, preparation, the authority round and the commit each validate
@@ -4436,10 +4436,10 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
             Err(DaemonDfsAuthorityPreExecutionError::Failed(error)) => return Err(error),
         }
     }
-    // A handoff is only a local content operation. Serial execution, replay,
-    // and receipt publication always require normal admission on this lane.
+    // A queued claim, durable binding or exchange keeps the original
+    // request across normal execution admission. None can grant authority.
     let mut inline = if let Some(stored) = stored.take() {
-        InlineWrite::Stored(stored)
+        stored
     } else if served.is_some()
         && completed_phase.is_none()
         && prepared_write.is_none()
@@ -6763,7 +6763,7 @@ async fn handle_served_daemon_dfs_message(
                 })??;
                 command = original;
                 metadata_authority_preflight = preflight;
-                stored_content = Some(content);
+                stored_content = Some(InlineWrite::Stored(content));
                 continue;
             }
             DaemonDfsMessageDispatchAttempt::ExchangeInline(exchange) => {
@@ -6771,17 +6771,15 @@ async fn handle_served_daemon_dfs_message(
                 // The served future retains the data owner and request drive.
                 // Dropping this future cancels the transport fanout. Its
                 // durable preparation remains discoverable by recovery.
-                work.exchange.wait(served).await;
+                work.exchange.wait(Some(served)).await;
                 command = original;
-                stored_content = Some(work);
+                stored_content = Some(InlineWrite::Stored(work));
                 metadata_authority_preflight = preflight;
                 continue;
             }
             DaemonDfsMessageDispatchAttempt::WaitForContent(waiting) => {
-                let (original, blob, mut released) = *waiting;
-                // Both a conflict and an overflow waiter need a released
-                // slot. An earlier write starting its peer round is insufficient.
-                while released.changed().await.is_ok() {}
+                let (original, blob, wait) = *waiting;
+                stored_content = wait.wait().await;
                 command = original;
                 preingested_blob = blob;
                 metadata_authority_preflight = Some(
