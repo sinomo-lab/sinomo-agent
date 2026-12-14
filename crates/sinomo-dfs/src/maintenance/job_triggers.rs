@@ -324,6 +324,17 @@ pub(crate) fn request_jobs_turn_after_handoff(
     }
 }
 
+/// The latest configuration publication of the node at `root`, if one was
+/// seen.
+pub(crate) fn latest_publication(root: &Path) -> Option<Arc<DfsConfigurationSnapshot>> {
+    with_turns(|turns| {
+        turns
+            .published
+            .get(root)
+            .map(|(_, snapshot)| Arc::clone(snapshot))
+    })
+}
+
 /// `snapshot` was published on the node `local` at `root`: the turns that
 /// wait for a handoff it no longer shows pending are requested.
 pub(crate) fn membership_handoffs_published(

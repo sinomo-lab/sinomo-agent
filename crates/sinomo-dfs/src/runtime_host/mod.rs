@@ -2431,6 +2431,9 @@ pub(crate) async fn watch_dfs_primary_assignments(
             &local_node_id,
             &current,
         );
+        // A step parked on an undecided phase whose coordinator-shard or
+        // receiver record this changes runs again.
+        crate::maintenance::phase_resends::records_published(&data_root, &current);
         let unreadable =
             crate::maintenance::job_triggers::take_configuration_unreadable(&local_node_id);
         if let Ok(Some(shards)) = current.metadata_shards(&crate::sifs_file_system_id()) {

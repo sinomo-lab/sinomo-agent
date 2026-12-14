@@ -4,8 +4,10 @@
 //! cluster-aware entrypoints that open DFS services, bind transports, and run a
 //! maintenance tick against configured metadata shards.
 
+pub(crate) mod guard_waits;
 pub(crate) mod job_claims;
 pub(crate) mod job_triggers;
+pub(crate) mod phase_resends;
 mod progress;
 pub(crate) mod stage_wakes;
 pub(crate) mod storage_waits;

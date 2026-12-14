@@ -641,6 +641,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .cross_shard_namespace_locks
             .blocks(file_system_id, &normalized);
         if blocked {
+            self.report_refusing_locks(file_system_id, &normalized, false);
             #[cfg(test)]
             if let Some((root, _)) = self.native_publication_owner_for_observation() {
                 crate::native_boundary_diagnostics::record(
@@ -698,6 +699,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .cross_shard_namespace_locks
             .blocks_lookup(file_system_id, &normalized);
         if blocked {
+            self.report_refusing_locks(file_system_id, &normalized, true);
             #[cfg(test)]
             if let Some((root, _)) = self.native_publication_owner_for_observation() {
                 crate::native_boundary_diagnostics::record(
@@ -717,6 +719,28 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
         Ok(())
+    }
+
+    /// Report the locks that refuse `path` to the refusal scope of the
+    /// request that meets them (see `maintenance/guard_waits.rs`).
+    pub(crate) fn report_refusing_locks(
+        &self,
+        file_system_id: &DfsFileSystemId,
+        path: &str,
+        lookup: bool,
+    ) {
+        for (job_id, shard_id) in self
+            .cross_shard_namespace_locks
+            .blocking_jobs(file_system_id, path, lookup)
+        {
+            crate::maintenance::guard_waits::report_refusing_guard(
+                crate::maintenance::guard_waits::DfsRefusingGuard::Lock {
+                    job_id,
+                    shard_id,
+                    path: path.to_owned(),
+                },
+            );
+        }
     }
 
     pub(crate) fn ensure_object_not_in_cross_shard_flight(

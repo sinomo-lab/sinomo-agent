@@ -588,10 +588,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             participant.expected.path.clone(),
                         ));
                     }
+                    // A parent another move's guard holds refuses the
+                    // reservation as busy before any effect: the job stays
+                    // Preparing and runs again when that guard ends.
+                    let busy = matches!(&error, DfsPosixError::Dfs(DfsError::Busy { .. }));
                     // Preparing is durable proof that no child effect was
                     // issued. Unknown reservation delivery is safe to abort
                     // only through terminal withdrawals of every declaration.
-                    if action == Action::Reserve && self.remote_namespace_phase.is_none() {
+                    if action == Action::Reserve && self.remote_namespace_phase.is_none() && !busy
+                    {
                         self.begin_parent_count_abort(job, Rejection::ReservationUnavailable)?;
                     }
                     return Err(error);

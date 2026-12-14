@@ -224,6 +224,10 @@ pub(crate) struct DfsCrossShardNamespaceLockRegistry {
     /// one job must not remove a newer job's guard merely because both jobs
     /// use the same path.
     locks_by_job: Arc<Mutex<BTreeMap<String, DfsCrossShardNamespaceJobLock>>>,
+    /// The requests each lock refused that wait on another node for its end
+    /// (see `maintenance/guard_waits.rs`). Taken only while `locks_by_job`
+    /// is held, so a lock's end and a new record of it are ordered.
+    refused: Arc<Mutex<BTreeMap<String, crate::maintenance::guard_waits::DfsRefusedRequests>>>,
 }
 
 impl DfsCrossShardNamespaceLockRegistry {
@@ -251,6 +255,7 @@ impl DfsCrossShardNamespaceLockRegistry {
             .locks_by_job
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let before = current.keys().cloned().collect::<BTreeSet<_>>();
         current.retain(|_, lock| lock.shard_id.as_ref().is_some_and(|shard| kept.contains(shard)));
         current.extend(
             locks
@@ -266,6 +271,57 @@ impl DfsCrossShardNamespaceLockRegistry {
                     )
                 }),
         );
+        let ended = self.take_refused_of_ended(&current, before);
+        drop(current);
+        crate::maintenance::guard_waits::guard_ended(ended);
+    }
+
+    /// The refused requests of the locks among `before` that `current` no
+    /// longer holds. The caller holds `current`'s lock and reports them once
+    /// it has released it.
+    fn take_refused_of_ended(
+        &self,
+        current: &BTreeMap<String, DfsCrossShardNamespaceJobLock>,
+        before: BTreeSet<String>,
+    ) -> Vec<crate::maintenance::guard_waits::DfsRefusedRequest> {
+        let mut refused = self
+            .refused
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        before
+            .into_iter()
+            .filter(|job_id| !current.contains_key(job_id))
+            .inspect(|_job_id| {
+                #[cfg(test)]
+                crate::maintenance::guard_waits::note_guard_end_for_test(format!("lock:{_job_id}"));
+            })
+            .filter_map(|job_id| refused.remove(&job_id))
+            .flat_map(BTreeMap::into_values)
+            .collect()
+    }
+
+    /// Record `request`, which the lock of `job_id` refused, so that lock's
+    /// end reports it. A lock no longer held hands the request back: it has
+    /// ended, and the caller reports it now.
+    pub(crate) fn record_refused(
+        &self,
+        job_id: &str,
+        request: crate::maintenance::guard_waits::DfsRefusedRequest,
+    ) -> Result<(), crate::maintenance::guard_waits::DfsRefusedRequest> {
+        let current = self
+            .locks_by_job
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !current.contains_key(job_id) {
+            return Err(request);
+        }
+        self.refused
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(job_id.to_owned())
+            .or_default()
+            .insert(request.key(), request);
+        Ok(())
     }
 
     pub(crate) fn replace_shard_jobs<P>(
@@ -279,6 +335,7 @@ impl DfsCrossShardNamespaceLockRegistry {
             .locks_by_job
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let before = current.keys().cloned().collect::<BTreeSet<_>>();
         current.retain(|_, lock| lock.shard_id.as_ref() != Some(shard_id));
         current.extend(locks.into_iter().map(|(job_id, file_system_id, paths)| {
             (
@@ -290,6 +347,9 @@ impl DfsCrossShardNamespaceLockRegistry {
                 },
             )
         }));
+        let ended = self.take_refused_of_ended(&current, before);
+        drop(current);
+        crate::maintenance::guard_waits::guard_ended(ended);
     }
 
     pub(crate) fn upsert_job<P>(
@@ -315,10 +375,16 @@ impl DfsCrossShardNamespaceLockRegistry {
     }
 
     pub(crate) fn remove_job(&self, job_id: &str) {
-        self.locks_by_job
+        let mut current = self
+            .locks_by_job
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(job_id);
+            .unwrap_or_else(|error| error.into_inner());
+        if current.remove(job_id).is_none() {
+            return;
+        }
+        let ended = self.take_refused_of_ended(&current, BTreeSet::from([job_id.to_owned()]));
+        drop(current);
+        crate::maintenance::guard_waits::guard_ended(ended);
     }
 
     /// Apply one durable job record: a running guarded job holds its paths,
@@ -434,14 +500,37 @@ impl DfsCrossShardNamespaceLockRegistry {
         verified: Option<(&str, &DfsMetadataShardId, &str)>,
         ancestors: bool,
     ) -> bool {
+        !self
+            .blocking_with(file_system_id, path, verified, ancestors)
+            .is_empty()
+    }
+
+    /// The jobs whose locks [`Self::blocks`] finds on `path`, with the shard
+    /// of each.
+    pub(crate) fn blocking_jobs(
+        &self,
+        file_system_id: &DfsFileSystemId,
+        path: &str,
+        lookup: bool,
+    ) -> Vec<(String, Option<DfsMetadataShardId>)> {
+        self.blocking_with(file_system_id, path, None, !lookup)
+    }
+
+    fn blocking_with(
+        &self,
+        file_system_id: &DfsFileSystemId,
+        path: &str,
+        verified: Option<(&str, &DfsMetadataShardId, &str)>,
+        ancestors: bool,
+    ) -> Vec<(String, Option<DfsMetadataShardId>)> {
         self.locks_by_job
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
-            .any(|(job_id, lock)| {
+            .filter(|(job_id, lock)| {
                 lock.file_system_id == *file_system_id
                     && !verified.is_some_and(|(expected_job, shard, root)| {
-                        job_id == expected_job
+                        job_id.as_str() == expected_job
                             && lock.shard_id.as_ref() == Some(shard)
                             && lock.paths.len() == 1
                             && lock.paths[0] == root
@@ -456,6 +545,8 @@ impl DfsCrossShardNamespaceLockRegistry {
                                 ))
                     })
             })
+            .map(|(job_id, lock)| (job_id.clone(), lock.shard_id.clone()))
+            .collect()
     }
 
     #[cfg(test)]
@@ -838,6 +929,10 @@ pub struct NetworkedDfsService<T> {
     /// While a job phase is being sent: the record of the job's coordinator
     /// shard as this node holds it, which the phase's request carries.
     pub(crate) job_phase_coordinator_shard: Option<DfsMetadataShardConfig>,
+    /// The request id of the phase or read whose answer, taken by this run,
+    /// refused it as busy on another node: the run's park waits for that
+    /// node's notice (see `maintenance/phase_resends.rs`).
+    pub(crate) remote_busy_refusal: Option<String>,
     /// The job whose step claim this run's request waited for another
     /// driver to release: its re-run answers from that job's final state.
     pub(crate) awaited_namespace_job: Option<String>,

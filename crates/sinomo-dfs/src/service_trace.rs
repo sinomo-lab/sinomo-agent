@@ -113,6 +113,7 @@ pub(crate) fn dfs_network_message_trace_label(message: &DfsNetworkMessage) -> &'
             "content-root-catalog-page-response"
         }
         DfsNetworkMessage::PrimaryVerificationRequest(_) => "primary-verification-request",
+        DfsNetworkMessage::JobGuardReleased(_) => "job-guard-released",
     }
 }
 

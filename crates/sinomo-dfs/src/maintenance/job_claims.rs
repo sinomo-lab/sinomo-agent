@@ -38,9 +38,11 @@
 //! - A caller without a host waits in place; it holds no admission.
 //!
 //! A job step that another move's guard or a fence on a row it writes refuses
-//! as busy stays Running. Its owner waits here until a job on the node ends or
-//! a fence that refused a publication is dropped; either marks it due and
-//! wakes the node's maintenance.
+//! as busy stays Running. A guard of this node: its owner waits here until a
+//! job on the node ends or a fence that refused a publication is dropped;
+//! either marks it due and wakes the node's maintenance. A guard of another
+//! node: the step waits in `phase_resends.rs` for that node's notice of the
+//! guard's end, or for its re-send timer.
 //!
 //! A request that meets another request's running job at its own paths is a
 //! conflicting operation and waits here for a job on the node to end, then
@@ -345,8 +347,8 @@ pub(crate) fn wait_for_release(node: &NodeId, job_id: &str, deadline: Option<Ins
 }
 
 /// `owner`'s job step on `node` was refused as busy by another move's guard
-/// or a fence: it runs again when a job on the node ends or such a fence is
-/// dropped.
+/// or a fence of this node: it runs again when a job on the node ends or such
+/// a fence is dropped.
 pub(crate) fn rerun_on_busy_release(node: &NodeId, root: PathBuf, owner: DfsReadOwner) {
     BUSY.lock()
         .unwrap_or_else(|error| error.into_inner())

@@ -958,6 +958,7 @@ async fn run_daemon_dfs_maintenance_tick_kind_inner(
                 DaemonDfsMaintenancePreExecution::RemoteNamespacePhase(continuation, phase) => {
                     // This is the SAME normal owned phase dispatcher. The broad
                     // service, backend checkout and all admission guards ended above.
+                    let target = phase.target_records();
                     let completed =
                         super::message_host::dispatch_daemon_dfs_remote_namespace_phase(
                             &data_dir, phase, None, runtime,
@@ -996,6 +997,24 @@ async fn run_daemon_dfs_maintenance_tick_kind_inner(
                                 );
                             }
                             if continuation.awaits_another_publication(&error) {
+                                // A job's phase whose outcome is unknown is
+                                // paced: it is sent again on its re-send timer,
+                                // or on an event that can end the uncertainty
+                                // (see `maintenance/phase_resends.rs`), not on
+                                // the next admission release: one follows at
+                                // once, and a phase that keeps coming back
+                                // undecided would be sent back to back.
+                                if let owner @ crate::read_handoff::DfsReadOwner::Job(_) =
+                                    continuation.owner()
+                                {
+                                    crate::maintenance::phase_resends::park_undecided(
+                                        &data_dir.root(),
+                                        owner,
+                                        continuation.request_owner(),
+                                        target,
+                                    );
+                                    return Ok(DaemonDfsMaintenanceTickOutcome::Deferred);
+                                }
                                 // This turn holds no admission until the owner
                                 // runs again: the next release is another
                                 // publication's.
@@ -1113,6 +1132,16 @@ pub(super) struct DaemonDfsNamespaceContinuation {
 }
 
 impl DaemonDfsNamespaceContinuation {
+    /// The pending request whose job this continuation runs, if any.
+    fn request_owner(&self) -> Option<crate::read_handoff::DfsReadOwner> {
+        self.request.as_ref().map(|request| {
+            crate::read_handoff::DfsReadOwner::request(
+                &request.requester_node_id,
+                &request.request_id,
+            )
+        })
+    }
+
     fn owner(&self) -> crate::read_handoff::DfsReadOwner {
         match (&self.job, &self.request) {
             (Some(job), _) => crate::read_handoff::DfsReadOwner::Job(job.clone()),
@@ -1877,6 +1906,7 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
             // leaves every other bounded phase for the next ordinary tick,
             // rather than resetting its work budgets after each remote
             // response.
+            maintenance_service.remote_busy_refusal = None;
             let resumed = match (request, &job) {
                 (Some(request), _) => {
                     maintenance_service.pending_namespace_request_recovery = Some(request);
@@ -1917,9 +1947,7 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
             // membership handoff refused leaves them for that handoff's end,
             // and one that a move's guard or a fence refused as busy runs
             // again on the end that clears it.
-            if maintenance_kind == DaemonDfsMaintenanceKind::NamespaceJobs
-                && maintenance_service.remote_namespace_phase.is_none()
-            {
+            if maintenance_service.remote_namespace_phase.is_none() {
                 let root = data_dir.root();
                 let handoff = resumed_failures.iter().find_map(|failure| {
                     crate::maintenance::job_triggers::RefusingHandoff::in_refusal(
@@ -1927,34 +1955,54 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
                         failure,
                     )
                 });
-                if let Some(handoff) = handoff {
-                    crate::maintenance::job_triggers::remote_phase_refused_by_handoff(
-                        &root, handoff,
-                    );
-                } else {
-                    let busy = resumed_failures
+                let busy = handoff.is_none()
+                    && resumed_failures
                         .iter()
                         .any(|failure| failure.contains(crate::error::BUSY_REFUSAL));
-                    if busy
-                        && let Some(job_id) = job.as_deref()
-                        && let Ok(Some(record)) = maintenance_service.namespace_job(job_id)
-                        && record.status == crate::DfsNamespaceJobStatus::Running
-                        && crate::maintenance::storage_waits::job_storage_waits(
-                            &maintenance_service.node_id,
-                            &record,
+                // The Running job a busy refusal stopped, which no shard's
+                // activation is to resume.
+                let refused = job
+                    .as_deref()
+                    .filter(|_| busy)
+                    .and_then(|job_id| maintenance_service.namespace_job(job_id).ok().flatten())
+                    .filter(|record| {
+                        record.status == crate::DfsNamespaceJobStatus::Running
+                            && crate::maintenance::storage_waits::job_storage_waits(
+                                &maintenance_service.node_id,
+                                record,
+                            )
+                            .is_empty()
+                    });
+                // Another node's guard that refused the step reports its end
+                // to this node, whichever turn took the refusal: the step
+                // waits for that notice, and pending-request recovery leaves
+                // it to the same wait. The request's run parked it already
+                // where the step's record of the refused request lasted.
+                let parked = refused.as_ref().is_some_and(|record| {
+                    maintenance_service.park_remote_busy_refusal(&root, record)
+                        || crate::maintenance::phase_resends::parked(
+                            &root,
+                            &crate::read_handoff::DfsReadOwner::Job(record.job_id.clone()),
                         )
-                        .is_empty()
-                    {
-                        crate::maintenance::job_claims::rerun_on_busy_release(
-                            &maintenance_service.node_id,
-                            root.clone(),
-                            crate::read_handoff::DfsReadOwner::Job(job_id.to_owned()),
+                });
+                if maintenance_kind == DaemonDfsMaintenanceKind::NamespaceJobs {
+                    if let Some(handoff) = handoff {
+                        crate::maintenance::job_triggers::remote_phase_refused_by_handoff(
+                            &root, handoff,
+                        );
+                    } else {
+                        if !parked && let Some(record) = &refused {
+                            crate::maintenance::job_claims::rerun_on_busy_release(
+                                &maintenance_service.node_id,
+                                root.clone(),
+                                crate::read_handoff::DfsReadOwner::Job(record.job_id.clone()),
+                            );
+                        }
+                        crate::maintenance::job_triggers::remote_phase_ended(
+                            &root,
+                            resumed_failures.is_empty(),
                         );
                     }
-                    crate::maintenance::job_triggers::remote_phase_ended(
-                        &root,
-                        resumed_failures.is_empty(),
-                    );
                 }
             }
             return Ok(None);

@@ -822,6 +822,7 @@ fn component_factory_with_selected_layout(
                     crate::browser_service::release_browser_backends(&data_dir_for_drop);
                     crate::local_state::evict_cluster_aware_dfs_metadata_inspection_cache(&data_dir_for_drop);
                     crate::maintenance::stage_wakes::release_for_stopped_node(&data_dir_for_drop.root());
+                    crate::maintenance::guard_waits::release_for_stopped_node(&data_dir_for_drop.root());
                     crate::runtime_host::release_idle_namespace_reconciliation_work(&data_dir_for_drop, &data_owner);
                     crate::runtime_host::unregister_dfs_runtime_host(&data_dir_for_drop);
                     drop(host);

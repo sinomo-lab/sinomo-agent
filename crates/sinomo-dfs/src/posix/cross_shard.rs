@@ -1521,6 +1521,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // Consume its exact correlated receipt before attempting a new source
         // read; the original frame still owns the transfer identity.
         if let Some(outcome) = self.completed_remote_namespace_phases.remove(&phase_key) {
+            self.note_remote_job_answer(
+                &phase_key,
+                crate::maintenance::phase_resends::answer_is_busy(&outcome.result),
+            );
             let transfer_id =
                 crate::protocol::cross_shard_pin_transfer_id(frame_object, &old_path)?;
             return self
@@ -2046,6 +2050,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // A completed phase is consumed before a new command/offer is
             // needed. Its actual response was validated by the normal host.
             if let Some(outcome) = self.completed_remote_namespace_phases.remove(&phase_key) {
+                self.note_remote_job_answer(
+                    &phase_key,
+                    crate::maintenance::phase_resends::answer_is_busy(&outcome.result),
+                );
                 return self.finish_completed_source_adoption_phase(
                     moved,
                     source_path,
@@ -2525,6 +2533,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             if !matches!(operation, DfsNamespaceOperation::AdoptObjectAtPath { .. })
                 && let Some(outcome) = self.completed_remote_namespace_phases.remove(&request)
             {
+                self.note_remote_job_answer(
+                    &request,
+                    crate::maintenance::phase_resends::answer_is_busy(&outcome.result),
+                );
                 if let crate::DfsNamespaceResult::Rejected {
                     reason,
                     posix_error,
@@ -2552,6 +2564,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let (command, pending) = self
                 .prepare_routed_namespace_request(&request, fs, &primary, operation, false, false)
                 .map_err(DfsPosixError::from)?;
+            // A refusal of this phase waits for the receiver's notice, which
+            // names it (see `maintenance/phase_resends.rs`).
+            let step = crate::read_handoff::DfsReadOwner::Job(job.job_id.clone());
+            crate::maintenance::phase_resends::sent(
+                owners.data_root(),
+                &request,
+                step.clone(),
+                step,
+                &primary,
+            );
             // The captured native job is real durable pending custody even
             // when this invocation resumed it rather than creating it.
             self.namespace_execution.record_job();
@@ -2984,6 +3006,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
             }
             if !original_producer {
+                crate::maintenance::guard_waits::report_refusing_guard(
+                    crate::maintenance::guard_waits::DfsRefusingGuard::Lock {
+                        job_id,
+                        shard_id: None,
+                        path: target_path.clone(),
+                    },
+                );
                 return Err(DfsPosixError::Dfs(DfsError::Busy { path: target_path }));
             }
         }
@@ -3308,6 +3337,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         posix_error.clone(),
                     );
                     self.completed_remote_namespace_phases.remove(&phase);
+                    self.note_remote_job_answer(
+                        &phase,
+                        matches!(&error, DfsPosixError::Dfs(DfsError::Busy { .. })),
+                    );
                     let structured = matches!(
                         &error,
                         DfsPosixError::NotFound { .. }
@@ -4059,17 +4092,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<bool> {
         let _namespace_plan = self.namespace_execution.begin_planning();
         let path = normalize_posix_path(&object.path)?;
-        // A destination another cross-shard move holds is a collision: the
-        // adopting move is refused with a typed conflict and rejects cleanly
-        // before any effect, rather than waiting on the other move.
+        // A destination another cross-shard move holds waits for that move:
+        // the adoption is refused as busy before any effect, and its job
+        // sends it again when the other move's lock ends. What that move
+        // left at the destination then decides the adoption, as POSIX
+        // decides a rename that follows another.
         if self
             .cross_shard_namespace_locks
             .blocks(&object.file_system_id, &path)
         {
-            return Err(DfsPosixError::Conflict {
-                path: path.clone(),
-                reason: "the destination is held by another cross-shard move".into(),
-            });
+            self.report_refusing_locks(&object.file_system_id, &path, false);
+            return Err(DfsPosixError::Dfs(DfsError::Busy { path }));
         }
         self.admit_directory_move_adoption(&object.file_system_id, &path)?;
         let mut destination_reservation = None;

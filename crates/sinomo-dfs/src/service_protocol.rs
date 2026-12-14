@@ -323,6 +323,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             DfsNetworkMessage::PrimaryVerificationRequest(request) => {
                 self.handle_primary_verification_request(&source_node_id, &request);
             }
+            DfsNetworkMessage::JobGuardReleased(notice) => {
+                self.hear_job_guard_released(&source_node_id, &notice);
+            }
             DfsNetworkMessage::CommitVersionResponse(_)
             | DfsNetworkMessage::WriteRequest(_)
             | DfsNetworkMessage::WriteResponse(_) => {}

@@ -73,6 +73,7 @@ impl<T: DfsTransportIdentity> NetworkedDfsService<T> {
             pending_namespace_job_continuation: None,
             completed_remote_namespace_phases: BTreeMap::new(),
             job_phase_coordinator_shard: None,
+            remote_busy_refusal: None,
             awaited_namespace_job: None,
             namespace_job_step_parked: false,
             answered_remote_reads: BTreeMap::new(),

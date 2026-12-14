@@ -211,6 +211,7 @@ fn dfs_message_route_for_network_message(message: &DfsNetworkMessage) -> &'stati
             DFS_DATA_CONTENT_ROOT_CATALOG_PAGE_RESPONSE_ROUTE
         }
         DfsNetworkMessage::PrimaryVerificationRequest(_) => DFS_DATA_READ_ROUTE,
+        DfsNetworkMessage::JobGuardReleased(_) => DFS_DATA_NAMESPACE_ROUTE,
     }
 }
 
@@ -314,7 +315,8 @@ fn dfs_network_message_execution_scope(message: &DfsNetworkMessage) -> DfsMessag
         | DfsNetworkMessage::BulkReadRequest(_)
         | DfsNetworkMessage::StableWriteReconciliationRequest(_)
         | DfsNetworkMessage::ContentRootCatalogPageRequest(_)
-        | DfsNetworkMessage::PrimaryVerificationRequest(_) => DfsMessageExecutionScope::ReadOnly,
+        | DfsNetworkMessage::PrimaryVerificationRequest(_)
+        | DfsNetworkMessage::JobGuardReleased(_) => DfsMessageExecutionScope::ReadOnly,
         DfsNetworkMessage::StableNamespaceReconciliationRequest(request) => {
             authority_shard_execution_scope(
                 Some(&request.dispatch_authority_shard),
@@ -448,6 +450,7 @@ fn dfs_network_message_is_read_only_request(message: &DfsNetworkMessage) -> bool
             | DfsNetworkMessage::BulkReadRequest(_)
             | DfsNetworkMessage::ContentRootCatalogPageRequest(_)
             | DfsNetworkMessage::PrimaryVerificationRequest(_)
+            | DfsNetworkMessage::JobGuardReleased(_)
             | DfsNetworkMessage::StableWriteReconciliationRequest(_)
             | DfsNetworkMessage::StableNamespaceReconciliationRequest(_)
             | DfsNetworkMessage::NamespaceRequest(DfsNamespaceCommand {
@@ -474,6 +477,7 @@ pub(crate) fn dfs_network_message_response_retry_safe(message: &DfsNetworkMessag
             | DfsNetworkMessage::RepairReplica(_)
             | DfsNetworkMessage::ContentRootCatalogPageRequest(_)
             | DfsNetworkMessage::PrimaryVerificationRequest(_)
+            | DfsNetworkMessage::JobGuardReleased(_)
     ) || matches!(
         message,
         DfsNetworkMessage::NamespaceRequest(command)

@@ -335,15 +335,25 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let covering =
             backend.directory_move_destination_reservations(shard_id, file_system_id, path)?;
-        if covering
+        let refusing = covering
             .iter()
-            .any(|reservation| !admission.admits(reservation))
-        {
-            return Err(DfsError::Busy {
-                path: path.to_owned(),
-            });
+            .filter(|reservation| !admission.admits(reservation))
+            .collect::<Vec<_>>();
+        if refusing.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        for reservation in refusing {
+            crate::maintenance::guard_waits::report_refusing_guard(
+                crate::maintenance::guard_waits::DfsRefusingGuard::Reservation {
+                    job_id: reservation.job_id.clone(),
+                    shard_id: shard_id.clone(),
+                    path: path.to_owned(),
+                },
+            );
+        }
+        Err(DfsError::Busy {
+            path: path.to_owned(),
+        })
     }
 
     /// Complete the exact Running reservation on this node, the primary of
@@ -376,7 +386,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let released = current
             .released_directory_move_destination_reservation(time::OffsetDateTime::now_utc());
         let _release = self.namespace_execution.begin_independent_planning();
-        self.persist_namespace_job(&released).map_err(dfs_error)
+        self.persist_namespace_job(&released).map_err(dfs_error)?;
+        // The requests the reservation refused that wait on other nodes run
+        // again on this release.
+        crate::maintenance::guard_waits::reservation_ended(&self.node_id, &released.job_id);
+        Ok(())
     }
 
     /// The reservation a root adoption installs with the moved root, when

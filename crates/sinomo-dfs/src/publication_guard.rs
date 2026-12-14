@@ -116,6 +116,9 @@ struct FencedSourceRows {
     /// Whether the fence refused a publication: its drop then wakes the job
     /// steps refused as busy.
     refused: bool,
+    /// The requests of other nodes it refused that wait for its drop (see
+    /// `maintenance/guard_waits.rs`).
+    awaited: crate::maintenance::guard_waits::DfsRefusedRequests,
 }
 static FAMILY_FENCES: OnceLock<Mutex<std::collections::BTreeMap<u64, FencedSourceRows>>> =
     OnceLock::new();
@@ -152,6 +155,7 @@ impl DfsSourceFamilyFence {
             path: Some(crate::namespace::metadata_path(path)),
             job_id: None,
             refused: false,
+            awaited: Default::default(),
         })
     }
     /// Fence the job row `job_id`.
@@ -162,21 +166,52 @@ impl DfsSourceFamilyFence {
             path: None,
             job_id: Some(job_id.to_string()),
             refused: false,
+            awaited: Default::default(),
         })
+    }
+}
+#[cfg(test)]
+impl DfsSourceFamilyFence {
+    pub(crate) fn fence_id(&self) -> u64 {
+        self.id
     }
 }
 impl Drop for DfsSourceFamilyFence {
     fn drop(&mut self) {
-        let refused = FAMILY_FENCES.get().and_then(|fences| {
+        #[cfg(test)]
+        crate::maintenance::guard_waits::note_guard_end_for_test(format!("fence:{}", self.id));
+        let Some(rows) = FAMILY_FENCES.get().and_then(|fences| {
             fences
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .remove(&self.id)
-                .map(|rows| rows.refused)
-        });
-        if refused == Some(true) {
+        }) else {
+            return;
+        };
+        if rows.refused {
             crate::maintenance::job_claims::note_refusing_fence_dropped();
         }
+        crate::maintenance::guard_waits::guard_ended(rows.awaited.into_values());
+    }
+}
+
+/// Record `request`, which the fence `fence` refused, so the fence's drop
+/// reports it. A fence already dropped hands the request back: the caller
+/// reports it now.
+pub(crate) fn record_refused_by_fence(
+    fence: u64,
+    request: crate::maintenance::guard_waits::DfsRefusedRequest,
+) -> std::result::Result<(), crate::maintenance::guard_waits::DfsRefusedRequest> {
+    let Some(fences) = FAMILY_FENCES.get() else {
+        return Err(request);
+    };
+    let mut fences = fences.lock().unwrap_or_else(|error| error.into_inner());
+    match fences.get_mut(&fence) {
+        Some(rows) => {
+            rows.awaited.insert(request.key(), request);
+            Ok(())
+        }
+        None => Err(request),
     }
 }
 
@@ -206,8 +241,8 @@ pub(crate) fn fenced_source_rows_refusal(
     let fences = FAMILY_FENCES.get()?;
     let mut fences = fences.lock().unwrap_or_else(|error| error.into_inner());
     let fenced = fences
-        .values_mut()
-        .filter(|rows| &rows.scope == scope)
+        .iter_mut()
+        .filter(|(_, rows)| &rows.scope == scope)
         .collect::<Vec<_>>();
     if fenced.is_empty() {
         return None;
@@ -256,7 +291,7 @@ pub(crate) fn fenced_source_rows_refusal(
             _ => None,
         })
         .collect::<BTreeSet<_>>();
-    fenced.into_iter().find_map(|rows| {
+    fenced.into_iter().find_map(|(fence, rows)| {
         let object = rows
             .object_id
             .as_ref()
@@ -270,13 +305,20 @@ pub(crate) fn fenced_source_rows_refusal(
             return None;
         }
         rows.refused = true;
-        Some(MetadataBackendError::SourceFamilyFenced {
-            path: rows
-                .path
-                .clone()
-                .or_else(|| rows.job_id.clone())
-                .unwrap_or_default(),
-        })
+        let path = rows
+            .path
+            .clone()
+            .or_else(|| rows.job_id.clone())
+            .unwrap_or_default();
+        crate::maintenance::guard_waits::report_refusing_guard(
+            crate::maintenance::guard_waits::DfsRefusingGuard::Fence {
+                fence: *fence,
+                shard_id: rows.scope.shard_id.clone(),
+                job_id: rows.job_id.clone(),
+                path: path.clone(),
+            },
+        );
+        Some(MetadataBackendError::SourceFamilyFenced { path })
     })
 }
 

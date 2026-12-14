@@ -373,13 +373,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     // A job that waits for its handed-off read runs again when
                     // the answer, or the event its parked read waits for, comes.
                     // A job parked on a shard's storage runs again when that
-                    // storage activates, whose event drops the park.
+                    // storage activates, whose event drops the park. A job
+                    // whose request another node refused as busy, or whose
+                    // phase decided nothing, runs again on that node's notice
+                    // or its re-send timer (see `maintenance/phase_resends.rs`).
                     if report.resumed_job_count >= max_jobs
                         || reads.as_deref().is_some_and(|root| {
-                            crate::read_handoff::waiting(
-                                root,
-                                &crate::read_handoff::DfsReadOwner::Job(job.job_id.clone()),
-                            )
+                            let owner =
+                                crate::read_handoff::DfsReadOwner::Job(job.job_id.clone());
+                            crate::read_handoff::waiting(root, &owner)
+                                || crate::maintenance::phase_resends::parked(root, &owner)
                         })
                         || !crate::maintenance::storage_waits::job_storage_waits(
                             &self.node_id,
@@ -471,6 +474,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<()> {
         report.resumed_job_count = report.resumed_job_count.saturating_add(1);
         self.read_handoff.rerun = false;
+        self.remote_busy_refusal = None;
+        if let Some(root) = reads {
+            // Whatever the job's step was parked on, it runs now.
+            crate::maintenance::phase_resends::running(
+                root,
+                &crate::read_handoff::DfsReadOwner::Job(job.job_id.clone()),
+            );
+        }
         let outcome = match reads {
             Some(root) => {
                 let owner = crate::read_handoff::DfsReadOwner::Job(job.job_id.clone());
@@ -584,15 +595,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     }
                     // A step another move's guard or a fence refused as busy,
                     // and that does not wait for a shard's activation, runs
-                    // again on the end that clears it.
+                    // again on the end that clears it: a guard of another
+                    // node reports its end to this node, and one of this
+                    // node ends here. Another node's refusal counts however
+                    // the step's error carries it.
                     if !cancelled
-                        && matches!(&error, DfsPosixError::Dfs(DfsError::Busy { .. }))
+                        && (matches!(&error, DfsPosixError::Dfs(DfsError::Busy { .. }))
+                            || self.remote_busy_refusal.is_some())
                         && crate::maintenance::storage_waits::job_storage_waits(
                             &self.node_id,
                             &latest,
                         )
                         .is_empty()
                         && let Some(root) = reads
+                        && !self.park_remote_busy_refusal(root, &latest)
                     {
                         crate::maintenance::job_claims::rerun_on_busy_release(
                             &self.node_id,
@@ -966,6 +982,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .map_err(DfsPosixError::from)?;
         }
         if ended {
+            // Its requests' records on this node end with it.
+            if let Some(owners) = self.publication_execution.current() {
+                crate::maintenance::phase_resends::job_ended(owners.data_root(), &job.job_id);
+            }
             // A conversion of a shard the job touched may wait on it.
             self.note_namespace_job_ended(job);
             // So may a job step another job's move refused as busy.

@@ -1822,10 +1822,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             );
             // A request that waits for its handed-off read runs again when
             // the answer, or the event its parked read waits for, comes.
-            if reads
-                .as_deref()
-                .is_some_and(|root| crate::read_handoff::waiting(root, &owner))
-            {
+            // A request whose job's step another node refused as busy, or
+            // whose phase decided nothing, runs again on that step's events
+            // (see `maintenance/phase_resends.rs`), as the jobs pass leaves it;
+            // one with an answer to take, or a phase's result, runs now.
+            let due_now = resumed_request.is_some()
+                || due.contains(&(
+                    request.requester_node_id.clone(),
+                    request.request_id.clone(),
+                ));
+            if reads.as_deref().is_some_and(|root| {
+                crate::read_handoff::waiting(root, &owner)
+                    || (!due_now
+                        && crate::maintenance::phase_resends::request_parked(root, &owner))
+            }) {
                 continue;
             }
             // A request whose job is parked on a shard's storage runs again
@@ -1860,8 +1870,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let requester_node_id = request.requester_node_id.clone();
             let host_reruns = self.read_handoff.host_reruns;
             self.read_handoff.host_reruns |= reads.is_some();
+            self.remote_busy_refusal = None;
             let (attempt, handed_off) = match reads.as_deref() {
-                Some(root) => self.run_with_handed_off_reads(root, owner, |service| {
+                Some(root) => self.run_with_handed_off_reads(root, owner.clone(), |service| {
                     service.handle_namespace_request_internal(
                         requester_node_id,
                         command,
@@ -1937,6 +1948,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     ),
                 );
                 continue;
+            }
+            // The request's job step that another node refused as busy, a
+            // read or a phase, waits for that node's notice or its re-send
+            // timer, as the jobs pass leaves it (see
+            // `maintenance/phase_resends.rs`).
+            if let Some(root) = reads.as_deref() {
+                self.park_request_busy_refusal(root, &owner);
             }
 
             let detail = match attempt {
@@ -2763,6 +2781,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let mut authority_redirect: Option<NodeId> = None;
         let mut durable_replay = false;
         let mut posix_coordination_result = None;
+        // The guards that refuse this request report themselves here; a job
+        // step's request refused as busy is recorded on them below.
+        let refusal_scope = crate::maintenance::guard_waits::DfsGuardRefusalScope::enter();
         let result = if let Err(error) = validate_namespace_operation_id(&command.request_id) {
             DfsNamespaceResult::Rejected {
                 reason: error.to_string(),
@@ -3571,6 +3592,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
             }
         };
+        let refusing_guards = refusal_scope.finish();
+        if !recovering
+            && !refusing_guards.is_empty()
+            && matches!(
+                &result,
+                DfsNamespaceResult::Rejected {
+                    posix_error: Some(crate::DfsNamespacePosixError::Busy { .. }),
+                    ..
+                }
+            )
+            && crate::maintenance::guard_waits::refusal_is_awaited(&command.operation)
+        {
+            self.record_busy_refusal(&requester_node_id, &command, refusing_guards);
+        }
         // A crash may follow durable pin publication but precede the local
         // repair queue handoff. Replaying its receipt re-emits only work whose
         // current root and authority remain valid; it never recreates a pin.
@@ -4885,6 +4920,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
         let request = answer.command.request_id.clone();
+        self.note_remote_job_answer(
+            &request,
+            crate::maintenance::phase_resends::answer_is_busy(&answer.response.result),
+        );
         self.pending_routed_namespace_ops
             .insert(request.clone(), answer.pending);
         let handled = self.handle_namespace_response(answer.target, answer.response);

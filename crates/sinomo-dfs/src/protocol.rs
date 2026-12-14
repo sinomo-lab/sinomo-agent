@@ -163,6 +163,67 @@ pub enum DfsStableNamespaceOperationReconciliation {
     },
 }
 
+/// The kind of guard that refused a namespace job's step as busy on the
+/// primary that answered it.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(rename_all = "kebab-case")]
+pub enum DfsJobGuardKind {
+    /// A Running cross-shard job row that primary holds, whose paths no other
+    /// work may change while the job moves them.
+    MoveLock,
+    /// A directory move's destination reservation row on that primary's
+    /// shard.
+    DestinationReservation,
+    /// The rows another move's source custody fences on that primary's shard
+    /// while its adoption waits on another node.
+    SourceRowsFence,
+}
+
+/// The guard that refused a namespace job's step: its kind, the shard that
+/// holds it, the job it belongs to where it names one, and the path the
+/// refusal named.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(deny_unknown_fields)]
+pub struct DfsJobGuard {
+    pub kind: DfsJobGuardKind,
+    #[serde(deserialize_with = "required_optional")]
+    pub shard_id: Option<String>,
+    #[serde(deserialize_with = "required_optional")]
+    pub job_id: Option<String>,
+    pub path: String,
+}
+
+/// `dfs.namespace.job.guard_released`: the guard that refused a namespace
+/// job's phase or read as busy has ended. The primary that refused it sends
+/// this to the node that sent the refused request, once, when the guard
+/// ends; a guard that had already ended when the refusal was recorded is
+/// reported at once. It names the refused request, so the sender wakes only
+/// the step that waits on that refusal; any other notice is dropped. It
+/// carries no authority and has no reply: the woken step sends its request
+/// again and the receiver decides it anew. A lost notice leaves the step to
+/// its re-send timer.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DfsJobGuardReleased {
+    pub file_system_id: DfsFileSystemId,
+    /// The refused request: a job phase's id, or a job step read's request
+    /// id.
+    pub request_id: String,
+    /// The job the refused phase names, where it names one.
+    #[serde(deserialize_with = "required_optional")]
+    pub job_id: Option<String>,
+    /// The job's coordinator shard as the refused phase was stamped with it;
+    /// `None` for a read.
+    #[serde(deserialize_with = "required_optional")]
+    pub coordinator_shard: Option<DfsMetadataShardConfig>,
+    /// The guard that refused the request and has ended.
+    pub guard: DfsJobGuard,
+    /// The sender's own record of the shard that held the guard, when it
+    /// holds one.
+    #[serde(deserialize_with = "required_optional")]
+    pub guard_shard: Option<DfsMetadataShardConfig>,
+}
+
 /// A requester's hint to its own node: a request of its could not be
 /// delivered to the primary of this shard record. The node's takeover
 /// candidate role treats it as its own hint and asks the network to verify
@@ -2120,6 +2181,9 @@ pub enum DfsNetworkMessage {
     /// `dfs.metadata.primary.verification_requested`, from a requester to
     /// its own node.
     PrimaryVerificationRequest(DfsPrimaryVerificationRequest),
+    /// `dfs.namespace.job.guard_released`, from the primary that refused a
+    /// namespace job's step as busy to the node that sent it.
+    JobGuardReleased(DfsJobGuardReleased),
     // The removed original-repair custody messages had the production
     // ordinals after this one; a frame naming one fails to decode.
 }

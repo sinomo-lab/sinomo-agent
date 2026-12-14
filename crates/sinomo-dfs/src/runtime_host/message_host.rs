@@ -5725,6 +5725,34 @@ async fn handle_served_daemon_dfs_message(
             outbound_messages: Vec::new(),
         }));
     }
+    // A primary reports that the guard that refused one of this node's job
+    // requests as busy ended. The step waiting on that refusal becomes due;
+    // the notice takes no admission and reads nothing durable.
+    if attachment.is_none()
+        && let sinomo_dfs::DfsNetworkMessage::JobGuardReleased(notice) =
+            &command.routed_message.message
+    {
+        let local =
+            sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(&cluster_paths)?;
+        if command.routed_message.target_node_id != local.local_node_id {
+            return Err(DaemonError::Network {
+                address: "DFS message".into(),
+                detail: "DFS notice target differs from the actual local identity".into(),
+            });
+        }
+        let root = data_dir.root();
+        if let Some(owner) = crate::maintenance::phase_resends::hear_guard_released(
+            &root,
+            &command.routed_message.source_node_id,
+            &notice.request_id,
+        ) {
+            crate::maintenance::phase_resends::wake_owner(&root, &owner);
+        }
+        return Ok(DfsDataPlaneResponse::value(crate::DfsMessageResponse {
+            request_id: command.request_id,
+            outbound_messages: Vec::new(),
+        }));
+    }
     let peer_snapshot_started = Instant::now();
     // Only the requester's budget bounds the authority reads before
     // admission. Without one they wait for the projection's own event.

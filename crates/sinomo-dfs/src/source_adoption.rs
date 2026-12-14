@@ -485,6 +485,71 @@ impl DfsSourceAdoptionActor {
         }
         Ok(reply.job)
     }
+    /// Send `notice` to `target`: a guard of this node that refused one of
+    /// its job's requests ended (see `maintenance/guard_waits.rs`). It is
+    /// sent once and ends at its answer or the network's verdict; a lost one
+    /// leaves the refused step to its re-send timer.
+    pub(crate) fn send_job_guard_released(
+        self: &Arc<Self>,
+        target: &NodeId,
+        mut notice: crate::DfsJobGuardReleased,
+    ) {
+        if *self.shutdown.borrow() || self.shutdown.has_changed().is_err() {
+            return;
+        }
+        // This node's own record of the shard that held the guard, as its
+        // provenance.
+        notice.guard_shard = notice.guard.shard_id.as_ref().and_then(|shard_id| {
+            self.authority
+                .configuration_snapshot()
+                .metadata_shards(&notice.file_system_id)
+                .ok()
+                .flatten()?
+                .into_iter()
+                .find(|shard| &shard.shard_id == shard_id)
+        });
+        tracing::debug!(target: "sinomo.dfs", event = "dfs.namespace.job.guard_released",
+            node = %self.node, requester = %target, request = %notice.request_id,
+            job = ?notice.job_id, guard = ?notice.guard.kind, guard_job = ?notice.guard.job_id,
+            path = %notice.guard.path, "a guard that refused a job step ended");
+        let frame = self
+            .next_frame
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let message = crate::build_dfs_routed_message(
+            &self.node,
+            target,
+            frame,
+            frame,
+            crate::DfsNetworkMessage::JobGuardReleased(notice),
+        );
+        let call = match crate::dfs_routed_call_rpc_call(crate::DfsRoutedCall {
+            message,
+            attachment: None,
+        }) {
+            Ok((_, call)) => call,
+            Err(error) => {
+                tracing::debug!(target: "sinomo.dfs", %error, "guard release notice not encoded");
+                return;
+            }
+        };
+        let options = sinomo_core::network::ClusterObjectRpcOptions::default()
+            .with_destination_process_affinity(
+                sinomo_core::network::DestinationProcessAffinity::MainDaemon,
+            );
+        let transport = self.transport.clone();
+        let target = target.clone();
+        let send = self.runtime.spawn(async move {
+            if let Err(error) = transport.call_async(&target, call, options, true).await {
+                tracing::debug!(target: "sinomo.dfs", %error, requester = %target,
+                    "guard release notice not delivered; the refused step's timer sends it again");
+            }
+        });
+        let data_dir = sinomo_core::local::SinomoDataDir::new(&self.data_root);
+        if let Ok(Some(host)) = crate::runtime_host::registered_dfs_runtime_host(&data_dir) {
+            host.own_task(send);
+        }
+    }
+
     pub(crate) fn wake_reconciliation(self: &Arc<Self>) {
         if !self.has_pending_custody().unwrap_or(true)
             || self
@@ -2008,6 +2073,25 @@ impl RemoteNamespacePhase {
                 None => Ok(()),
             },
         }
+    }
+    /// The node an owned target phase goes to, with the coordinator-shard and
+    /// receiver records it is sent under; `None` for any other phase.
+    pub(crate) fn target_records(
+        &self,
+    ) -> Option<(NodeId, Vec<crate::DfsMetadataShardConfig>)> {
+        let Self::PublishTarget(phase) = self else {
+            return None;
+        };
+        Some((
+            phase.pending.primary_node_id.clone(),
+            phase
+                .command
+                .coordinator_shard
+                .iter()
+                .chain(phase.command.authority_shards.iter())
+                .cloned()
+                .collect(),
+        ))
     }
     /// Runs after the normal host releases its mutation/service lane. The
     /// actor registry continues to own the actual physical source fences.

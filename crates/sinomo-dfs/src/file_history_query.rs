@@ -1033,6 +1033,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         true,
                     );
                 }
+                // The refusing locks report themselves to the request that
+                // met them (see `maintenance/guard_waits.rs`).
+                for (job_id, shard_id) in self.cross_shard_namespace_locks.blocking_jobs(
+                    file_system_id,
+                    &path_key,
+                    path_stat,
+                ) {
+                    crate::maintenance::guard_waits::report_refusing_guard(
+                        crate::maintenance::guard_waits::DfsRefusingGuard::Lock {
+                            job_id,
+                            shard_id,
+                            path: path_key.clone(),
+                        },
+                    );
+                }
                 return Err(DfsError::Busy {
                     path: path.to_owned(),
                 });
@@ -1718,6 +1733,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let response = if let Some(key) = lanes_released_read {
                 match self.answered_remote_reads.get(&key).cloned() {
                     Some(Ok(answer)) if answer.target == expected.primary_node_id => {
+                        // A job step's read refused as busy waits for the
+                        // primary's notice (see `maintenance/phase_resends.rs`).
+                        self.note_remote_job_answer(
+                            &answer.command.request_id,
+                            crate::maintenance::phase_resends::answer_is_busy(
+                                &answer.response.result,
+                            ),
+                        );
                         answer.response
                     }
                     Some(Ok(_)) => {
