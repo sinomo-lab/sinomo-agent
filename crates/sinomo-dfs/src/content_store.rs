@@ -2344,6 +2344,9 @@ impl LocalContentStore {
     }
 
     fn open_current_blob_stream(&self, hash: &str) -> Result<BlobReader> {
+        if let Some(reader) = self.read_during_inline_append(hash)? {
+            return Ok(reader);
+        }
         let owner = self.content_mutation_guard()?;
         #[cfg(test)]
         self.blob_stream_open_count.fetch_add(1, Ordering::Relaxed);
@@ -4317,10 +4320,10 @@ impl LocalContentStore {
         bytes: &[u8],
     ) -> Result<ContentManifest> {
         self.prepare_version_if_missing(object_id, version)?;
-        let _owner = self.content_mutation_guard()?;
         if let Some(manifest) = self.try_write_inline_binding(object_id, version, bytes)? {
             return Ok(manifest);
         }
+        let _owner = self.content_mutation_guard()?;
         let manifest = ContentManifest {
             object_id: object_id.into(),
             version: version.into(),

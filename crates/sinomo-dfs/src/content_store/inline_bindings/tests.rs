@@ -692,3 +692,99 @@ fn inline_readers_serve_only_the_bytes_verified_at_open() {
     assert!(snapshot.open_range(hash, 0, 1).is_err());
     assert!(store.open_blob_range_stream(hash, 0, 1).is_err());
 }
+
+#[test]
+fn independent_inline_bindings_share_a_sync_and_preserve_each_outcome() {
+    use std::sync::mpsc;
+    let (_root, _owner, store) = active_store("dfs-binding-group");
+    let (_other_root, _other_owner, other) = active_store("dfs-binding-independent");
+    let before = store
+        .put_owner_write_content("bound", "v1", b"before")
+        .unwrap();
+    let (started, paused) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let (queued, seen) = mpsc::channel();
+    let (flushed, flushes) = mpsc::channel();
+    let timeout = Duration::from_secs(10);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            binding_writer::BEFORE_SYNC.with(|slot| {
+                slot.replace(Some(Box::new(move |n| {
+                    started.send(n).unwrap();
+                    wait.recv_timeout(timeout).expect("release physical write");
+                })))
+            });
+            store.put_owner_write_content("a", "v1", b"first")
+        });
+        assert_eq!(paused.recv_timeout(timeout).unwrap(), 1);
+        // The previous view and another stream progress without the first
+        // sync. A different process still cannot publish, collect or move
+        // the same active stream.
+        let root = fs::File::open(store.root.join(INLINE_OWNER_LOCK)).unwrap();
+        FileExt::try_lock_shared(&root).unwrap();
+        FileExt::unlock(&root).unwrap();
+        assert!(FileExt::try_lock_exclusive(&root).is_err());
+        let reservation = fs::File::open(store.content_reservation_lock_path()).unwrap();
+        FileExt::try_lock_shared(&reservation).unwrap();
+        FileExt::unlock(&reservation).unwrap();
+        let append =
+            fs::File::open(store.root.join(INLINE_BINDING_DIR).join("append.lock")).unwrap();
+        assert!(FileExt::try_lock_exclusive(&append).is_err());
+        assert!(store.inline_store.owner.state.try_lock().is_ok());
+        assert_eq!(store.read_blob(&before.content_hash).unwrap(), b"before");
+        other
+            .put_owner_write_content("other", "v1", b"separate")
+            .unwrap();
+        let later =
+            [("b", &b"second"[..]), ("bound", b"wrong"), ("c", b"third")].map(|(id, bytes)| {
+                let queued = queued.clone();
+                let flushed = flushed.clone();
+                let store = store.clone();
+                let writer = scope.spawn(move || {
+                    binding_writer::QUEUED.with(|slot| {
+                        slot.replace(Some(Box::new(move || queued.send(()).unwrap())))
+                    });
+                    binding_writer::BEFORE_SYNC.with(|slot| {
+                        slot.replace(Some(Box::new(move |n| flushed.send(n).unwrap())))
+                    });
+                    store.put_object_version_with_expected_hash(
+                        id,
+                        "v1",
+                        &content_hash(bytes),
+                        bytes,
+                    )
+                });
+                seen.recv_timeout(timeout)
+                    .expect("ready during the preceding sync");
+                writer
+            });
+        resume.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        let [b, conflict, c] = later.map(|thread| thread.join().unwrap());
+        assert!(matches!(
+            conflict,
+            Err(ContentStoreError::VersionHashConflict { .. })
+        ));
+        assert_eq!(b.unwrap().content_hash, content_hash(b"second"));
+        assert_eq!(c.unwrap().content_hash, content_hash(b"third"));
+        assert_eq!(flushes.try_iter().collect::<Vec<_>>(), vec![2]);
+    });
+    drop(store);
+    let reopened = LocalContentStore::new(_root.path().join("dfs/content")).unwrap();
+    assert_eq!(
+        reopened
+            .content_reservation_roots()
+            .unwrap()
+            .reservation_count,
+        4
+    );
+    for (object, bytes) in [
+        ("bound", &b"before"[..]),
+        ("a", b"first"),
+        ("b", b"second"),
+        ("c", b"third"),
+    ] {
+        assert_eq!(reopened.read_object_version(object, "v1").unwrap().1, bytes);
+    }
+    assert!(reopened.scrub().unwrap().is_healthy());
+}
