@@ -6,6 +6,7 @@ mod checkpoint_cache;
 mod owned_namespace_plan;
 mod quiet_open;
 mod local_cursor;
+pub(crate) use local_cursor::ConcurrentWriteCuts;
 mod commit_outcome;
 use super::*;
 use crate::DfsControlPlaneStore;

@@ -308,7 +308,13 @@ impl ReadyOverwrite {
 /// append even if the connection drops after the writer accepts the work.
 pub(crate) struct Successor {
     pub(crate) ready: Arc<ReadyOverwrite>,
-    _claim: Arc<Claim>,
+    claim: Arc<Claim>,
+}
+
+impl Successor {
+    pub(crate) fn reserved(&self, digest: &crate::DfsPreparedOperationDigest) {
+        self.claim.prepare.get_or_init(|| digest.clone());
+    }
 }
 
 #[derive(Debug)]
@@ -557,8 +563,10 @@ impl InlineWrite {
         &self,
         payload: &crate::DfsPreparedOperationPayload,
     ) -> Option<Successor> {
-        let Self::Publishing(current) = self else {
-            return None;
+        let current = match self {
+            Self::Publishing(current) => current,
+            Self::Exchanging(stored) => &stored.claim,
+            _ => return None,
         };
         let completion = payload.completed_request_completion.as_ref()?;
         if current.requester != completion.requester_node_id || current.id != completion.request_id
@@ -569,16 +577,14 @@ impl InlineWrite {
         let claims = current._scheduler.preparations.0.try_lock().ok()?;
         let claim = claims.iter().filter_map(Weak::upgrade).find(|next| {
             next.lane == current.lane
+                && next.prepare.get().is_none()
                 && next
                     .predecessor
                     .as_ref()
                     .is_some_and(|prior| prior.same_channel(&signal))
         })?;
         let ready = claim.ready.get()?.upgrade()?;
-        ready.active().then_some(Successor {
-            ready,
-            _claim: claim,
-        })
+        ready.active().then_some(Successor { ready, claim })
     }
 
     pub(crate) fn stored_plan(

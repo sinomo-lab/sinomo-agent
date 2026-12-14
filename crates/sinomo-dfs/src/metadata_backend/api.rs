@@ -215,7 +215,15 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         payload: crate::metadata_records::DfsPreparedOperationPayload,
         source: Option<&crate::source_adoption::DfsSourceAdoptionWitness>,
     ) -> Result<crate::metadata_records::DfsPreparedOperationDigest> {
-        self.prepare_operation_owned(payload, source)
+        self.prepare_operation_owned(payload, source, None)
+    }
+
+    fn prepare_with_inline_successor(
+        &mut self,
+        payload: crate::DfsPreparedOperationPayload,
+        successor: Box<crate::publication_guard::InlineSuccessor>,
+    ) -> Result<crate::DfsPreparedOperationDigest> {
+        self.prepare_operation_owned(payload, None, Some(successor))
     }
 
     fn prepared_operation_digest(

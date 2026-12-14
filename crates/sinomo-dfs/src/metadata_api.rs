@@ -983,6 +983,16 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         _source: Option<&crate::source_adoption::DfsSourceAdoptionWitness>,
     ) -> Result<crate::metadata_records::DfsPreparedOperationDigest>;
 
+    /// A backend without a paired writer prepares only the first
+    /// operation. The other admitted caller continues independently.
+    fn prepare_with_inline_successor(
+        &mut self,
+        payload: crate::DfsPreparedOperationPayload,
+        _successor: Box<crate::publication_guard::InlineSuccessor>,
+    ) -> Result<crate::DfsPreparedOperationDigest> {
+        self.prepare_operation(payload, None)
+    }
+
     fn prepared_operation_digest(
         &self,
         _operation_id: &str,

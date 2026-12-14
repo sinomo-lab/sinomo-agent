@@ -4959,6 +4959,17 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
             .prepare_operation(payload, source)
     }
 
+    fn prepare_with_inline_successor(
+        &mut self,
+        payload: DfsPreparedOperationPayload,
+        successor: Box<crate::publication_guard::InlineSuccessor>,
+    ) -> Result<DfsPreparedOperationDigest> {
+        let shard_id = payload.shard_id.clone();
+        self.require_prepared_operation_shard(&payload.file_system_id, &shard_id)?;
+        self.shard_backend_mut(&shard_id)?
+            .prepare_with_inline_successor(payload, successor)
+    }
+
     fn prepared_operation_digest(
         &self,
         operation_id: &str,

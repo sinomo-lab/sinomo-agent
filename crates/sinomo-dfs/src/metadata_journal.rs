@@ -1688,31 +1688,33 @@ fn append_journal_document(
     skip_all,
     fields(
         stage = "dfs.journal.append_pair",
-        commit_sequence = commit.entry().sequence,
+        both_prepares = matches!(prior.entry().mutation, DfsMetadataMutation::PrepareOperationV7 { .. }),
+        first_sequence = prior.entry().sequence,
         prepare_sequence = prepare.entry().sequence,
-        commit_bytes = commit.exact_bytes().len(),
+        first_bytes = prior.exact_bytes().len(),
         prepare_bytes = prepare.exact_bytes().len(),
     )
 )]
 pub(crate) fn write_local_journal_pair_with_bytes(
     root: &Path,
     next_sequence: &mut u64,
-    commit: &DfsMetadataJournalFrame<'_>,
+    prior: &DfsMetadataJournalFrame<'_>,
     prepare: &DfsMetadataJournalFrame<'_>,
 ) -> Result<u64> {
-    let first = commit.entry();
+    let first = prior.entry();
     let last = prepare.entry();
     if first.sequence != (*next_sequence).max(1)
         || first.sequence.checked_add(1) != Some(last.sequence)
         || last.sequence == u64::MAX
         || first.shard_id != last.shard_id
         || journal_segment_id(first.sequence) != journal_segment_id(last.sequence)
-        || commit.private_projection != prepare.private_projection
-        || commit.ack.is_some()
+        || prior.private_projection != prepare.private_projection
+        || prior.ack.is_some()
         || prepare.ack.is_some()
         || !matches!(
             first.mutation,
             DfsMetadataMutation::CommitPreparedOperationV7 { .. }
+                | DfsMetadataMutation::PrepareOperationV7 { .. }
         )
         || !matches!(
             last.mutation,
@@ -1720,14 +1722,14 @@ pub(crate) fn write_local_journal_pair_with_bytes(
         )
     {
         return Err(MetadataBackendError::Serde(
-            "local commit and prepare require adjacent writer slots in one segment".into(),
+            "paired local records require adjacent writer slots in one segment".into(),
         ));
     }
     let written = append_journal_documents(
         root,
         [first, last],
-        [&commit.authored_record(), &prepare.authored_record()],
-        &[commit.exact_bytes_arc(), prepare.exact_bytes_arc()],
+        [&prior.authored_record(), &prepare.authored_record()],
+        &[prior.exact_bytes_arc(), prepare.exact_bytes_arc()],
     )?;
     *next_sequence = last.sequence + 1;
     Ok(written)

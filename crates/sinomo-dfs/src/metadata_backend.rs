@@ -3487,6 +3487,8 @@ fn snapshot_install_fault(root: &Path, point: &'static str) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::ConcurrentWriteCuts;
 
 mod projection;
 mod replay;

@@ -84,6 +84,11 @@ fn concurrent_inline_budget_exhaustion_preserves_the_durable_prepare() {
     grouped_overwrites("inline-expiry", Interrupt::Budget);
 }
 
+#[test]
+fn concurrent_inline_two_ready_prepares_share_a_flush_and_publish_separately() {
+    grouped_overwrites("inline-two-ready", Interrupt::ReadyPair);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interrupt {
     None,
@@ -102,6 +107,7 @@ enum Interrupt {
     Conflicts,
     Hedge,
     Budget,
+    ReadyPair,
 }
 
 fn grouped_overwrites(name: &str, interrupt: Interrupt) {
@@ -359,26 +365,35 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
         // Neither writer may need the other one's peer send to get here.
         let (stored, ready) = mpsc::channel();
         let (release, start) = mpsc::channel();
+        let (release_second, start_second) = mpsc::channel();
         let start = Mutex::new(start);
-        let barrier = (interrupt == Interrupt::Simultaneous).then(|| {
-            install_daemon_dfs_pre_dispatch_test_hook(
-                data,
-                Arc::new(move |point, cmd, _| {
-                    if matches!(
-                        point,
-                        DaemonDfsPreDispatchTestPoint::AfterInlineContentPersistence
-                    ) && cmd.is_some_and(|c| matches!(c.request_id.as_str(), "a" | "b"))
-                    {
-                        stored.send(()).unwrap();
-                        start
-                            .lock()
-                            .unwrap()
-                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                            .unwrap();
-                    }
-                    Ok(())
-                }),
-            )
+        let start_second = Mutex::new(start_second);
+        let barrier =
+            matches!(interrupt, Interrupt::Simultaneous | Interrupt::ReadyPair).then(|| {
+                install_daemon_dfs_pre_dispatch_test_hook(
+                    data,
+                    Arc::new(move |point, cmd, _| {
+                        if matches!(
+                            point,
+                            DaemonDfsPreDispatchTestPoint::AfterInlineContentPersistence
+                        ) && let Some(id @ ("a" | "b")) = cmd.map(|c| c.request_id.as_str())
+                        {
+                            let start = if id == "b" { &start_second } else { &start };
+                            stored.send(id.to_owned()).unwrap();
+                            start
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                                .unwrap();
+                        }
+                        Ok(())
+                    }),
+                )
+            });
+        let cuts = (interrupt == Interrupt::ReadyPair).then(|| {
+            let id = crate::DfsMetadataShardId::new(shard.shard_id.clone());
+            let root = crate::local_dfs_metadata_shard_path(data, &id);
+            crate::metadata_backend::ConcurrentWriteCuts::capture(id, root)
         });
         let a = if interrupt == Interrupt::Budget {
             let request = crate::routes::with_dfs_request_budget(
@@ -395,13 +410,21 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             runtime.spawn(rpc(&first))
         };
         let simultaneous = barrier.as_ref().map(|_| {
-            let b = runtime.spawn(rpc(&second));
-            for _ in 0..2 {
+            let next = || {
                 ready
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .expect("both bindings durable");
+                    .expect("both bindings durable")
+            };
+            if interrupt == Interrupt::ReadyPair {
+                assert_eq!(next(), "a");
             }
-            release.send(()).unwrap();
+            let b = runtime.spawn(rpc(&second));
+            if interrupt == Interrupt::ReadyPair {
+                assert_eq!(next(), "b");
+            } else {
+                assert_ne!(next(), next());
+                release_second.send(()).unwrap();
+            }
             release.send(()).unwrap();
             b
         });
@@ -412,6 +435,26 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("A reached receiver");
         let seq = pending(&op_a);
+        if interrupt == Interrupt::ReadyPair {
+            // B is still outside the lane after its binding sync. Only
+            // A's prepare flush could have occupied the adjacent slot.
+            let object = crate::DfsObjectId::new(&base_b.object_id).unwrap();
+            let intent = crate::intent::stable_write_intent_id(caller, &object, "write-b");
+            let op_b = format!("write:{intent}");
+            assert_eq!(pending(&op_b), seq + 1);
+            let view = native.node_metadata(primary).unwrap();
+            assert_eq!(
+                view.get_object(&object).unwrap().unwrap().version.as_str(),
+                base_b.version
+            );
+            assert!(
+                view.get_namespace_request_receipt(caller, "write-b")
+                    .unwrap()
+                    .is_none()
+            );
+            drop(view);
+            release_second.send(()).unwrap();
+        }
         let mut duplicates = Vec::new();
         if interrupt == Interrupt::Conflicts {
             let (waiting, observed) = mpsc::channel();
@@ -671,6 +714,9 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             answer_b,
             receipt(runtime.block_on(rpc(&replay_b)), "write-b")
         );
+        if let Some(cuts) = cuts {
+            cuts.check(seq);
+        }
         drop((client, scheduler));
         native.close().unwrap();
         return;

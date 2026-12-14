@@ -20,8 +20,9 @@ impl LocalSobjMetadataBackend {
         };
         if slot == u64::MAX
             || journal_segment_id(self.next_sequence) != journal_segment_id(slot)
-            || current.digest.prepare_sequence != self.materialized_through_sequence
-            || current.digest.prepare_sequence.checked_add(1) != Some(self.next_sequence)
+            || self.materialized_through_sequence.checked_add(1) != Some(self.next_sequence)
+            || !(current.digest.prepare_sequence == self.materialized_through_sequence
+                || current.digest.prepare_sequence == self.next_sequence)
             || current.status != DfsPreparedOperationStatus::Prepared
             || next.owner_epoch == 0
             || self.instance_authority_epoch != Some(next.owner_epoch)
@@ -125,7 +126,7 @@ impl LocalSobjMetadataBackend {
         .then_some((intent, completion))
     }
 
-    /// Use the slot after the provisional commit without advancing the
+    /// Use the slot after the provisional first frame without advancing the
     /// writer. The caller preapplies the checked table operation in that order.
     pub(super) fn plan_inline_successor(
         &self,
