@@ -165,6 +165,16 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         }
         self.list_prepared_operations()
     }
+    fn prior_write_blocks_read(
+        &self,
+        shard: &crate::DfsMetadataShardConfig,
+        operation: &crate::DfsNamespaceOperation,
+    ) -> Result<bool> {
+        self.require_replication_source_shard(&DfsMetadataShardId::new(shard.shard_id.clone()))?;
+        let tables = self.current_tables_snapshot()?;
+        Ok(tables.prior_write_blocks_read(&shard.file_system_id, shard.epoch, operation))
+    }
+
     fn prepared_operation_reservations(
         &self,
         payload: &crate::DfsPreparedOperationPayload,

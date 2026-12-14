@@ -209,6 +209,11 @@ impl crate::DfsMutationScheduler {
 pub(crate) enum InlineWait {
     Conflict(watch::Receiver<Progress>),
     Turn(Arc<Claim>),
+    PriorEpoch {
+        _scheduler: Arc<crate::DfsMutationScheduler>,
+        publication: watch::Receiver<()>,
+        configuration: watch::Receiver<Arc<crate::DfsConfigurationSnapshot>>,
+    },
 }
 
 impl InlineWait {
@@ -226,6 +231,17 @@ impl InlineWait {
             while progress.changed().await.is_ok() {}
         }
         match self {
+            Self::PriorEpoch {
+                _scheduler,
+                mut publication,
+                mut configuration,
+            } => {
+                tokio::select! {
+                    _ = publication.changed() => {},
+                    _ = configuration.changed() => {},
+                }
+                None
+            }
             Self::Conflict(wait) => {
                 released(wait).await;
                 None

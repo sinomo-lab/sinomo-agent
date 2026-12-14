@@ -167,6 +167,9 @@ pub(crate) struct DfsMutationScheduler {
     /// Counts the admissions this scheduler's work has released. Work that
     /// yielded to foreground work waits here for that work to finish.
     admission_releases: tokio::sync::watch::Sender<u64>,
+    // Only a hint to repeat an indexed observation. No version, prefix
+    // or answer is certified by a wake.
+    pub(crate) publications: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Debug)]
@@ -223,6 +226,7 @@ impl DfsMutationScheduler {
             foreground_generation: Arc::default(),
             foreground_notify: tokio::sync::Notify::new(),
             admission_releases: tokio::sync::watch::Sender::new(0),
+            publications: tokio::sync::watch::Sender::new(()),
         }
     }
 

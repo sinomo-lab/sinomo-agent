@@ -3068,6 +3068,25 @@ pub(crate) fn check_concurrent_takeover(
             gate: gate.clone(),
         },
     });
+    let b_prepare = change(runtime, b, config, "write-b");
+    let b_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (b_reached, b_held) = mpsc::channel();
+    runtime.install_fault(FaultRule {
+        source: None,
+        target: None,
+        route: None,
+        call_id: None,
+        origin: None,
+        remaining_hits: 32,
+        action: FaultAction::PauseAuthorityReply {
+            operation_id: crate::metadata_records::recovery_operation_id(
+                &b_prepare.operation_id,
+                config.epoch + 1,
+            ),
+            reached: b_reached,
+            gate: b_gate.clone(),
+        },
+    });
     runtime.partition_node(
         p,
         Partition {
@@ -3079,6 +3098,64 @@ pub(crate) fn check_concurrent_takeover(
     let successor = taken_over(runtime, config, p, b, c);
     held.recv_timeout(EVENT_BOUND)
         .expect("A reached its successor's receiver");
+    b_held
+        .recv_timeout(EVENT_BOUND)
+        .expect("B reached its successor's receiver independently");
+    // Ask the successor before its own commit, via a surviving caller
+    // which never received the old primary's commit. A stale hit or an
+    // authoritative absence is a failure even if a retry later succeeds.
+    let follower = if &successor == b { c } else { b };
+    // The fixture seed can be the lost node. Wait on the surviving
+    // caller's own publication for the new record without using that seed.
+    let published = runtime.authority_publication(follower).unwrap();
+    wait_until("reader observes the successor", runtime, &[b, c], || {
+        published
+            .borrow()
+            .metadata_shards(&config.file_system_id)
+            .ok()
+            .flatten()
+            .is_some_and(|shards| {
+                shards.iter().any(|shard| {
+                    shard.shard_id == config.shard_id
+                        && shard.primary_node_id == successor
+                        && shard.epoch > config.epoch
+                })
+            })
+    });
+    let (progress, events) = mpsc::channel();
+    let blocked = progress.clone();
+    let guard = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        runtime.data_dir(&successor),
+        Arc::new(move |point, command, _| {
+            if matches!(point, crate::runtime_host::DaemonDfsPreDispatchTestPoint::InlineWriteClaimPending)
+                && command.is_some_and(|command| matches!(&command.routed_message.message,
+                    crate::DfsNetworkMessage::NamespaceRequest(ns)
+                    if matches!(&ns.operation, crate::DfsNamespaceOperation::LookupPath {..}
+                        | crate::DfsNamespaceOperation::LookupPaths {..} | crate::DfsNamespaceOperation::MetadataQuery {..})))
+            {
+                let _ = blocked.send(None);
+            }
+            Ok(())
+        }),
+    );
+    let mut reader = runtime.client(follower).unwrap();
+    reader.set_transport_operation_deadline(Some(Instant::now() + EVENT_BOUND));
+    let name = path.to_owned();
+    let observation = std::thread::spawn(move || {
+        let answer = reader.posix_read_file_distributed(&name);
+        let _ = progress.send(Some(format!("{answer:?}")));
+        answer
+    });
+    let response = events
+        .recv_timeout(EVENT_BOUND)
+        .expect("read reached successor");
+    assert!(
+        response.is_none(),
+        "early read before recovering B: {response:?}"
+    );
+    drop(guard);
+    release(&b_gate);
+    assert_eq!(observation.join().unwrap().unwrap(), vec![2; 4096]);
     wait_until(
         "successor commits B while A lacks its answer",
         runtime,

@@ -2095,6 +2095,95 @@ impl DfsMetadataTables {
             .collect();
     }
 
+    /// A prior primary may have answered a write before its commit was
+    /// replicated. Fence only the rows that this observation could expose.
+    /// The reservation indexes are rebuilt from the actual prepared bodies.
+    pub(crate) fn prior_write_blocks_read(
+        &self,
+        fs: &DfsFileSystemId,
+        epoch: u64,
+        operation: &crate::DfsNamespaceOperation,
+    ) -> bool {
+        use crate::{DfsMetadataSelection as Q, DfsNamespaceOperation as Op};
+        let Some(paths) = self.namespace_prepare_path_owners.get(fs) else {
+            return false;
+        };
+        let pending = |ids: &BTreeSet<String>| {
+            ids.iter().any(|id| {
+                self.prepared_operations_v7.get(id).is_none_or(|record| {
+                    record.owner_epoch < epoch
+                        && record.terminal_intent.is_some()
+                        && record.status == DfsPreparedOperationStatus::Prepared
+                })
+            })
+        };
+        let by_object = |object: &DfsObjectId| {
+            self.namespace_prepare_object_owners
+                .get(fs)
+                .and_then(|index| index.get(object))
+                .is_some_and(pending)
+        };
+        let by_path = |path: &str| {
+            let path = normalize_path(path);
+            paths.get(&path).is_some_and(pending)
+                || self
+                    .paths
+                    .get(&(fs.clone(), path))
+                    .and_then(|row| self.objects.get(&row.object_id))
+                    .and_then(|object| object.link_target_object_id.as_ref())
+                    .is_some_and(by_object)
+        };
+        let below = |path: &str, recursive: bool| {
+            let mut prefix = normalize_path(path);
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            by_path(path)
+                || paths
+                    .range(prefix.clone()..)
+                    .take_while(|(name, _)| name.starts_with(&prefix))
+                    .any(|(name, ids)| {
+                        (recursive || !name[prefix.len()..].contains('/')) && pending(ids)
+                    })
+        };
+        match operation {
+            Op::LookupPath { path, .. } => by_path(path),
+            Op::LookupPaths { paths } => paths.iter().any(|p| by_path(p)),
+            Op::FileSync { path, target } => by_object(&target.object_id) || by_path(path),
+            Op::DirectorySync { path, target } => {
+                by_object(&target.object_id) || below(path, false)
+            }
+            Op::MetadataQuery { query } => match &query.selection {
+                Q::StatAtPathV2 { path } => by_path(path),
+                Q::StatAtPathV1 { request } => by_path(&request.path),
+                Q::StatProjectionV1 { request } => {
+                    by_object(&request.object_id) || by_path(&request.object_path)
+                }
+                Q::StatObjectV1 { object_id }
+                | Q::CurrentObject { object_id }
+                | Q::ObjectLifecycle { object_id }
+                | Q::CurrentObjectForNamespaceJob { object_id, .. } => by_object(object_id),
+                Q::DirectoryPage { path, .. } | Q::DirectoryPageForNamespaceJob { path, .. } => {
+                    below(path, false)
+                }
+                Q::SubtreeObjectPageV1 { path, .. } => below(path, true),
+                Q::RetainedRevisions {
+                    path, object_id, ..
+                } => {
+                    path.as_deref().is_some_and(by_path)
+                        || object_id.as_ref().is_some_and(by_object)
+                }
+                Q::Version {
+                    identity,
+                    allow_current: true,
+                    ..
+                } => by_object(&identity.object_id),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub(crate) fn prepared_operation_reservations(
         &self,
         payload: &crate::DfsPreparedOperationPayload,

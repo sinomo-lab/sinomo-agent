@@ -788,6 +788,14 @@ impl DfsPublicationExecutionOwners {
                 DfsMessageExecutionScope::ReadOnly => false,
             }
     }
+    pub(crate) fn scheduler(&self) -> Option<Arc<crate::DfsMutationScheduler>> {
+        self.admission
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(DfsMutationAdmission::scheduler)
+    }
+
     pub(crate) fn serves_prepare(&self, digest: &crate::DfsPreparedOperationDigest) -> bool {
         self.admission.lock().is_ok_and(|admission| {
             admission
@@ -1276,6 +1284,21 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 receipt: receipt.clone(),
             },
         );
+    }
+
+    pub(crate) fn recovery_read_wait(
+        &self,
+    ) -> Option<(
+        Arc<crate::DfsMutationScheduler>,
+        tokio::sync::watch::Receiver<Arc<crate::DfsConfigurationSnapshot>>,
+    )> {
+        Some((
+            self.publication_execution.current()?.scheduler()?,
+            self.publication_provider
+                .current()?
+                .authority
+                .subscribe_configuration_snapshot(),
+        ))
     }
 
     pub(crate) fn acquire_prepared_execution(
@@ -1949,8 +1972,20 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             .metadata_backend
             .as_mut()
             .expect("prepared backend")
-            .commit_prepared_operation(digest, guard)?;
+            .commit_prepared_operation(digest, guard);
         phase.mark("backend-commit");
+        // Even an uncertain sync can leave a complete commit. A woken
+        // observer must recheck the indexed row at its newly admitted cut.
+        if payload.terminal_intent.is_some()
+            && let Some(scheduler) = self
+                .publication_execution
+                .current()
+                .and_then(|owner| owner.scheduler())
+            && scheduler.publications.receiver_count() > 0
+        {
+            scheduler.publications.send_replace(());
+        }
+        let committed = committed?;
         if !committed.published {
             self.refresh_recorded_prepared_rows(&payload)?;
         } else if let Some(witness) = source_witness {

@@ -89,6 +89,11 @@ fn concurrent_inline_two_ready_prepares_share_a_flush_and_publish_separately() {
     grouped_overwrites("inline-two-ready", Interrupt::ReadyPair);
 }
 
+#[test]
+fn concurrent_inline_lost_committed_replies_replay_the_same_results() {
+    grouped_overwrites("inline-lost-replies", Interrupt::Replies);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interrupt {
     None,
@@ -108,6 +113,7 @@ enum Interrupt {
     Hedge,
     Budget,
     ReadyPair,
+    Replies,
 }
 
 fn grouped_overwrites(name: &str, interrupt: Interrupt) {
@@ -395,6 +401,17 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             let root = crate::local_dfs_metadata_shard_path(data, &id);
             crate::metadata_backend::ConcurrentWriteCuts::capture(id, root)
         });
+        if interrupt == Interrupt::Replies {
+            native.install_fault(crate::test_runtime::FaultRule {
+                source: Some(caller.clone()),
+                target: Some(primary.clone()),
+                route: Some(crate::DFS_DATA_NAMESPACE_ROUTE.into()),
+                call_id: None,
+                origin: Some(crate::test_runtime::RpcOrigin::ExplicitFixtureRpc),
+                remaining_hits: 2,
+                action: crate::test_runtime::FaultAction::LoseReplyAfterDispatch,
+            });
+        }
         let a = if interrupt == Interrupt::Budget {
             let request = crate::routes::with_dfs_request_budget(
                 crate::dfs_message_rpc_request(&first).unwrap(),
@@ -562,6 +579,46 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             }
             assert!(!a.is_finished() && !b.is_finished());
             gate_b.add_permits(32);
+        }
+        if interrupt == Interrupt::Replies {
+            assert!(runtime.block_on(b).unwrap().is_err());
+            let original = |id: &str| {
+                let store = native.node_metadata(primary).unwrap();
+                store
+                    .get_namespace_request_receipt(caller, id)
+                    .unwrap()
+                    .unwrap()
+            };
+            let b_result = original("write-b");
+            assert_eq!(pending(&op_a), seq);
+            gate_a.add_permits(32);
+            assert!(runtime.block_on(a).unwrap().is_err());
+            let a_result = original("write-a");
+            native.assert_fault_budgets().unwrap();
+            native.clear_faults();
+            drop((client, scheduler));
+            native.stop_node(primary).unwrap();
+            native.reopen_node(primary.clone()).unwrap();
+            native
+                .wait_published_configuration_current(primary)
+                .unwrap();
+            for (request, expected) in [(replay_b, b_result), (replay_a, a_result)] {
+                let reply = runtime.block_on(native.rpc_result_future(
+                    caller,
+                    primary,
+                    sinomo_core::network::ObjectRpcCall::value(
+                        crate::dfs_message_rpc_request(&request).unwrap(),
+                    ),
+                    sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+                ));
+                let result = receipt(reply, &expected.request_id);
+                assert_eq!(
+                    Some(crate::DfsPosixCoordinationResult::FileWritten(result)),
+                    expected.posix_coordination_result
+                );
+            }
+            native.close().unwrap();
+            return;
         }
         let answer_b = receipt(runtime.block_on(b).unwrap(), "write-b");
         assert_eq!(pending(&op_a), seq);

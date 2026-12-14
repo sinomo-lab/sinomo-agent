@@ -930,6 +930,13 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         ))
     }
     fn list_prepared_operations(&self) -> Result<Vec<crate::DfsPreparedOperationRecord>>;
+    /// Check the read footprint for outstanding writes of an earlier authority.
+    fn prior_write_blocks_read(
+        &self,
+        shard: &crate::DfsMetadataShardConfig,
+        operation: &crate::DfsNamespaceOperation,
+    ) -> Result<bool>;
+
     /// Read only the prepared bodies reserving this operation's footprint.
     /// This grants no authority to resolve them; the native author must use
     /// the existing guarded recovery path with the original body/readset.

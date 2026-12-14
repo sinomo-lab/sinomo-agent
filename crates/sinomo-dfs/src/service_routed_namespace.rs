@@ -2954,6 +2954,44 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             .iter()
                             .find(|shard| shard.primary_node_id != self.node_id)
                             .cloned();
+                        // The same admission covers the check and wake subscription.
+                        // An old-epoch prepare may be the only surviving copy
+                        // of a completed write. Never serve the preceding head.
+                        if (read_only_lookup
+                            || matches!(
+                                command.operation,
+                                DfsNamespaceOperation::FileSync { .. }
+                                    | DfsNamespaceOperation::DirectorySync { .. }
+                            ))
+                            && let Some(backend) = self.metadata_backend.as_ref()
+                        {
+                            for shard in shards
+                                .iter()
+                                .filter(|s| s.primary_node_id == self.node_id && s.epoch > 1)
+                            {
+                                if backend.prior_write_blocks_read(shard, &command.operation)? {
+                                    if self.read_handoff.host_reruns
+                                        && let Some((scheduler, configuration)) =
+                                            self.recovery_read_wait()
+                                    {
+                                        self.namespace_execution.read_wait = Some(
+                                            crate::inline_preparation::InlineWait::PriorEpoch {
+                                                publication: scheduler.publications.subscribe(),
+                                                configuration,
+                                                _scheduler: scheduler,
+                                            },
+                                        );
+                                    }
+                                    return Err(DfsError::Busy {
+                                        path: command
+                                            .operation
+                                            .routing_path()
+                                            .unwrap_or("/")
+                                            .to_owned(),
+                                    });
+                                }
+                            }
+                        }
                         // Finish generic pending receipts left by older
                         // placement callers, without creating new ones on the
                         // normal desired-state reconciliation path.
