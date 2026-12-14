@@ -2255,19 +2255,10 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
     }
     let restored = service_return.restore();
     if preserve_remote_continuation {
-        // This branch precedes remote dispatch. A rejected service restore
-        // must not strand an exact unclaimed local source/job writer and then
-        // wait for that same writer while opening the successor generation.
+        // This branch precedes remote dispatch.
         match restored {
             Ok(true) => {}
             rejected => {
-                if let Some((_, phase)) = remote_namespace_phase.as_ref() {
-                    #[cfg(test)]
-                    phase.trace_undispatched_custody();
-                    if let Err(error) = phase.cancel_local_before_failed_restore() {
-                        tracing::warn!(%error, "undispatched namespace source remains owned; exact unclaimed release was rejected");
-                    }
-                }
                 if let Err(error) = rejected { return Err(DaemonError::from(error)); }
                 return Err(DaemonError::from(crate::DfsError::Metadata {
                     message: "owned namespace recovery could not restore its current service".into(),

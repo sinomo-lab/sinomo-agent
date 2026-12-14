@@ -1041,7 +1041,6 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         _file_system_id: &DfsFileSystemId,
         _shard_id: &DfsMetadataShardId,
         _digest: &crate::metadata_records::DfsPreparedOperationDigest,
-        _source: Option<&crate::DfsSourceAdoptionWitness>,
         provider: Option<&crate::publication_guard::DfsPublicationExecutionProvider>,
         execution: Option<&crate::publication_guard::DfsPublicationExecutionOwners>,
         clustered: Option<&crate::DfsMetadataShardConfig>,
@@ -1663,30 +1662,6 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
                 .to_string(),
         ))
     }
-
-    /// Capture only the actual source family under its physical writer and
-    /// handoff fences. The Actor must separately verify current source authority.
-    fn capture_source_adoption_source(
-        &mut self,
-        object_id: &DfsObjectId,
-        source_path: &str,
-    ) -> Result<crate::metadata_backend::DfsSourceAdoptionSourceCapture>;
-
-    /// Capture the actual original Running job under its physical writer and
-    /// handoff fences. Remote job rows or source families cannot create custody.
-    fn capture_source_adoption_job(
-        &mut self,
-        job_id: &str,
-    ) -> Result<crate::metadata_backend::DfsSourceAdoptionJobCapture>;
-
-    /// Capture the physical source family while retaining its existing writer
-    /// and handoff fences. This is owned source custody, not author permission.
-    fn capture_source_adoption(
-        &mut self,
-        object_id: &DfsObjectId,
-        source_path: &str,
-        job_id: &str,
-    ) -> Result<crate::metadata_backend::DfsSourceAdoptionCapture>;
 
     /// Fetch one object-version record by object id and version id.
     fn get_version(

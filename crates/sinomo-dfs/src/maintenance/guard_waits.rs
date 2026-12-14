@@ -8,8 +8,8 @@
 //! - a Running cross-shard job row it holds, as primary or replica, whose
 //!   paths no other work may change while the job moves them (its lock);
 //! - a directory move's destination reservation row on its shard;
-//! - the rows another move's source custody fences on its shard while that
-//!   move's adoption waits on another node.
+//! - the rows another move's source family reservation fences on its shard
+//!   until the move releases it.
 //!
 //! The refused step waits on the node that sent it, and nothing there ends
 //! the guard. So the primary records whom it refused, by guard, and when the
@@ -18,14 +18,14 @@
 //!
 //! Each guard reports itself as it refuses, inside the refusal scope the
 //! request's handler opens; a guard is named by an identity that is never
-//! reused, the job id of a Running row (a row leaves Running once) or the
-//! fence's own id. When the request is answered busy, the handler records the
+//! reused, the job id of a Running row (a row leaves Running once). When
+//! the request is answered busy, the handler records the
 //! refused request on each guard that reported, then checks that the guard is
 //! still there under the same lock its end takes; a guard that already ended
 //! is reported at once. Whoever takes a record sends its notice, so each is
-//! sent once. A lock keeps its records with its registry entry and a fence
-//! with its rows; a reservation's records are kept here and taken when the
-//! reservation is released.
+//! sent once. A lock keeps its records with its registry entry; a
+//! reservation's records are kept here and taken when the reservation is
+//! released.
 //!
 //! A notice is sent once, through the node's object transport, and ends at
 //! its answer or the network's verdict; a lost one leaves the refused step
@@ -67,13 +67,6 @@ pub(crate) enum DfsRefusingGuard {
         shard_id: DfsMetadataShardId,
         path: String,
     },
-    /// The source-row fence `fence`, which another move's custody holds.
-    Fence {
-        fence: u64,
-        shard_id: DfsMetadataShardId,
-        job_id: Option<String>,
-        path: String,
-    },
 }
 
 impl DfsRefusingGuard {
@@ -107,17 +100,6 @@ impl DfsRefusingGuard {
                 kind: DfsJobGuardKind::SourceRowsFence,
                 shard_id: Some(shard_id.0.clone()),
                 job_id: Some(job_id.clone()),
-                path: path.clone(),
-            },
-            Self::Fence {
-                shard_id,
-                job_id,
-                path,
-                ..
-            } => DfsJobGuard {
-                kind: DfsJobGuardKind::SourceRowsFence,
-                shard_id: Some(shard_id.0.clone()),
-                job_id: job_id.clone(),
                 path: path.clone(),
             },
         }
@@ -219,7 +201,7 @@ static ENDED_GUARDS: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
 /// Test support: the guard `key` ended (`lock:<job>`,
-/// `reservation:<node>:<job>` or `fence:<id>`).
+/// `reservation:<node>:<job>`).
 #[cfg(test)]
 pub(crate) fn note_guard_end_for_test(key: String) {
     ENDED_GUARDS
@@ -297,10 +279,6 @@ fn phase_job_id(operation: &DfsNamespaceOperation) -> Option<String> {
             source: Some(source),
             ..
         } => Some(source.binding.job_id.clone()),
-        DfsNamespaceOperation::AdoptObjectAtPath {
-            source_offer: Some(source_offer),
-            ..
-        } => Some(source_offer.job_id.clone()),
         DfsNamespaceOperation::ParentCountParticipant {
             coordinator_job, ..
         } => Some(coordinator_job.job_id.clone()),
@@ -385,7 +363,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     | DfsRefusingGuard::SourceReservation { job_id, .. } => {
                         format!("reservation:{}:{job_id}", self.node_id)
                     }
-                    DfsRefusingGuard::Fence { fence, .. } => format!("fence:{fence}"),
                 });
             let request = DfsRefusedRequest {
                 root: root.clone(),
@@ -404,13 +381,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     if let Err(request) = self
                         .cross_shard_namespace_locks
                         .record_refused(job_id, request)
-                    {
-                        guard_ended([request]);
-                    }
-                }
-                DfsRefusingGuard::Fence { fence, .. } => {
-                    if let Err(request) =
-                        crate::publication_guard::record_refused_by_fence(*fence, request)
                     {
                         guard_ended([request]);
                     }
@@ -584,41 +554,6 @@ mod tests {
             failure_reason: None,
             answer_entries: Vec::new(),
         }
-    }
-
-    #[test]
-    fn a_fence_reports_the_requests_it_refused_when_it_drops() {
-        let dir = std::env::temp_dir().join(format!("guard-waits-fence-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let root = dir.join("root");
-        let kind = Some(DfsJobGuardKind::SourceRowsFence);
-        let scope = crate::publication_guard::DfsPublicationOwnerScope::for_backend(
-            &dir,
-            crate::sifs_file_system_id(),
-            DfsMetadataShardId::new("users"),
-        )
-        .unwrap();
-        let fence = crate::publication_guard::DfsSourceFamilyFence::job_row(&scope, "moving");
-        let id = fence.fence_id();
-        assert!(
-            crate::publication_guard::record_refused_by_fence(
-                id,
-                refused(&root, "phase", DfsJobGuardKind::SourceRowsFence)
-            )
-            .is_ok()
-        );
-        assert_eq!(notices_sent(&root, kind), 0);
-        drop(fence);
-        assert_eq!(notices_sent(&root, kind), 1);
-        assert!(
-            crate::publication_guard::record_refused_by_fence(
-                id,
-                refused(&root, "late", DfsJobGuardKind::SourceRowsFence)
-            )
-            .is_err(),
-            "a dropped fence hands a late record back"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

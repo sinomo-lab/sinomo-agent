@@ -191,18 +191,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 source: Some(source),
                 ..
             } => &source.binding.job_root,
-            DfsNamespaceOperation::AdoptObjectAtPath {
-                source_offer: Some(source_offer),
-                ..
-            } => {
-                let job = &source_offer.job_offer.job_config;
-                if job.file_system_id != command.file_system_id || job.shard_id != stamp.shard_id {
-                    return Ok(Some(format!(
-                        "adoption offer's job shard {} is not its coordinator shard {}",
-                        job.shard_id, stamp.shard_id
-                    )));
-                }
-                return Ok(None);
+            DfsNamespaceOperation::AdoptObjectAtPath { source: None, .. } => {
+                return Ok(Some("adoption names no source family reservation".into()));
             }
             DfsNamespaceOperation::ParentCountParticipant { participant, .. } => {
                 &participant.binding.root_path

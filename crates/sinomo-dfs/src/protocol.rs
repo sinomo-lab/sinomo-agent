@@ -174,8 +174,8 @@ pub enum DfsJobGuardKind {
     /// A directory move's destination reservation row on that primary's
     /// shard.
     DestinationReservation,
-    /// The rows another move's source custody fences on that primary's shard
-    /// while its adoption waits on another node.
+    /// The rows another move's source family reservation fences on that
+    /// primary's shard.
     SourceRowsFence,
 }
 
@@ -976,10 +976,6 @@ pub enum DfsNamespaceOperation {
     /// path; the receiver verifies the sender is that path's shard primary
     /// before accepting the adoption.
     AdoptObjectAtPath {
-        /// Current live source custody offer. Deserialization grants no
-        /// permission; the target claims it from the authenticated source actor.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source_offer: Option<crate::DfsSourceAdoptionOffer>,
         /// The source family reservation this adoption adopts. The target
         /// claims it at the source shard's current primary before it prepares
         /// the adoption; deserialization grants no permission.

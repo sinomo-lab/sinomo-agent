@@ -4220,7 +4220,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
         crate::metadata_records::PreparedPayloadValidationScope::enter();
     let trace_started = Instant::now();
     match reject_daemon_dfs_incomplete_genesis_before_effects(
-        data_dir, peer_snapshot, &command, metadata_authority_preflight.as_ref(), completed_phase.as_ref(),
+        data_dir, peer_snapshot, &command, metadata_authority_preflight.as_ref(),
     ) {
         Ok(()) => {}
         Err(DaemonDfsAuthorityPreExecutionError::AuthorityPreflightStale(stale)) => {
@@ -4469,7 +4469,6 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     }
     if let Some((command, phase)) = remote_namespace_phase {
         if let Some(error) = resident_backend_release_error {
-            phase.cancel_before_dispatch()?;
             return Err(error);
         }
         return Ok(DaemonDfsMessageDispatchAttempt::RemoteNamespacePhase(
@@ -5022,7 +5021,6 @@ fn reject_daemon_dfs_incomplete_genesis_before_effects(
     peer_snapshot: &DaemonDfsMessagePeerSnapshot,
     command: &DfsMessageCommand,
     preflight: Option<&DaemonDfsMetadataAuthorityPreflight>,
-    completed_phase: Option<&crate::source_adoption::CompletedRemoteNamespacePhase>,
 ) -> Result<(), DaemonDfsAuthorityPreExecutionError> {
     let affected = daemon_dfs_genesis_ingress_scopes(peer_snapshot, command, preflight)?;
     if affected.is_empty() {
@@ -5066,16 +5064,8 @@ fn reject_daemon_dfs_incomplete_genesis_before_effects(
         }
         let handle = resident.scope_shard(&current.file_system_id, &shard)?;
         let id = crate::default_cluster::genesis::genesis_operation_id(&current);
-        let custody = match (completed_phase, &command.routed_message.message) {
-            (Some(crate::source_adoption::CompletedRemoteNamespacePhase::SourcePrepared { prepared, .. }),
-             sinomo_dfs::DfsNetworkMessage::NamespaceRequest(namespace)) => {
-                crate::source_adoption::actor_for_root(&data_dir.root())?
-                    .ingress_job_writer_custody(&prepared.offer, namespace, &current)?
-            }
-            _ => None,
-        };
         let record = handle
-            .read_prepared_operation_record_with_custody_without_open(&id, custody.as_ref())?
+            .read_prepared_operation_record_without_open(&id)?
             .ok_or_else(|| unavailable("affected resident shard is busy or unopened"))?;
         reject_known_native_genesis_record(&current, record)?;
     }
@@ -6993,8 +6983,7 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
         DaemonDfsMessageDispatchAttempt::AuthorityPreflightStale(retry) => {
             return Err(retry.stale.into_dfs_error().into());
         }
-        DaemonDfsMessageDispatchAttempt::RemoteNamespacePhase(_, phase) => {
-            phase.cancel_before_dispatch()?;
+        DaemonDfsMessageDispatchAttempt::RemoteNamespacePhase(_, _phase) => {
             return Err(crate::DfsError::Metadata {
                 message: "Repair callback cannot own a remote namespace phase".into(),
             }

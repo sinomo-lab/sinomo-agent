@@ -1020,10 +1020,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<()> {
         let _source_scope = match operation {
             DfsNamespaceOperation::AdoptObjectAtPath {
-                source_offer: Some(source_offer),
-                ..
-            } => Some(self.source_adoption.install(source_offer.clone())),
-            DfsNamespaceOperation::AdoptObjectAtPath {
                 source: Some(source),
                 ..
             } => Some(self.source_adoption.install_reservation((**source).clone())),
@@ -1331,7 +1327,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }))
             }
             DfsNamespaceOperation::AdoptObjectAtPath {
-                source_offer: _,
                 source: _,
                 object,
                 source_path,

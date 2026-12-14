@@ -81,7 +81,6 @@ impl<T: DfsTransportIdentity> NetworkedDfsService<T> {
             read_handoff: Default::default(),
             read_yield_fresh_requests: Default::default(),
             file_sync_wait_deadline: None,
-            prepared_remote_sources: BTreeMap::new(),
             publication_execution: Default::default(),
             publication_provider: Default::default(),
             source_adoption: Default::default(),

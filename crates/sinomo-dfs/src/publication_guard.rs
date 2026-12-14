@@ -105,208 +105,6 @@ impl Drop for ShardFenceGuard {
     }
 }
 
-/// The rows a cross-shard move's source holds across its adopt step: the
-/// moved object's family and namespace entry, or the job row the adopt binds.
-#[derive(Clone, Debug)]
-struct FencedSourceRows {
-    scope: DfsPublicationOwnerScope,
-    object_id: Option<crate::DfsObjectId>,
-    path: Option<String>,
-    job_id: Option<String>,
-    /// Whether the fence refused a publication: its drop then wakes the job
-    /// steps refused as busy.
-    refused: bool,
-    /// The requests of other nodes it refused that wait for its drop (see
-    /// `maintenance/guard_waits.rs`).
-    awaited: crate::maintenance::guard_waits::DfsRefusedRequests,
-}
-static FAMILY_FENCES: OnceLock<Mutex<std::collections::BTreeMap<u64, FencedSourceRows>>> =
-    OnceLock::new();
-static NEXT_FAMILY_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// A fence on one moved family's rows, or on one job row, of a source shard.
-/// It is installed while the shard's writer is held and lasts while the move
-/// waits on another node; the shard's writer is not held meanwhile. Every
-/// other publication on the shard goes ahead, and one that would change a
-/// fenced row is refused as busy (see [`fenced_source_rows_refusal`]).
-#[derive(Debug)]
-pub(crate) struct DfsSourceFamilyFence {
-    id: u64,
-}
-impl DfsSourceFamilyFence {
-    fn install(rows: FencedSourceRows) -> Self {
-        let id = NEXT_FAMILY_FENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        FAMILY_FENCES
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(id, rows);
-        Self { id }
-    }
-    /// Fence the moved object's family and its namespace entry at `path`.
-    pub(crate) fn object_family(
-        scope: &DfsPublicationOwnerScope,
-        object_id: &crate::DfsObjectId,
-        path: &str,
-    ) -> Self {
-        Self::install(FencedSourceRows {
-            scope: scope.clone(),
-            object_id: Some(object_id.clone()),
-            path: Some(crate::namespace::metadata_path(path)),
-            job_id: None,
-            refused: false,
-            awaited: Default::default(),
-        })
-    }
-    /// Fence the job row `job_id`.
-    pub(crate) fn job_row(scope: &DfsPublicationOwnerScope, job_id: &str) -> Self {
-        Self::install(FencedSourceRows {
-            scope: scope.clone(),
-            object_id: None,
-            path: None,
-            job_id: Some(job_id.to_string()),
-            refused: false,
-            awaited: Default::default(),
-        })
-    }
-}
-#[cfg(test)]
-impl DfsSourceFamilyFence {
-    pub(crate) fn fence_id(&self) -> u64 {
-        self.id
-    }
-}
-impl Drop for DfsSourceFamilyFence {
-    fn drop(&mut self) {
-        #[cfg(test)]
-        crate::maintenance::guard_waits::note_guard_end_for_test(format!("fence:{}", self.id));
-        let Some(rows) = FAMILY_FENCES.get().and_then(|fences| {
-            fences
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&self.id)
-        }) else {
-            return;
-        };
-        if rows.refused {
-            crate::maintenance::job_claims::note_refusing_fence_dropped();
-        }
-        crate::maintenance::guard_waits::guard_ended(rows.awaited.into_values());
-    }
-}
-
-/// Record `request`, which the fence `fence` refused, so the fence's drop
-/// reports it. A fence already dropped hands the request back: the caller
-/// reports it now.
-pub(crate) fn record_refused_by_fence(
-    fence: u64,
-    request: crate::maintenance::guard_waits::DfsRefusedRequest,
-) -> std::result::Result<(), crate::maintenance::guard_waits::DfsRefusedRequest> {
-    let Some(fences) = FAMILY_FENCES.get() else {
-        return Err(request);
-    };
-    let mut fences = fences.lock().unwrap_or_else(|error| error.into_inner());
-    match fences.get_mut(&fence) {
-        Some(rows) => {
-            rows.awaited.insert(request.key(), request);
-            Ok(())
-        }
-        None => Err(request),
-    }
-}
-
-/// The refusal of a publication on `scope` that would change a fenced row:
-/// the moved family's object, versions, receipts, intents, pins or locks, its
-/// namespace entry, or a fenced job row. The caller holds the shard's writer,
-/// so no fence appears or ends between this check and the publication.
-pub(crate) fn fenced_source_rows_refusal(
-    scope: &DfsPublicationOwnerScope,
-    payload: &crate::DfsPreparedOperationPayload,
-) -> Option<MetadataBackendError> {
-    let fences = FAMILY_FENCES.get()?;
-    let mut fences = fences.lock().unwrap_or_else(|error| error.into_inner());
-    let fenced = fences
-        .iter_mut()
-        .filter(|(_, rows)| &rows.scope == scope)
-        .collect::<Vec<_>>();
-    if fenced.is_empty() {
-        return None;
-    }
-    let (mut object_ids, paths) =
-        crate::metadata_tables::prepared_payload_reservation_keys(payload);
-    object_ids.extend(
-        payload
-            .content_receipts
-            .iter()
-            .map(|receipt| receipt.receipt.object_id.clone()),
-    );
-    object_ids.extend(
-        payload
-            .transaction
-            .versions
-            .iter()
-            .map(|version| version.object_id.clone()),
-    );
-    object_ids.extend(
-        payload
-            .transaction
-            .advisory_lock_states
-            .iter()
-            .map(|state| state.object_id.clone()),
-    );
-    object_ids.extend(
-        payload
-            .prepared_intent
-            .iter()
-            .chain(payload.terminal_intent.iter())
-            .map(|intent| intent.object_id.clone()),
-    );
-    let paths = paths
-        .iter()
-        .map(|path| crate::namespace::metadata_path(path))
-        .collect::<BTreeSet<_>>();
-    let job_ids = payload
-        .metadata_effects
-        .iter()
-        .filter_map(|effect| match effect {
-            crate::DfsPreparedMetadataEffect::PutNamespaceJob { job } => Some(job.job_id.as_str()),
-            crate::DfsPreparedMetadataEffect::PutNamespaceJobReceipt { receipt } => {
-                Some(receipt.job_id.as_str())
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    fenced.into_iter().find_map(|(fence, rows)| {
-        let object = rows
-            .object_id
-            .as_ref()
-            .is_some_and(|object_id| object_ids.contains(object_id));
-        let path = rows.path.as_ref().filter(|path| paths.contains(*path));
-        let job = rows
-            .job_id
-            .as_deref()
-            .is_some_and(|job_id| job_ids.contains(job_id));
-        if !(object || path.is_some() || job) {
-            return None;
-        }
-        rows.refused = true;
-        let path = rows
-            .path
-            .clone()
-            .or_else(|| rows.job_id.clone())
-            .unwrap_or_default();
-        crate::maintenance::guard_waits::report_refusing_guard(
-            crate::maintenance::guard_waits::DfsRefusingGuard::Fence {
-                fence: *fence,
-                shard_id: rows.scope.shard_id.clone(),
-                job_id: rows.job_id.clone(),
-                path: path.clone(),
-            },
-        );
-        Some(MetadataBackendError::SourceFamilyFenced { path })
-    })
-}
-
 /// The physical writer is held from final validation through durable effect.
 #[derive(Debug)]
 pub struct DfsPublicationWriterSession {
@@ -916,11 +714,10 @@ impl Drop for DfsPublicationContextRestore {
 
 #[derive(Clone, Debug, Default)]
 struct SourceAdoptionContext {
-    offer: Option<crate::DfsSourceAdoptionOffer>,
     /// The source family reservation the adoption being served adopts.
     reservation: Option<crate::DfsSourceFamilyRef>,
+    /// The destination's claim of it, once claimed.
     witness: Option<Arc<crate::DfsSourceAdoptionWitness>>,
-    released_session: Option<String>,
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DfsSourceAdoptionContextSlot(Arc<Mutex<SourceAdoptionContext>>);
@@ -929,31 +726,6 @@ pub(crate) struct DfsSourceAdoptionContextRestore {
     previous: Option<SourceAdoptionContext>,
 }
 impl DfsSourceAdoptionContextSlot {
-    #[cfg(test)]
-    pub(crate) fn has_retained_custody_for_prefix_history(&self) -> bool {
-        let current = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        current.offer.is_some() || current.witness.is_some()
-    }
-
-    pub(crate) fn install(
-        &self,
-        offer: crate::DfsSourceAdoptionOffer,
-    ) -> DfsSourceAdoptionContextRestore {
-        let mut current = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let previous = std::mem::replace(
-            &mut *current,
-            SourceAdoptionContext {
-                offer: Some(offer),
-                reservation: None,
-                witness: None,
-                released_session: None,
-            },
-        );
-        DfsSourceAdoptionContextRestore {
-            slot: self.clone(),
-            previous: Some(previous),
-        }
-    }
     /// Serve an adoption of the source family reservation `source`: its
     /// claim is bound once the destination claims it.
     pub(crate) fn install_reservation(
@@ -964,10 +736,8 @@ impl DfsSourceAdoptionContextSlot {
         let previous = std::mem::replace(
             &mut *current,
             SourceAdoptionContext {
-                offer: None,
                 reservation: Some(source),
                 witness: None,
-                released_session: None,
             },
         );
         DfsSourceAdoptionContextRestore {
@@ -988,20 +758,13 @@ impl DfsSourceAdoptionContextSlot {
         witness: Arc<crate::DfsSourceAdoptionWitness>,
     ) -> Result<()> {
         let mut current = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if current.reservation.is_none() || current.offer.is_some() {
+        if current.reservation.is_none() {
             return Err(MetadataBackendError::Serde(
                 "reservation claim bound outside its adoption".into(),
             ));
         }
         current.witness = Some(witness);
         Ok(())
-    }
-    pub(crate) fn offer(&self) -> Option<crate::DfsSourceAdoptionOffer> {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .offer
-            .clone()
     }
     fn witness(&self) -> Option<Arc<crate::DfsSourceAdoptionWitness>> {
         self.0
@@ -1010,61 +773,15 @@ impl DfsSourceAdoptionContextSlot {
             .witness
             .clone()
     }
-    fn clear_released(&self, witness: &Arc<crate::DfsSourceAdoptionWitness>) {
-        let mut current = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if current
-            .witness
-            .as_ref()
-            .is_some_and(|actual| Arc::ptr_eq(actual, witness))
-        {
-            current.witness = None;
-            current.released_session = Some(witness.offer_session_id().to_owned());
-            current.offer = None;
-        }
-    }
-    fn clear_body_witness(&self, offer: &crate::DfsSourceAdoptionOffer) {
-        let mut current = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if current.offer.as_ref() == Some(offer) {
-            current.witness = None;
-        }
-    }
-    fn bind(
-        &self,
-        offer: &crate::DfsSourceAdoptionOffer,
-        witness: Arc<crate::DfsSourceAdoptionWitness>,
-    ) -> Result<()> {
-        let mut current = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if current.offer.as_ref() != Some(offer) {
-            return Err(MetadataBackendError::Serde(
-                "source adoption execution changed before witness binding".into(),
-            ));
-        }
-        current.witness = Some(witness);
-        Ok(())
-    }
 }
 impl Drop for DfsSourceAdoptionContextRestore {
     fn drop(&mut self) {
-        if let Some(mut previous) = self.previous.take() {
-            let mut current = self
+        if let Some(previous) = self.previous.take() {
+            *self
                 .slot
                 .0
                 .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if current.released_session.as_ref().is_some_and(|released| {
-                previous
-                    .offer
-                    .as_ref()
-                    .is_some_and(|offer| &offer.session_id == released)
-            }) {
-                previous.offer = None;
-                previous.witness = None;
-            }
-            previous.released_session = current
-                .released_session
-                .take()
-                .or(previous.released_session);
-            *current = previous;
+                .unwrap_or_else(|error| error.into_inner()) = previous;
         }
     }
 }
@@ -1097,17 +814,6 @@ enum DfsPublicationAuthority {
     },
 }
 
-impl DfsPublicationAuthority {
-    fn expected_shard(&self) -> Option<&crate::DfsMetadataShardConfig> {
-        match self {
-            Self::Local { .. } => None,
-            Self::FullShard { expected, .. }
-            | Self::WriteSet { expected, .. }
-            | Self::RecordedReceipt { expected, .. } => Some(expected),
-        }
-    }
-}
-
 pub struct DfsPublicationGuard {
     source_witness: Option<Arc<crate::DfsSourceAdoptionWitness>>,
     digest: DfsPreparedOperationDigest,
@@ -1119,8 +825,8 @@ pub struct DfsPublicationGuard {
     /// confirmed when its round reached the commit point, in node order. The
     /// kernel writes them into the commit record and counts W without them.
     unconfirmed_holders: Vec<sinomo_core::node::NodeId>,
-    // Last: observe this guard's leases dropping. Source custody can still
-    // retain the same writer/fence Arcs; this is not final OS-lock release.
+    // Last: observe this guard's leases dropping; this is not final OS-lock
+    // release.
     #[cfg(any(test, feature = "test-support"))]
     _native_trace: Option<crate::native_shard_trace::NativeGuardTrace>,
 }
@@ -1141,35 +847,6 @@ impl DfsPublicationCommitGuard {
         matches!(
             self._guard.authority,
             DfsPublicationAuthority::RecordedReceipt { .. }
-        )
-    }
-    pub(crate) fn record_source_terminal(
-        &self,
-        commit: &crate::DfsPreparedOperationCommitReference,
-        prefix: &crate::DfsMetadataPrefixProof,
-        storage: crate::metadata_table_store::MetadataTableStorageGeneration,
-    ) -> Result<()> {
-        let Some(witness) = self.source_witness() else {
-            return Ok(());
-        };
-        let Some(expected) = self._guard.authority.expected_shard() else {
-            return Err(MetadataBackendError::Serde(
-                "native source terminal requires its full assigned author proof".into(),
-            ));
-        };
-        let execution = self._guard.execution.as_ref().ok_or_else(|| {
-            MetadataBackendError::Serde(
-                "native source terminal lost actual effect execution".into(),
-            )
-        })?;
-        witness.record_kernel_terminal(
-            &self._guard.writer.scope,
-            expected,
-            &execution._data_owner,
-            &self._guard.digest,
-            commit,
-            prefix,
-            storage,
         )
     }
 }
@@ -1412,13 +1089,6 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         if !backend.metadata_shard_instance_writes_frozen(&payload.shard_id)? {
             return Ok(());
         }
-        // An offer can retain its original job writer even without a body
-        // witness. Keep that custody intact and never reacquire the same writer.
-        if self.source_adoption.offer().is_some() || self.source_adoption.witness().is_some() {
-            return Err(crate::DfsError::Metadata {
-                message: "frozen source-adoption custody cannot rebind its held writer".into(),
-            });
-        }
         let owner = backend.publication_owner_scope(&payload.file_system_id, &payload.shard_id)?;
         let execution =
             self.publication_execution
@@ -1645,35 +1315,11 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 return Ok(existing.digest);
             }
         }
-        let offer = self.source_adoption.offer();
-        let source_witness = if offer.is_none() {
-            // A claimed reservation authorizes only the body that adopts it.
-            self.source_adoption
-                .witness()
-                .filter(|witness| witness.adopts(&payload))
-        } else if let Some(offer) = offer {
-            self.source_adoption.clear_body_witness(&offer);
-            let execution = self.publication_execution.current().ok_or_else(|| {
-                MetadataBackendError::Serde(
-                    "source adoption requires the actual target execution owner".into(),
-                )
-            })?;
-            let actor = crate::source_adoption::actor_for_root(&execution.data_root)?;
-            let adopts = payload.transaction.objects.iter().any(|object| object == &offer.destination)
-                || payload.metadata_effects.iter().any(|effect| matches!(effect,
-                    crate::DfsPreparedMetadataEffect::PutObject { object } if object == &offer.destination));
-            let witness = if adopts {
-                Some(actor.claim(&offer, &payload)?)
-            } else {
-                None
-            };
-            if let Some(witness) = witness.as_ref() {
-                self.source_adoption.bind(&offer, Arc::clone(witness))?;
-            }
-            witness
-        } else {
-            None
-        };
+        // A claimed reservation authorizes only the body that adopts it.
+        let source_witness = self
+            .source_adoption
+            .witness()
+            .filter(|witness| witness.adopts(&payload));
         phase.mark("bound");
         let operation_id = payload.operation_id.clone();
         let digest = self
@@ -1854,12 +1500,8 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         // read snapshot may already see its new record while this projection's
         // resident exact-prefix proof still names the older cut. Refresh only
         // this shard after acquiring admission, then observe the terminal state
-        // again before attempting any new certification. Do not reopen a writer
-        // already retained by an adoption offer/body witness across yields.
-        let record = if _execution.is_some()
-            && self.source_adoption.offer().is_none()
-            && self.source_adoption.witness().is_none()
-        {
+        // again before attempting any new certification.
+        let record = if _execution.is_some() {
             let backend = self.metadata_backend.as_mut().expect("prepared backend");
             backend.refresh_metadata_shard_attestation_view(&digest.shard_id)?;
             let current = backend
@@ -1917,7 +1559,6 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             after_authorization(digest, &payload);
         }
         phase.mark("authorize");
-        let source_witness = guard.source_witness.clone();
         let committed = self
             .metadata_backend
             .as_mut()
@@ -1926,11 +1567,6 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         phase.mark("backend-commit");
         if !committed.published {
             self.refresh_recorded_prepared_rows(&payload)?;
-        } else if let Some(witness) = source_witness {
-            // This follows the actual durable kernel result. Errors and
-            // ambiguous outcomes retain source custody for reconciliation.
-            witness.release_after_effect(digest)?;
-            self.source_adoption.clear_released(&witness);
         }
         Ok(DfsPreparedPublication {
             payload,
@@ -2126,16 +1762,12 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             (None, Vec::new())
         };
         phase.mark("round");
-        let source_witness = self.source_adoption.witness();
-        let custody = source_witness
-            .as_deref()
-            .map(|source| source.target_writer_custody(&scope))
-            .transpose()?
-            .flatten();
-        if let Some(custody) = &custody {
-            custody.validate_scope(&scope)?;
-        }
-        // A source custody holds row fences, not this shard's fence.
+        // A claimed reservation authorizes only the body that adopts it; any
+        // other body this work commits meanwhile carries no witness.
+        let source_witness = self
+            .source_adoption
+            .witness()
+            .filter(|witness| witness.adopts(&payload));
         let fence = Arc::new(shard_fence_guard(&scope));
         let provider = self.publication_provider.current();
         let clustered = authorization
@@ -2155,7 +1787,6 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 &digest.file_system_id,
                 &digest.shard_id,
                 digest,
-                source_witness.as_deref(),
                 provider.as_deref(),
                 execution.as_deref(),
                 clustered,

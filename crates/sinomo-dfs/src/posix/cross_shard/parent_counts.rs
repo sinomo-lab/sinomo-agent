@@ -411,6 +411,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         job: &mut DfsNamespaceJobRecord,
         reason: Rejection,
     ) -> Result<()> {
+        self.begin_parent_count_abort_with(job, reason, Vec::new())
+    }
+
+    /// [`Self::begin_parent_count_abort`], with `effects` in the body that
+    /// records the abort decision.
+    pub(super) fn begin_parent_count_abort_with(
+        &mut self,
+        job: &mut DfsNamespaceJobRecord,
+        reason: Rejection,
+        effects: Vec<crate::DfsPreparedMetadataEffect>,
+    ) -> Result<()> {
         let original = job
             .directory_move_counts()?
             .and_then(|counts| counts.parent_participants.clone())
@@ -446,7 +457,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         plan.confirmed = 0;
         plan.rejection = Some(reason);
         replace_plan(&mut current, plan)?;
-        self.persist_namespace_job(&current)?;
+        self.persist_namespace_job_with(&current, |_| {
+            Ok(super::super::jobs::DfsJobBodyExtras {
+                effects,
+                ..Default::default()
+            })
+        })?;
         *job = current;
         Ok(())
     }

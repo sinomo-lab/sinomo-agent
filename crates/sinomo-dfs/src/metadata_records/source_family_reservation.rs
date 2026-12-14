@@ -95,6 +95,23 @@ pub struct DfsSourceAdoptionBinding {
     /// The alias a canonical promotion consumes, when the adoption is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promotion_alias: Option<crate::DfsNamespaceObjectPrecondition>,
+    /// What the root adoption of a directory move checks beyond these: the
+    /// destination reservation it installs and the count plan it applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_root: Option<Box<DfsDirectoryRootBinding>>,
+}
+
+/// The parts of a directory move's coordinator job its root adoption
+/// checks: the job's origin and birth, which name its destination
+/// reservation and bind its parent participants, and its count plan.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DfsDirectoryRootBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<DfsNamespaceJobOrigin>,
+    #[serde(with = "sinomo_core::timestamp")]
+    pub created_at: OffsetDateTime,
+    pub count_plan: DfsDirectoryMoveCounts,
 }
 
 impl DfsSourceAdoptionBinding {
@@ -103,6 +120,38 @@ impl DfsSourceAdoptionBinding {
             crate::metadata_error::MetadataBackendError::Serde(error.to_string())
         })?;
         Ok(blake3::hash(&bytes).to_hex().to_string())
+    }
+
+    /// The coordinator job as a directory move's root adoption sees it,
+    /// from this binding alone: what the job's destination reservation and
+    /// the checks of its parent participants read of it. `None` unless the
+    /// binding is a directory move root's.
+    pub(crate) fn directory_root_job(
+        &self,
+        file_system_id: &DfsFileSystemId,
+    ) -> Option<DfsNamespaceJobRecord> {
+        let root = self.directory_root.as_deref()?;
+        (self.job_kind == DfsNamespaceJobKind::RenameDirectoryAcrossShardPrimaries).then(|| {
+            DfsNamespaceJobRecord {
+                job_id: self.job_id.clone(),
+                file_system_id: file_system_id.clone(),
+                origin: root.origin.clone(),
+                kind: self.job_kind.clone(),
+                status: DfsNamespaceJobStatus::Running,
+                root_path: self.job_root.clone(),
+                target_path: self.job_target.clone(),
+                pending_frames: vec![DfsNamespaceJobFrame::CrossShardDirFinish {
+                    source_root: self.job_root.clone(),
+                    count_plan: Some(root.count_plan.clone()),
+                }],
+                processed_object_count: 0,
+                created_at: root.created_at,
+                updated_at: root.created_at,
+                completed_at: None,
+                failure_reason: None,
+                answer_entries: Vec::new(),
+            }
+        })
     }
 }
 
@@ -278,6 +327,37 @@ impl DfsSourceFamilyReservation {
 }
 
 impl DfsNamespaceJobRecord {
+    /// This reservation row holding `reservation`, as of now.
+    pub(crate) fn with_source_family_reservation(
+        &self,
+        reservation: DfsSourceFamilyReservation,
+    ) -> DfsNamespaceJobRecord {
+        let mut row = self.clone();
+        row.pending_frames = vec![DfsNamespaceJobFrame::SourceFamilyReservation {
+            reservation: Box::new(reservation),
+        }];
+        row.updated_at = OffsetDateTime::now_utc().max(self.updated_at);
+        row
+    }
+
+    /// The receipt that settles this released reservation row.
+    pub(crate) fn source_family_reservation_settlement(
+        &self,
+    ) -> crate::metadata_error::Result<crate::DfsPreparedMetadataEffect> {
+        let mut settled = self.clone();
+        settled.status = DfsNamespaceJobStatus::Completed;
+        let now = OffsetDateTime::now_utc().max(self.updated_at);
+        settled.updated_at = now;
+        settled.completed_at = Some(now);
+        Ok(crate::DfsPreparedMetadataEffect::PutNamespaceJobReceipt {
+            receipt: DfsNamespaceJobReceipt::from_job(&settled, now).ok_or_else(|| {
+                crate::metadata_error::MetadataBackendError::Serde(
+                    "a settled reservation has no receipt".into(),
+                )
+            })?,
+        })
+    }
+
     /// The reservation this row records, when it is a well-formed source
     /// family reservation of any status.
     pub(crate) fn source_family_reservation(&self) -> Option<&DfsSourceFamilyReservation> {

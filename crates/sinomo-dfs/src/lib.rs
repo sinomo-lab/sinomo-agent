@@ -108,7 +108,8 @@ mod metadata_receipt;
 mod metadata_record_codec;
 mod metadata_records;
 pub use metadata_records::{
-    DfsSourceAdoptionBinding, DfsSourceFamilyRef, DfsSourceFamilyReservation,
+    DfsDirectoryRootBinding, DfsSourceAdoptionBinding, DfsSourceFamilyRef,
+    DfsSourceFamilyReservation,
     DfsSourceFamilyReservationOutcome, DfsSourceFamilyReservationState,
 };
 pub use metadata_records::{DfsParentCountAction, DfsParentCountBinding, DfsParentCountOutcome, DfsParentCountParticipant, DfsParentCountPhase, DfsParentCountPlan, DfsParentCountReceipt, DfsParentCountRejection, DfsParentCountState};
@@ -194,7 +195,7 @@ mod source_adoption_test;
 #[cfg(any(test, feature = "test-support"))]
 pub use source_adoption_test::DfsSourcePhasePause;
 mod source_adoption;
-pub use source_adoption::{DfsSourceAdoptionOffer, DfsSourceAdoptionWitness};
+pub use source_adoption::DfsSourceAdoptionWitness;
 mod publication_guard;
 mod routes;
 mod runtime_admission;
@@ -594,7 +595,6 @@ pub use metadata_api::{
 pub use metadata_backend::{
     DFS_METADATA_WRITE_SET_MEMBER_STATE_FORMAT, DfsMetadataPendingWriteSetAdd,
     DfsMetadataTakeoverPromise, DfsMetadataTakeoverPromiseEnd, DfsMetadataWriteSetMemberState,
-    DfsSourceAdoptionCapture, DfsSourceAdoptionJobCapture, DfsSourceAdoptionSourceCapture,
     LocalSobjMetadataBackend,
 };
 pub use metadata_error::{

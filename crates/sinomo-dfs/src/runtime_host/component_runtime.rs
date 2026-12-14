@@ -184,9 +184,6 @@ async fn run_component_host_events(
                 };
                 match event.envelope.kind.as_str() {
                     sinomo_module::COMPONENT_HOST_CLUSTER_CONTROL_CHANGED_EVENT_KIND => {
-                        if let Ok(data_dir)=paths.data_dir() {
-                            if let Ok(actor)=crate::source_adoption::actor_for_root(&data_dir.root()) {actor.wake_reconciliation();}
-                        }
                         if let Err(error) = request_daemon_dfs_maintenance_reconciliation(&paths) {
                             tracing::warn!(%error, "DFS could not observe host cluster-control change");
                         }
@@ -198,9 +195,6 @@ async fn run_component_host_events(
                         );
                     }
                     sinomo_module::COMPONENT_HOST_CONNECTIVITY_CHANGED_EVENT_KIND => {
-                        if let Ok(data_dir)=paths.data_dir() {
-                            if let Ok(actor)=crate::source_adoption::actor_for_root(&data_dir.root()) {actor.wake_reconciliation();}
-                        }
                         notify_daemon_dfs_maintenance_work_for_paths(&paths);
                         let _ = notify_daemon_dfs_metadata_publish_route_generation_on_runtime(
                             &paths,

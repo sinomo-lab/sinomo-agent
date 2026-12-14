@@ -1162,14 +1162,6 @@ impl ResidentLocalMetadataShardHandle {
         &self,
         operation_id: &str,
     ) -> Result<Option<Option<DfsPreparedOperationRecord>>> {
-        self.read_prepared_operation_record_with_custody_without_open(operation_id, None)
-    }
-
-    pub(crate) fn read_prepared_operation_record_with_custody_without_open(
-        &self,
-        operation_id: &str,
-        custody: Option<&crate::metadata_backend::DfsSourceAdoptionWriterCustody>,
-    ) -> Result<Option<Option<DfsPreparedOperationRecord>>> {
         let backend = self.slot.checkout_with_open(&mut || {
             Err(MetadataBackendError::Serde(
                 "resident prepared-record observation requires an already-open owner".into(),
@@ -1181,10 +1173,7 @@ impl ResidentLocalMetadataShardHandle {
             slot: Arc::clone(&self.slot),
             backend: Some(backend),
         };
-        match custody {
-            Some(custody) => lease.read_prepared_record_with_source_custody(operation_id, custody),
-            None => lease.read_certified_prepared_record_for_ingress(operation_id),
-        }
+        lease.read_certified_prepared_record_for_ingress(operation_id)
     }
 
     /// Use the SAME strict primary slot to prepare storage for ingress, without
@@ -5022,7 +5011,6 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         file_system_id: &DfsFileSystemId,
         shard_id: &DfsMetadataShardId,
         digest: &DfsPreparedOperationDigest,
-        source: Option<&crate::DfsSourceAdoptionWitness>,
         provider: Option<&crate::publication_guard::DfsPublicationExecutionProvider>,
         execution: Option<&crate::publication_guard::DfsPublicationExecutionOwners>,
         clustered: Option<&crate::DfsMetadataShardConfig>,
@@ -5033,7 +5021,6 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
                 file_system_id,
                 shard_id,
                 digest,
-                source,
                 provider,
                 execution,
                 clustered,
@@ -5690,146 +5677,6 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         let shard_id = self.require_shard_id_for_object(object_id)?;
         self.shard_backend_mut(&shard_id)?
             .capture_cross_shard_source_pin_fence(object_id)
-    }
-
-    fn capture_source_adoption_source(
-        &mut self,
-        object_id: &DfsObjectId,
-        source_path: &str,
-    ) -> Result<crate::metadata_backend::DfsSourceAdoptionSourceCapture> {
-        let actual_shard = self.require_shard_id_for_object(object_id)?;
-        let planned = self
-            .shard_backend(&actual_shard)?
-            .get_object(object_id)?
-            .ok_or_else(|| MetadataBackendError::UnknownObject {
-                object_id: object_id.clone(),
-            })?;
-        let selected = self.select_shard_id_for_path(&planned.file_system_id, source_path)?;
-        if selected != actual_shard || normalize_path(&planned.path) != normalize_path(source_path)
-        {
-            return Err(MetadataBackendError::Serde(
-                "source capture object differs from actual current path routing".into(),
-            ));
-        }
-        let captured = self
-            .shard_backend_mut(&selected)?
-            .capture_source_adoption_source_for_backend(object_id, source_path)?;
-        if captured.family().source_object != planned
-            || captured.scope().file_system_id() != &planned.file_system_id
-            || captured.scope().shard_id() != &selected
-        {
-            return Err(MetadataBackendError::Serde(
-                "source capture object or physical path routing changed while custody queued"
-                    .into(),
-            ));
-        }
-        Ok(captured)
-    }
-
-    fn capture_source_adoption_job(
-        &mut self,
-        job_id: &str,
-    ) -> Result<crate::metadata_backend::DfsSourceAdoptionJobCapture> {
-        let planned = self.get_namespace_job(job_id)?.ok_or_else(|| {
-            MetadataBackendError::Serde("original coordinator has no actual running job".into())
-        })?;
-        if planned.status != DfsNamespaceJobStatus::Running {
-            return Err(MetadataBackendError::Serde(
-                "original coordinator job is not running".into(),
-            ));
-        }
-        let shard = self.select_shard_id_for_path(&planned.file_system_id, &planned.root_path)?;
-        let captured = self
-            .shard_backend_mut(&shard)?
-            .capture_source_adoption_job_for_backend(job_id)?;
-        if captured.job() != &planned
-            || captured.scope().file_system_id() != &planned.file_system_id
-            || captured.scope().shard_id() != &shard
-        {
-            return Err(MetadataBackendError::Serde(
-                "original coordinator job or physical path routing changed while custody queued"
-                    .into(),
-            ));
-        }
-        Ok(captured)
-    }
-
-    fn capture_source_adoption(
-        &mut self,
-        object_id: &DfsObjectId,
-        source_path: &str,
-        job_id: &str,
-    ) -> Result<crate::metadata_backend::DfsSourceAdoptionCapture> {
-        let authority_shard = self.require_shard_id_for_object(object_id)?;
-        let fs = self
-            .shard_backend(&authority_shard)?
-            .get_object(object_id)?
-            .ok_or_else(|| MetadataBackendError::UnknownObject {
-                object_id: object_id.clone(),
-            })?
-            .file_system_id;
-        let source_shard = self.select_shard_id_for_path(&fs, source_path)?;
-        let planned_job = self.get_namespace_job(job_id)?.ok_or_else(|| {
-            MetadataBackendError::Serde(
-                "source adoption has no actual original coordinator job".into(),
-            )
-        })?;
-        if planned_job.file_system_id != fs {
-            return Err(MetadataBackendError::Serde(
-                "source/job filesystem identity differs".into(),
-            ));
-        }
-        let job_shard = self.select_shard_id_for_path(&fs, &planned_job.root_path)?;
-        let source_scope = self
-            .shard_backend(&source_shard)?
-            .publication_owner_scope(&fs, &source_shard)?;
-        let job_scope = self
-            .shard_backend(&job_shard)?
-            .publication_owner_scope(&fs, &job_shard)?;
-        // All native physical roots use the same canonical owner-scope order.
-        // Acquire each existing writer/fence once, including a distinct job root.
-        let mut roots = BTreeMap::new();
-        roots.insert(source_scope.clone(), source_shard.clone());
-        roots.insert(job_scope.clone(), job_shard.clone());
-        let mut held = BTreeMap::new();
-        for (scope, shard) in roots {
-            let custody = self
-                .shard_backend_mut(&shard)?
-                .acquire_source_adoption_writer(&fs)?;
-            custody.validate_scope(&scope)?;
-            held.insert(shard, custody);
-        }
-        let source_custody = held
-            .remove(&source_shard)
-            .expect("source physical root acquired");
-        let family = self
-            .shard_backend(&source_shard)?
-            .source_adoption_family_while_held(&source_custody, object_id, source_path)?;
-        let job_custody = if source_shard == job_shard {
-            None
-        } else {
-            Some(
-                held.remove(&job_shard)
-                    .expect("original job physical root acquired"),
-            )
-        };
-        let actual_job = self
-            .shard_backend(&job_shard)?
-            .source_adoption_job_while_held(
-                job_custody.as_ref().unwrap_or(&source_custody),
-                job_id,
-            )?;
-        if actual_job != planned_job {
-            return Err(MetadataBackendError::Serde(
-                "original coordinator job changed while custody queued".into(),
-            ));
-        }
-        crate::metadata_backend::DfsSourceAdoptionCapture::from_held(
-            source_custody,
-            family,
-            job_custody,
-            actual_job,
-        )
     }
 
     fn capture_cross_shard_source_family(

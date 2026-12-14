@@ -964,8 +964,6 @@ pub struct NetworkedDfsService<T> {
         crate::DfsVersion,
         Option<std::time::Instant>,
     )>,
-    pub(crate) prepared_remote_sources:
-        BTreeMap<String, crate::source_adoption::PreparedSourceAdoption>,
     pub(crate) publication_execution: crate::publication_guard::DfsPublicationContextSlot,
     pub(crate) publication_provider: crate::publication_guard::DfsPublicationProviderSlot,
     pub(crate) source_adoption: crate::publication_guard::DfsSourceAdoptionContextSlot,

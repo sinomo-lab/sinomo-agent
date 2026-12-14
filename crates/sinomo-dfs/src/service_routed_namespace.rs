@@ -2715,17 +2715,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
         let _namespace_plan = self.namespace_execution.begin_independent_planning();
-        if let DfsNamespaceOperation::AdoptObjectAtPath {
-            source_offer: Some(source_offer),
-            ..
-        } = &command.operation
-            && (requester_node_id != source_offer.job_offer.coordinator_node_id
-                || command.requesting_node_id != source_offer.job_offer.coordinator_node_id)
-        {
-            return Err(DfsError::Metadata {
-                message: "source adoption requester is not its original coordinator".into(),
-            });
-        }
         // A reserved adoption comes only from the current primary of its
         // job's shard, the move's coordinator.
         if let DfsNamespaceOperation::AdoptObjectAtPath {

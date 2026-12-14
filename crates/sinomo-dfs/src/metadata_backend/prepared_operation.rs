@@ -151,25 +151,6 @@ impl LocalSobjMetadataBackend {
         self.certified_prepared_record_at_held_cut(operation_id)
     }
 
-    /// Read the same certified cut while borrowing the exact already-held native
-    /// writer. Reacquiring its inspection fence would wait on ourselves.
-    pub(crate) fn read_prepared_record_with_source_custody(
-        &self,
-        operation_id: &str,
-        custody: &super::source_adoption::DfsSourceAdoptionWriterCustody,
-    ) -> Result<Option<Option<DfsPreparedOperationRecord>>> {
-        custody.validate_scope(&self.publication_scope_for_backend(
-            custody.scope().file_system_id(), &self.shard_id,
-        )?)?;
-        if self.consistent_read_snapshot_depth != 0
-            || !self.stat_read_snapshots.is_empty()
-            || self.replica_repair_only
-        {
-            return Ok(None);
-        }
-        self.certified_prepared_record_at_held_cut(operation_id)
-    }
-
     pub(super) fn certified_prepared_record_at_held_cut(
         &self,
         operation_id: &str,
@@ -264,33 +245,7 @@ impl LocalSobjMetadataBackend {
         {
             self.native_observed_exact_frame = None;
         }
-        let source_custody = if let Some(source) = source {
-            let scope =
-                self.publication_scope_for_backend(&payload.file_system_id, &payload.shard_id)?;
-            source.target_writer_custody(&scope)?
-        } else {
-            None
-        };
-        let scope =
-            self.publication_scope_for_backend(&payload.file_system_id, &payload.shard_id)?;
-        if let Some(custody) = &source_custody {
-            custody.validate_scope(&scope)?;
-        }
-        // A source custody holds row fences, not this shard's writer.
         let _lock = Arc::new(self.begin_metadata_write()?);
-        if !self
-            .tables
-            .prepared_operations_v7
-            .contains_key(&payload.operation_id)
-            && !self
-                .tables
-                .prepared_operation_evictions
-                .contains_key(&payload.operation_id)
-            && let Some(refusal) =
-                crate::publication_guard::fenced_source_rows_refusal(&scope, &payload)
-        {
-            return Err(refusal);
-        }
         if !self
             .tables
             .prepared_operations_v7
@@ -623,7 +578,6 @@ impl LocalSobjMetadataBackend {
         file_system_id: &DfsFileSystemId,
         shard_id: &DfsMetadataShardId,
         digest: &DfsPreparedOperationDigest,
-        source: Option<&crate::DfsSourceAdoptionWitness>,
         provider: Option<&crate::publication_guard::DfsPublicationExecutionProvider>,
         execution: Option<&crate::publication_guard::DfsPublicationExecutionOwners>,
         clustered: Option<&crate::DfsMetadataShardConfig>,
@@ -634,22 +588,7 @@ impl LocalSobjMetadataBackend {
             ));
         }
         let scope = self.publication_scope_for_backend(file_system_id, shard_id)?;
-        let custody = source
-            .map(|source| source.target_writer_custody(&scope))
-            .transpose()?
-            .flatten();
-        if let Some(custody) = &custody {
-            custody.validate_scope(&scope)?;
-        }
-        // A source custody holds row fences, not this shard's writer.
         let lock = Arc::new(self.begin_metadata_write()?);
-        if let Some(record) = self.tables.prepared_operations_v7.get(&digest.operation_id)
-            && record.status == crate::DfsPreparedOperationStatus::Prepared
-            && let Some(refusal) =
-                crate::publication_guard::fenced_source_rows_refusal(&scope, &record.payload)
-        {
-            return Err(refusal);
-        }
         if let Some(record) = self.tables.prepared_operations_v7.get(&digest.operation_id)
             && record.status == crate::DfsPreparedOperationStatus::Prepared
             && let Some(refusal) = self.source_reservation_refusal(&record.payload)
@@ -774,21 +713,6 @@ impl LocalSobjMetadataBackend {
             ));
         }
         if let Some(entry) = &record.committed_entry {
-            if commit_owner
-                .source_witness()
-                .is_some()
-            {
-                let prefix = self.prefix_proof.as_ref().ok_or_else(|| {
-                    MetadataBackendError::Serde(
-                        "native source terminal has no certified kernel prefix".into(),
-                    )
-                })?;
-                commit_owner.record_source_terminal(
-                    entry,
-                    prefix,
-                    metadata_table_storage_generation(&self.root)?,
-                )?;
-            }
             #[cfg(any(test, feature = "test-support"))]
             if let Some(observation) = &mut native_observation {
                 observation.observe(
@@ -975,21 +899,6 @@ impl LocalSobjMetadataBackend {
         drop(projection);
         self.validate_projection_subscription()?;
         self.checkpoint_local_materialization_cursor_if_due(entry.sequence)?;
-        if commit_owner
-            .source_witness()
-            .is_some()
-        {
-            let prefix = self.prefix_proof.as_ref().ok_or_else(|| {
-                MetadataBackendError::Serde(
-                    "native source terminal has no certified kernel prefix".into(),
-                )
-            })?;
-            commit_owner.record_source_terminal(
-                &crate::DfsPreparedOperationCommitReference::from_journal_entry(&entry)?,
-                prefix,
-                metadata_table_storage_generation(&self.root)?,
-            )?;
-        }
         #[cfg(any(test, feature = "test-support"))]
         if let (Some(observation), Some(before)) = (&mut native_observation, native_before) {
             observation.observe(

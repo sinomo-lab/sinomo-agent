@@ -23,7 +23,7 @@ use crate::{
 use std::time::{Duration, Instant};
 
 /// `operation`'s prepared record in `node`'s copy of the shard.
-fn prepared_record(
+pub(super) fn prepared_record(
     runtime: &DfsTestRuntime,
     node: &NodeId,
     config: &DfsMetadataShardConfig,
@@ -41,7 +41,7 @@ fn prepared_record(
 }
 
 /// Every prepared operation's id and status in `node`'s copy of the shard.
-fn prepared_operations(
+pub(super) fn prepared_operations(
     runtime: &DfsTestRuntime,
     node: &NodeId,
     config: &DfsMetadataShardConfig,
@@ -199,9 +199,7 @@ fn successor_outcome(
         operation_id: x.operation_id.clone(),
     };
     actor_for_root(&runtime.data_dir(successor).root())
-        .and_then(|actor| {
-            actor.retained_target_outcome_for_test(&scope, &x.payload_digest, Some(x))
-        })
+        .and_then(|actor| actor.inspect_adoption(&scope))
         .map(Some)
         .map_err(|error| error.to_string())
 }
@@ -657,8 +655,14 @@ fn native_recovery_replacement_commit_is_the_adoption_outcome() {
     };
     assert_eq!(digest.operation_id, recovery);
     commit.validate(&digest).unwrap();
-    assert!(crate::source_adoption::commits_adoption_for_test(
-        &x, &digest
+    let claimed = DfsPreparedOperationScope {
+        file_system_id: x.file_system_id.clone(),
+        shard_id: x.shard_id.clone(),
+        owner_epoch: x.owner_epoch,
+        operation_id: x.operation_id.clone(),
+    };
+    assert!(crate::metadata_records::commits_claimed_adoption(
+        &claimed, &digest
     ));
     runtime.close().unwrap();
 }

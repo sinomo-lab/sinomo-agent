@@ -230,13 +230,13 @@ impl Service for DfsSourceAdoptionService {
             let request: crate::source_adoption::DfsSourceAdoptionRequest = ctx
                 .decode_request_body_bounded(&request, 4 * 1024 * 1024)
                 .await?;
-            // This actor owns source custody, not a metadata effect. Claim,
-            // validation and release must remain reachable while the normal
-            // target/source metadata continuation is parked.
+            // Each call takes its own shard's exact mutation admission, so it
+            // stays reachable while the caller's own continuation is parked
+            // with its lanes released.
             let response = tokio::task::spawn_blocking(move || actor.handle_rpc(&target, request))
                 .await
                 .map_err(|error| {
-                    ServiceError::Service(format!("source custody task failed: {error}"))
+                    ServiceError::Service(format!("source adoption task failed: {error}"))
                 })?
                 .map_err(service_error)?;
             ctx.respond_value(route, response)?;
@@ -508,39 +508,18 @@ fn component_factory_with_selected_layout(
                         component_id: caller.component_id.clone(), detail: error.to_string(),
                     })?;
                 }
-                let data_owner = match crate::source_adoption::retained_owner_for_mount(context)? {
-                    Some(actual_retained_owner) => {
-                        if selected_fixture.is_none() && actual_retained_owner.selected_original_data_layout()
-                            .map_err(|error| sinomo_module::ComponentError::Component {
-                                component_id: caller.component_id.clone(), detail: error.to_string(),
-                            })?.is_some()
-                        {
-                            return Err(sinomo_module::ComponentError::Component {
-                                component_id: caller.component_id.clone(),
-                                detail: "default DFS mount cannot inherit a selected DATA layout".into(),
-                            });
-                        }
-                        #[cfg(any(test, feature = "test-support"))]
-                        if let Some(fixture) = &selected_fixture {
-                            fixture.validate_retained(&actual_retained_owner).map_err(|error| sinomo_module::ComponentError::Component {
-                                component_id: caller.component_id.clone(), detail: error.to_string(),
-                            })?;
-                        }
-                        actual_retained_owner
+                let data_owner = {
+                    let mut actual = crate::runtime_host::DfsDataOwnerLock::acquire(&paths)
+                        .map_err(|error| sinomo_module::ComponentError::Component {
+                            component_id: caller.component_id.clone(), detail: error.to_string(),
+                        })?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(fixture) = &selected_fixture {
+                        fixture.admit(&mut actual).map_err(|error| sinomo_module::ComponentError::Component {
+                            component_id: caller.component_id.clone(), detail: error.to_string(),
+                        })?;
                     }
-                    None => {
-                        let mut actual = crate::runtime_host::DfsDataOwnerLock::acquire(&paths)
-                            .map_err(|error| sinomo_module::ComponentError::Component {
-                                component_id: caller.component_id.clone(), detail: error.to_string(),
-                            })?;
-                        #[cfg(any(test, feature = "test-support"))]
-                        if let Some(fixture) = &selected_fixture {
-                            fixture.admit(&mut actual).map_err(|error| sinomo_module::ComponentError::Component {
-                                component_id: caller.component_id.clone(), detail: error.to_string(),
-                            })?;
-                        }
-                        Arc::new(actual)
-                    }
+                    Arc::new(actual)
                 };
                 #[cfg(any(test, feature = "test-support"))]
                 let native_trace_mount = crate::native_shard_trace::register_mount(
@@ -557,22 +536,14 @@ fn component_factory_with_selected_layout(
                 // leases before ordinary children waiting on those leases join.
                 // Fill this holder with the exact normal objects below; it does
                 // not create a second runtime or a replacement custody owner.
-                let child_drain_targets = Arc::new(std::sync::OnceLock::<(
-                    Arc<crate::runtime_host::DfsRuntimeHost>,
-                    Arc<crate::source_adoption::DfsSourceAdoptionActor>,
-                )>::new());
+                let child_drain_targets =
+                    Arc::new(std::sync::OnceLock::<Arc<crate::runtime_host::DfsRuntimeHost>>::new());
                 let drain_targets = Arc::clone(&child_drain_targets);
-                scope.on_task_drain("DFS runtime children and source custody", move |deadline| {
+                scope.on_task_drain("DFS runtime children", move |deadline| {
                     let targets = Arc::clone(&drain_targets);
                     async move {
-                        let Some((host, source)) = targets.get() else { return Ok(()); };
-                        host.shutdown_and_wait(deadline).await?;
-                        source.closed_custody_disposition().map(|disposition| {
-                            if disposition == crate::source_adoption::DfsSourceAdoptionCloseDisposition::Retained {
-                                tracing::debug!(target: "sinomo.dfs.source_custody",
-                                    "closed DFS source effects remain in exact retained native custody");
-                            }
-                        }).map_err(|error| error.to_string())
+                        let Some(host) = targets.get() else { return Ok(()); };
+                        host.shutdown_and_wait(deadline).await
                     }
                 });
                 let storage_preparation = preparation.as_ref().map(|provider| {
@@ -641,7 +612,7 @@ fn component_factory_with_selected_layout(
                     Arc::clone(&data_owner),
                     scope.shutdown_receiver(),
                 )?;
-                child_drain_targets.set((Arc::clone(&host), Arc::clone(&source_adoption)))
+                child_drain_targets.set(Arc::clone(&host))
                     .map_err(|_| sinomo_module::ComponentError::component(&caller.component_id,
                         "DFS child drain ownership was already assigned"))?;
                 builder = builder.register(DfsSourceAdoptionService {
@@ -650,16 +621,6 @@ fn component_factory_with_selected_layout(
                 builder = builder.register(DfsTakeoverCorroborationService {
                     data_dir: data_dir.clone(),
                     runtime: runtime.clone(),
-                });
-                // Recover exact retained captures before strict startup opens
-                // can wait for their already-owned metadata writers.
-                let source_recovery = Arc::clone(&source_adoption);
-                scope.on_host_prepare(move || {
-                    let actor = Arc::clone(&source_recovery);
-                    async move {
-                        actor.wake_reconciliation();
-                        Ok(())
-                    }
                 });
                 crate::runtime_host::mount_dfs_runtime_tasks(
                     context,
@@ -806,18 +767,6 @@ fn component_factory_with_selected_layout(
                     crate::runtime_host::trace_dfs_data_owner_references(
                         &owner_paths_for_drop, "factory-disposer-started",
                     );
-                    match source_adoption.closed_custody_disposition() {
-                        Ok(crate::source_adoption::DfsSourceAdoptionCloseDisposition::Drained) => {}
-                        Ok(crate::source_adoption::DfsSourceAdoptionCloseDisposition::Retained) => {
-                            // Only the verified registry retains the actual FD.
-                            // Normal remount must still prove fresh effect authority.
-                            tracing::debug!(target: "sinomo.dfs.source_custody",
-                                "disposed DFS host while exact source custody remains retained");
-                        }
-                        Err(error) => {
-                            tracing::error!(%error, "DFS source custody could not close safely");
-                        }
-                    }
                     host.shutdown();
                     crate::browser_service::release_browser_backends(&data_dir_for_drop);
                     crate::local_state::evict_cluster_aware_dfs_metadata_inspection_cache(&data_dir_for_drop);

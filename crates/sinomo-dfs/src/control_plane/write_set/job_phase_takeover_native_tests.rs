@@ -19,11 +19,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 /// The bound on every wait a test makes for an event.
-const EVENT_BOUND: Duration = Duration::from_secs(90);
+pub(super) const EVENT_BOUND: Duration = Duration::from_secs(90);
 
 /// The shared fixture, with only C's keeper running, so C is the member
 /// that takes the users shard over.
-fn coordinator_on_a_switched_users_shard(name: &str) -> Cluster {
+pub(super) fn coordinator_on_a_switched_users_shard(name: &str) -> Cluster {
     let cluster = super::job_checkpoint_native_tests::coordinator_on_a_switched_users_shard(name);
     keep_with_paths(&cluster.runtime, &cluster.users, &[&cluster.c]);
     cluster
@@ -32,7 +32,7 @@ fn coordinator_on_a_switched_users_shard(name: &str) -> Cluster {
 /// A is cut off and lost, and C takes the users shard over and activates.
 /// A's held phase goes on once A is cut off: its send meets the cut, and
 /// the call A was serving ends, as a lost node's connections do.
-fn c_takes_over(
+pub(super) fn c_takes_over(
     cluster: &Cluster,
     partition: Partition,
     pause: Option<crate::DfsSourcePhasePause>,
@@ -60,7 +60,7 @@ fn c_takes_over(
 /// Run `operation` with one operation id, coordinated by A, through B's
 /// client on its own thread: the call follows the users shard's record and
 /// retries at the node that takes it over.
-fn start(
+pub(super) fn start(
     cluster: &Cluster,
     operation: DfsNamespaceOperation,
 ) -> mpsc::Receiver<Result<(), String>> {
@@ -91,7 +91,7 @@ fn start_with_id(
     receiver
 }
 
-fn phase_operation(captured: &DfsMessageCommand) -> &DfsNamespaceOperation {
+pub(super) fn phase_operation(captured: &DfsMessageCommand) -> &DfsNamespaceOperation {
     match &captured.routed_message.message {
         DfsNetworkMessage::NamespaceRequest(command) => &command.operation,
         other => panic!("captured a namespace phase, not {other:?}"),
@@ -100,7 +100,7 @@ fn phase_operation(captured: &DfsMessageCommand) -> &DfsNamespaceOperation {
 
 /// Hold A's phases as A sends them, letting each go on until one that
 /// `wanted` matches, which stays held. Returns its hold and the command.
-fn hold_phase(
+pub(super) fn hold_phase(
     cluster: &Cluster,
     wanted: impl Fn(&DfsNamespaceOperation) -> bool,
 ) -> (crate::DfsSourcePhasePause, DfsMessageCommand) {
@@ -152,7 +152,7 @@ fn is_phase_id(request_id: &str) -> bool {
 
 /// The request rows and receipts whose request id is a job phase's, in B's
 /// copies of the root and services shards.
-fn phase_request_rows(cluster: &Cluster) -> Vec<String> {
+pub(super) fn phase_request_rows(cluster: &Cluster) -> Vec<String> {
     let mut rows = Vec::new();
     for shard in ["root", "services"] {
         let copy = snapshot(&cluster.runtime, &cluster.b, shard);
@@ -708,7 +708,7 @@ fn native_job_with_no_origin_request_continues_by_its_id_after_its_phase() {
 /// Stop `node` before it publishes the first body `stops` matches: the
 /// returned channel reports the stop, and the sender lets the publication
 /// go on. The guard ends the hook.
-fn stop_before_body(
+pub(super) fn stop_before_body(
     cluster: &Cluster,
     node: &NodeId,
     stops: impl Fn(&crate::DfsPreparedOperationPayload) -> bool + Send + Sync + 'static,
@@ -789,7 +789,7 @@ fn record_reservation_steps(
 }
 
 /// Whether `payload` retires the move's source at `path`.
-fn retires_source(payload: &crate::DfsPreparedOperationPayload, path: &str) -> bool {
+pub(super) fn retires_source(payload: &crate::DfsPreparedOperationPayload, path: &str) -> bool {
     payload.metadata_effects.iter().any(|effect| {
         matches!(effect,
             crate::DfsPreparedMetadataEffect::FinalizeCrossShardSourceEviction { tombstone, .. }
@@ -813,7 +813,7 @@ fn records_adoption_step(payload: &crate::DfsPreparedOperationPayload, path: &st
 
 /// The source family reservations in `node`'s copy of `shard`, and how
 /// many it has settled.
-fn reservations(
+pub(super) fn reservations(
     cluster: &Cluster,
     node: &NodeId,
     shard: &str,
@@ -858,7 +858,7 @@ fn move_jobs(cluster: &Cluster, node: &NodeId) -> Vec<crate::DfsNamespaceJobStat
         .collect()
 }
 
-fn read(cluster: &Cluster, path: &str) -> Vec<u8> {
+pub(super) fn read(cluster: &Cluster, path: &str) -> Vec<u8> {
     cluster
         .runtime
         .client(&cluster.b)

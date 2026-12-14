@@ -543,7 +543,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Err(error) => {
                 if self.remote_namespace_phase.is_some() {
                     // Stop at this actual phase; a later job must not
-                    // replace its owned source custody. The phase continues
+                    // replace it. The phase continues
                     // through the job's origin request when that request is
                     // pending here, and through the job itself otherwise.
                     let request = match job.origin.as_ref() {

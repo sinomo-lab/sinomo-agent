@@ -45,18 +45,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 message: "pin finalization changed its captured transfer family".into(),
             });
         }
-        let cut = backend
-            .export_shard_table_snapshot(&scope.shard_id)?
-            .ok_or_else(|| DfsError::Metadata {
-                message: "pin finalization has no current shard cut".into(),
-            })?;
+        // The body expects the object's head and the path's occupant it read;
+        // it pins no journal cut, so a successor recovers it as it is.
         let current = backend.get_object_on_shard(&scope.shard_id, &object.object_id)?;
         let occupant = backend.get_object_by_path_on_shard(
             &scope.shard_id,
             &object.file_system_id,
             &object.path,
         )?;
-        let mut payload = DfsPreparedOperationPayload::for_metadata_effects(
+        let payload = DfsPreparedOperationPayload::for_metadata_effects(
             scope,
             vec![DfsNamespaceObjectVersionExpectation {
                 object_id: object.object_id.clone(),
@@ -72,7 +69,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }],
             time::OffsetDateTime::now_utc(),
         )?;
-        payload.expected_journal_sequence = Some(cut.prefix_proof.journal_sequence);
         self.publish_prepared_operation(payload)?;
         Ok(())
     }
@@ -82,10 +78,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         operation: &DfsNamespaceOperation,
     ) -> posix_model::Result<Option<DfsPosixCoordinationResult>> {
         let _source_scope = match operation {
-            DfsNamespaceOperation::AdoptObjectAtPath {
-                source_offer: Some(source_offer),
-                ..
-            } => Some(self.source_adoption.install(source_offer.clone())),
             DfsNamespaceOperation::AdoptObjectAtPath {
                 source: Some(source),
                 ..
@@ -154,7 +146,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .map(Some),
 
             DfsNamespaceOperation::AdoptObjectAtPath {
-                source_offer: _,
                 source: _,
                 object,
                 source_path,
@@ -186,9 +177,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 self.recover_reserved_adoption(object)?;
                 // A re-sent adoption is answered from its own recorded
                 // adoption, whatever has happened at the destination since.
-                // One still prepared is finished below, through the claim of
-                // the live source custody the publication of its transaction
-                // needs.
+                // One still prepared is finished below, under the claim of the
+                // reservation the publication of its transaction needs.
                 if self.cross_shard_adoption_committed(object, false)? {
                     let advisory_lock_state_fingerprint = advisory_lock_state
                         .as_ref()
