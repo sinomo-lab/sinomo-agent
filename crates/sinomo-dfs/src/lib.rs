@@ -47,6 +47,7 @@ mod held_write_watch;
 mod host_filesystem_provider;
 mod host_filesystem_provider_client;
 mod identity;
+mod inline_preparation;
 mod intent;
 mod lifecycle;
 mod repair_deadlines;

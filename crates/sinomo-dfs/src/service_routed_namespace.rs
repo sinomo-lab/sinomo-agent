@@ -3203,6 +3203,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                         // inherit an outer local planning snapshot.
                                         self.namespace_execution.replace_context(None)
                                     };
+                                self.namespace_execution.inline_write.restrict_to_fresh(
+                                    &command,
+                                    continuation.is_none()
+                                        && !recovering
+                                        && shards.len() == 1
+                                        && matches!(
+                                            durable_execute.as_ref(),
+                                            Some(DurableNamespaceRequestAdmission::Execute {
+                                                persisted: false,
+                                                replaying_pending: false,
+                                                ..
+                                            })
+                                        ),
+                                );
                                 let resumed_write = if foreign_shard.is_none() {
                                     continuation.map(|digest| {
                                         self.resume_browser_write_at_owner(
@@ -3410,6 +3424,38 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                 let durability = self.namespace_execution.finish_request();
                                 let durable_prepare_recorded = durability.prepare_recorded;
                                 let durable_job_recorded = durability.job_recorded;
+                                if self.namespace_execution.inline_write.is_yielded() {
+                                    // The host still owns the original request. Leave
+                                    // both the Pending row and terminal result untouched.
+                                    debug_assert!(
+                                        !durable_prepare_recorded && !durable_job_recorded
+                                    );
+                                    return Err(DfsError::Distributed {
+                                        message: "owner write awaiting local content".into(),
+                                    });
+                                }
+                                // An interrupted handoff can leave only the immutable
+                                // binding. A changed body must not write a Pending row
+                                // or completion over the rightful caller's ID.
+                                if matches!(
+                                    self.namespace_execution.inline_write,
+                                    crate::inline_preparation::InlineWrite::BindingConflict
+                                ) {
+                                    self.namespace_execution.inline_write = Default::default();
+                                    if !durable_prepare_recorded
+                                        && !durable_job_recorded
+                                        && matches!(
+                                            durable_execute.as_ref(),
+                                            Some(DurableNamespaceRequestAdmission::Execute {
+                                                persisted: false,
+                                                replaying_pending: false,
+                                                ..
+                                            })
+                                        )
+                                    {
+                                        durable_execute = None;
+                                    }
+                                }
                                 trace_execute_ms = execute_started.elapsed().as_millis();
                                 // A fresh Busy before any effect is a rejected
                                 // operation, not permission to execute it later.

@@ -156,6 +156,7 @@ pub(crate) struct DfsMutationScheduler {
     answers: Arc<DfsAnswerGate>,
     shard_gates: Mutex<BTreeMap<DfsMutationLaneKey, Arc<ShardGate>>>,
     shard_gate_limit: usize,
+    pub(crate) preparations: crate::inline_preparation::Preparations,
     maintenance_interest_count: AtomicUsize,
     foreground_generation: Arc<crate::service_state::DfsCancellationGeneration>,
     foreground_notify: tokio::sync::Notify,
@@ -211,6 +212,7 @@ impl DfsMutationScheduler {
             answers: Arc::default(),
             shard_gates: Mutex::new(BTreeMap::new()),
             shard_gate_limit,
+            preparations: Default::default(),
             maintenance_interest_count: AtomicUsize::new(0),
             foreground_generation: Arc::default(),
             foreground_notify: tokio::sync::Notify::new(),
@@ -318,6 +320,25 @@ impl DfsMutationScheduler {
             _answers: answers,
             _global: global,
         }
+    }
+
+    /// A previously planned content operation needs the topology read
+    /// side only during its synchronous store. This grants no shard writer.
+    pub(crate) async fn hold_topology_for_content(
+        self: &Arc<Self>,
+    ) -> (tokio::sync::OwnedRwLockReadGuard<()>, DfsAdmissionRelease) {
+        (
+            Arc::clone(&self.global).read_owned().await,
+            DfsAdmissionRelease(Arc::clone(self)),
+        )
+    }
+
+    pub(crate) fn has_queued_shard_waiter(&self, key: &DfsMutationLaneKey) -> bool {
+        self.shard_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|gate| gate.turn.try_lock().is_err())
     }
 
     fn shard_gate(&self, key: &DfsMutationLaneKey) -> Result<Option<Arc<ShardGate>>, DfsError> {

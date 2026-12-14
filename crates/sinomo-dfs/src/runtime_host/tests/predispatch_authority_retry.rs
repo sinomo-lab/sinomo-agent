@@ -181,6 +181,9 @@ impl RetryFixture {
                     DaemonDfsPreDispatchTestPoint::PlacementRecoveryOwnerAcquired
                     | DaemonDfsPreDispatchTestPoint::ContentStoreCacheAccess
                     | DaemonDfsPreDispatchTestPoint::BeforeInlineGenesisCheck
+                    | DaemonDfsPreDispatchTestPoint::BeforeInlineContentPersistence
+                    | DaemonDfsPreDispatchTestPoint::AfterInlineContentPersistence
+                    | DaemonDfsPreDispatchTestPoint::InlineWriteClaimPending
                     | DaemonDfsPreDispatchTestPoint::ExactLaneCacheAccess
                     | DaemonDfsPreDispatchTestPoint::AfterPreflightFence
                     | DaemonDfsPreDispatchTestPoint::BeforeResidentPreflight

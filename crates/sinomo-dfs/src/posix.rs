@@ -3801,6 +3801,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         } else {
             self.lookup_sifs_path(&path)?
         };
+        if let Some(id) = operation_id
+            && self.namespace_execution.inline_write.base_changed(
+                &write_requester,
+                id,
+                &path,
+                current_object.as_ref(),
+            )
+        {
+            return Err(DfsPosixError::Conflict {
+                path,
+                reason: "file identity or base changed during content preparation".into(),
+            });
+        }
         // A create this node serves from its own metadata is fenced here,
         // with its parent; one planned from the authority is fenced by the
         // primary that admits it.
@@ -3983,40 +3996,72 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
                 .into());
             }
-            match self.content.bind_quarantined_blob(
-                object.object_id.as_str(),
-                target_version.as_str(),
-                blob,
-            ) {
-                Ok(manifest) => Some(manifest),
-                Err(error) => {
-                    if transient_create {
-                        self.remove_transient_object_metadata(&object.object_id);
-                    }
-                    return Err(DfsPosixError::Dfs(error.into()));
-                }
-            }
+            self.content
+                .bind_quarantined_blob(object.object_id.as_str(), target_version.as_str(), blob)
+                .map(Some)
         } else if streamed_remote_primary_write {
-            None
+            Ok(None)
         } else {
-            let store = if requester.is_some() && candidates.contains(&self.node_id) {
+            let owner_copy = requester.is_some() && candidates.contains(&self.node_id);
+            let binding = if owner_copy
+                && !transient_create
+                && object.kind == DfsObjectKind::File
+                && object.policy == DfsObjectPolicy::ReplicatedEventual
+                && object.content_hash.is_some()
+                && object.namespace_link_count.unwrap_or(1) == 1
+                && expected_existing.is_none()
+            {
+                self.namespace_execution.prepare_inline_content(
+                    &self.content,
+                    &object,
+                    &target_version,
+                    bytes,
+                )
+            } else {
+                Ok(None)
+            };
+            if self.namespace_execution.inline_write.is_yielded() {
+                // The host takes the storage work after restoring the planning
+                // context. No receipt or intent exists yet.
+                return Err(DfsError::Distributed {
+                    message: "owner write yielded for content preparation".into(),
+                }
+                .into());
+            }
+            let store = if owner_copy {
                 crate::LocalContentStore::put_owner_write_content
             } else {
                 crate::LocalContentStore::put_object_version_blob_only
             };
-            match store(
-                &self.content,
-                object.object_id.as_str(),
-                target_version.as_str(),
-                bytes,
-            ) {
-                Ok(manifest) => Some(manifest),
-                Err(error) => {
-                    if transient_create {
-                        self.remove_transient_object_metadata(&object.object_id);
-                    }
-                    return Err(DfsPosixError::Dfs(error.into()));
+            binding
+                .and_then(|prepared| match prepared {
+                    Some(manifest) => Ok(manifest),
+                    None => store(
+                        &self.content,
+                        object.object_id.as_str(),
+                        target_version.as_str(),
+                        bytes,
+                    ),
+                })
+                .map(Some)
+        };
+        let manifest = match manifest {
+            Ok(manifest) => manifest,
+            Err(crate::content_store::ContentStoreError::VersionHashConflict { .. })
+                if requester.is_some() && !transient_create && operation_id.is_some() =>
+            {
+                self.namespace_execution.inline_write =
+                    crate::inline_preparation::InlineWrite::BindingConflict;
+                return Err(DfsPosixError::Conflict {
+                    path,
+                    reason: "the write ID already bound different content".into(),
+                });
+            }
+            Err(error) => {
+                if transient_create {
+                    self.remove_transient_object_metadata(&object.object_id);
                 }
+                return Err(DfsPosixError::Dfs(error.into()));
             }
         };
         #[cfg(any(test, feature = "test-support"))]

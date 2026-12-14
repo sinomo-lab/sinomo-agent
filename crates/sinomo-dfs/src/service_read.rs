@@ -732,6 +732,79 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .has_awaiting_intent_targeting(object_id, version)
     }
 
+    /// A durable content binding can precede publication or belong to a
+    /// retained-only revision. Neither is a stale namespace version. Consult
+    /// the local shard's published rows only on explicit stale fallback.
+    fn read_stale_object_version(
+        &self,
+        object: &DfsObjectMetadata,
+        range: Option<(u64, usize)>,
+    ) -> Result<Option<(DfsVersion, ContentManifest, Vec<u8>)>, DfsError> {
+        // Only a standalone service without metadata uses its content store
+        // alone. A clustered reader without this shard has no publication proof.
+        if self.metadata_backend.is_none()
+            && (self.control_plane.is_some()
+                || self.transport.delegates_local_namespace_authority())
+        {
+            return Ok(None);
+        }
+        let id = &object.object_id;
+        for candidate in self
+            .content
+            .manifests_for_object(id.as_str())?
+            .into_iter()
+            .rev()
+        {
+            if candidate.object_id != id.as_str() || candidate.version == object.version.as_str() {
+                continue;
+            }
+            let version =
+                DfsVersion::new(&candidate.version).map_err(|error| DfsError::ContentStore {
+                    message: error.to_string(),
+                })?;
+            if let Some(backend) = self.metadata_backend.as_ref() {
+                let Some((Some(head), Some(row))) = backend
+                    .get_object_version_pairs(&[(id.clone(), version.clone())])?
+                    .pop()
+                else {
+                    continue;
+                };
+                if head.file_system_id != object.file_system_id
+                    || head.object_id != *id
+                    || head.version != object.version
+                    || head.content_hash != object.content_hash
+                    || head.kind != object.kind
+                    || !matches!(head.kind, DfsObjectKind::File | DfsObjectKind::Artifact)
+                    || !row.visible
+                    || row.file_system_id != object.file_system_id
+                    || row.object_id != *id
+                    || row.version != version
+                    || row.content_hash.as_deref() != Some(candidate.content_hash.as_str())
+                    || row.size_bytes != Some(candidate.size_bytes)
+                {
+                    continue;
+                }
+            }
+            let read = match range {
+                Some((offset, max_bytes)) => self.content.read_object_version_range(
+                    id.as_str(),
+                    version.as_str(),
+                    offset,
+                    max_bytes,
+                ),
+                None => self
+                    .content
+                    .read_object_version(id.as_str(), version.as_str()),
+            };
+            if let Ok((manifest, bytes)) = read
+                && manifest == candidate
+            {
+                return Ok(Some((version, manifest, bytes)));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn read_local_object_with_state(
         &self,
         object_id: &DfsObjectId,
@@ -806,36 +879,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
 
-        if allow_stale {
-            let stale_read = self
-                .content
-                .manifests_for_object(object.object_id.as_str())?
-                .into_iter()
-                .rev()
-                .filter(|manifest| manifest.version != object.version.as_str())
-                .find_map(|manifest| {
-                    self.content
-                        .read_object_version(&manifest.object_id, &manifest.version)
-                        .ok()
-                });
-            if let Some((manifest, bytes)) = stale_read {
-                return Ok(NetworkedDfsReadOutcome::Found {
-                    data: DfsReadData {
-                        object_id: object.object_id.clone(),
-                        version: DfsVersion::new(manifest.version.clone()).map_err(|error| {
-                            DfsError::ContentStore {
-                                message: error.to_string(),
-                            }
-                        })?,
-                        content_hash: Some(manifest.content_hash.clone()),
-                        bytes,
-                    },
-                    freshness: NetworkedDfsReadFreshness::Stale {
-                        current_version: object.version.clone(),
-                        current_content_hash: object.content_hash.clone(),
-                    },
-                });
-            }
+        if allow_stale
+            && let Some((version, manifest, bytes)) =
+                self.read_stale_object_version(object, None)?
+        {
+            return Ok(NetworkedDfsReadOutcome::Found {
+                data: DfsReadData {
+                    object_id: object.object_id.clone(),
+                    version,
+                    content_hash: Some(manifest.content_hash.clone()),
+                    bytes,
+                },
+                freshness: NetworkedDfsReadFreshness::Stale {
+                    current_version: object.version.clone(),
+                    current_content_hash: object.content_hash.clone(),
+                },
+            });
         }
 
         if object.content_hash.is_some() {
@@ -1128,43 +1187,24 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
 
-        if allow_stale {
-            let stale_read = self
-                .content
-                .manifests_for_object(object.object_id.as_str())?
-                .into_iter()
-                .rev()
-                .filter(|manifest| manifest.version != object.version.as_str())
-                .find_map(|manifest| {
-                    self.content
-                        .read_object_version_range(
-                            &manifest.object_id,
-                            &manifest.version,
-                            offset,
-                            max_bytes,
-                        )
-                        .ok()
-                });
-            if let Some((manifest, bytes)) = stale_read {
-                return Ok(NetworkedDfsRangeReadOutcome::Found {
-                    data: DfsReadRangeData {
-                        object_id: object.object_id.clone(),
-                        version: DfsVersion::new(manifest.version.clone()).map_err(|error| {
-                            DfsError::ContentStore {
-                                message: error.to_string(),
-                            }
-                        })?,
-                        content_hash: Some(manifest.content_hash.clone()),
-                        offset: offset.min(manifest.size_bytes),
-                        total_size_bytes: manifest.size_bytes,
-                        bytes,
-                    },
-                    freshness: NetworkedDfsReadFreshness::Stale {
-                        current_version: object.version.clone(),
-                        current_content_hash: object.content_hash.clone(),
-                    },
-                });
-            }
+        if allow_stale
+            && let Some((version, manifest, bytes)) =
+                self.read_stale_object_version(object, Some((offset, max_bytes)))?
+        {
+            return Ok(NetworkedDfsRangeReadOutcome::Found {
+                data: DfsReadRangeData {
+                    object_id: object.object_id.clone(),
+                    version,
+                    content_hash: Some(manifest.content_hash.clone()),
+                    offset: offset.min(manifest.size_bytes),
+                    total_size_bytes: manifest.size_bytes,
+                    bytes,
+                },
+                freshness: NetworkedDfsReadFreshness::Stale {
+                    current_version: object.version.clone(),
+                    current_content_hash: object.content_hash.clone(),
+                },
+            });
         }
 
         if object.content_hash.is_some() {

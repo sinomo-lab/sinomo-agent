@@ -2366,6 +2366,80 @@ fn exact_size_local_prefix_read_does_not_rehash_content() {
 }
 
 #[test]
+fn stale_reads_skip_an_unpublished_inline_owner_binding() {
+    let node = NodeId::from_legacy_named("stale-owner-binding").unwrap();
+    let (runtime, client) = native_sifs_service("stale-owner-binding", node.clone());
+    drop(client);
+    let path = "/services/stale-owner-binding";
+    let mut dfs = runtime.metadata_primary_service(path).unwrap();
+    let options = DfsWriteOptions::replicated_eventual(vec![node]);
+    let previous = vec![b'p'; 17 * 1024];
+    let old = dfs
+        .posix_write_file(path, &previous, options.clone())
+        .unwrap();
+    let head = dfs
+        .posix_write_file(path, &vec![b'c'; 17 * 1024], options)
+        .unwrap();
+    let id = &head.object_id;
+    assert_eq!(old.object_id, *id);
+    dfs.content
+        .put_object_version(id.as_str(), old.version.as_str(), &previous)
+        .unwrap();
+    // Force the uncommitted binding to be visited first. Version order is
+    // opaque, so neither the missing head nor a high ID proves publication.
+    let staged = DfsVersion::new("7zzzzzzzzzzzzzzzzzzzzzzzzz").unwrap();
+    assert!(staged > old.version && staged != head.version);
+    let pending = vec![b'u'; 4096];
+    dfs.content
+        .put_owner_write_content(id.as_str(), staged.as_str(), &pending)
+        .unwrap();
+    assert_eq!(
+        dfs.content
+            .read_object_version(id.as_str(), staged.as_str())
+            .unwrap()
+            .1,
+        pending
+    );
+    assert!(
+        dfs.metadata_backend()
+            .unwrap()
+            .get_version(id, &staged)
+            .unwrap()
+            .is_none()
+    );
+    dfs.content
+        .debug_remove_loose_blob(head.content_hash.as_deref().unwrap())
+        .unwrap();
+    assert!(
+        matches!(dfs.read_local_object_with_state(id, true).unwrap(),
+        NetworkedDfsReadOutcome::Found {data, freshness: NetworkedDfsReadFreshness::Stale {current_version,..}}
+            if current_version == head.version && data.version == old.version && data.bytes == previous)
+    );
+    assert!(
+        matches!(dfs.read_local_object_range_with_state(id, 2, 7, true).unwrap(),
+        NetworkedDfsRangeReadOutcome::Found {data, freshness: NetworkedDfsReadFreshness::Stale {current_version,..}}
+            if current_version == head.version && data.version == old.version && data.offset == 2
+                && data.total_size_bytes == previous.len() as u64 && data.bytes == previous[2..9])
+    );
+    // With no readable published predecessor, the uncommitted bytes must
+    // not turn pending replication into a stale success.
+    dfs.content
+        .debug_remove_loose_blob(old.content_hash.as_deref().unwrap())
+        .unwrap();
+    assert!(matches!(
+        dfs.read_local_object_with_state(id, true).unwrap(),
+        NetworkedDfsReadOutcome::PendingReplication { .. }
+    ));
+    assert!(matches!(
+        dfs.read_local_object_range_with_state(id, 2, 7, true)
+            .unwrap(),
+        NetworkedDfsRangeReadOutcome::PendingReplication { .. }
+    ));
+    drop(dfs);
+    runtime.close().unwrap();
+}
+
+#[test]
 fn stale_read_skips_missing_stale_blobs() {
     let node_id = NodeId::from_legacy_named("node_stale_skip").expect("node");
     let (runtime, client) =

@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::inline_preparation::{InlineWrite, StoredContent};
+
 mod stage_answer;
 mod write_continuation;
 
@@ -71,6 +73,12 @@ pub(crate) enum DaemonDfsPreDispatchTestPoint<'a> {
     ExactLaneCacheAccess,
     #[cfg(test)]
     BeforeInlineGenesisCheck,
+    #[cfg(test)]
+    BeforeInlineContentPersistence,
+    #[cfg(test)]
+    AfterInlineContentPersistence,
+    #[cfg(test)]
+    InlineWriteClaimPending,
     BeforePreflightFence,
     AfterPreflightFence,
     PublishPlanningAuthorityCaptured {
@@ -4030,6 +4038,20 @@ pub(super) enum DaemonDfsMessageDispatchAttempt {
             Option<DaemonDfsMetadataAuthorityPreflight>,
         )>,
     ),
+    PrepareContent(
+        Box<(
+            DfsMessageCommand,
+            Box<crate::inline_preparation::ContentWork>,
+            Option<DaemonDfsMetadataAuthorityPreflight>,
+        )>,
+    ),
+    WaitForContent(
+        Box<(
+            DfsMessageCommand,
+            Option<sinomo_dfs::ContentStoreQuarantinedBlob>,
+            tokio::sync::watch::Receiver<crate::inline_preparation::Progress>,
+        )>,
+    ),
     /// An unexecuted reply owned by a shard lane's write service.
     ReadmitOnWriteLane(Box<DaemonDfsUnexecutedReply>),
     WriteSetPending {
@@ -4198,6 +4220,7 @@ pub(super) fn attempt_daemon_dfs_message_command_on_runtime(
         false,
         None,
         false,
+        &mut None,
     )
 }
 
@@ -4224,6 +4247,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     readmit_owned_replies: bool,
     served: Option<&sinomo_dfs::DfsServedRequestScope>,
     try_inline_genesis: bool,
+    stored: &mut Option<Box<StoredContent>>,
 ) -> Result<DaemonDfsMessageDispatchAttempt, sinomo_dfs::DfsError> {
     // One message's execution reads the prepared body it publishes many times:
     // admission, preparation, the authority round and the commit each validate
@@ -4397,6 +4421,39 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
             Err(DaemonDfsAuthorityPreExecutionError::Failed(error)) => return Err(error),
         }
     }
+    // A handoff is only a local content operation. Serial execution, replay,
+    // and receipt publication always require normal admission on this lane.
+    let mut inline = if let Some(stored) = stored.take() {
+        InlineWrite::Stored(stored)
+    } else if served.is_some()
+        && completed_phase.is_none()
+        && prepared_write.is_none()
+        && let Some(admission) = mutation_admission.as_ref()
+    {
+        let scheduler = admission.scheduler();
+        let lane = DaemonDfsMutationLaneKey::from_scope(execution_scope)
+            .filter(|_| try_inline_genesis && allow_exact_service_lane && admission.is_exact());
+        match scheduler.begin_inline_preparation(&command, lane) {
+            Ok(inline) => inline,
+            Err(wait) => {
+                #[cfg(test)]
+                if let Some(hook) = execution_test_hook.as_ref() {
+                    hook(
+                        DaemonDfsPreDispatchTestPoint::InlineWriteClaimPending,
+                        Some(&command),
+                        metadata_authority_preflight.as_ref(),
+                    )?;
+                }
+                return Ok(DaemonDfsMessageDispatchAttempt::WaitForContent(Box::new((
+                    command,
+                    preingested_blob,
+                    wait,
+                ))));
+            }
+        }
+    } else {
+        InlineWrite::Off
+    };
     let mut publication_scope = match daemon_dfs_data_owner_lock(&DaemonPaths::new(data_dir))
         .map_err(|error| sinomo_dfs::DfsError::Metadata {
             message: error.to_string(),
@@ -4447,6 +4504,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
                 .map(|write_set| (command.clone(), write_set))
         })
         .flatten();
+    let original = matches!(inline, InlineWrite::Candidate(_)).then(|| command.clone());
     let execution = crate::runtime_message::execute_runtime_message_command_with_verified_fetch(
         &service_lane_handle,
         peer_node_ids,
@@ -4464,6 +4522,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
         prepared_write,
         write_attempt.as_ref().map(|(command, _)| command),
         served,
+        &mut inline,
     );
     if let Some(scope) = publication_scope.take() {
         scope.finish()?;
@@ -4608,6 +4667,20 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
         Ok(None) => None,
         Err(error) => Some(error),
     };
+    if let InlineWrite::Store(work) = inline {
+        if let Some(error) = deferred_work_error
+            .or(resident_backend_release_error)
+            .or(exact_projection_release_error)
+        {
+            return Err(error);
+        }
+        let command = original.expect("only an admitted inline write can offer content");
+        return Ok(DaemonDfsMessageDispatchAttempt::PrepareContent(Box::new((
+            command,
+            work,
+            metadata_authority_preflight,
+        ))));
+    }
     if let (Err(error), Some(prepared), Some((command, write_set))) =
         (&process_report.outcome, &prepared_write, &write_attempt)
         && deferred_work_error.is_none()
@@ -5967,6 +6040,7 @@ async fn handle_served_daemon_dfs_message(
     > = None;
     // A reply owned by a shard lane's write service runs again on that lane.
     let mut reply_lane: Option<DaemonDfsMutationLaneKey> = None;
+    let mut stored_content = None;
     loop {
         // Watched from before this attempt: an alignment the attempt's own
         // demand brings about is not missed by its continuation.
@@ -6442,9 +6516,10 @@ async fn handle_served_daemon_dfs_message(
         // The blocking mutation observes the requester's budget and departure
         // at its waits, so either ends the served wait and releases admission.
         let process_served = served.clone();
+        let mut process_stored = stored_content.take();
         let process_request_drive = request_drive.clone();
         let execution = served.enter_execution();
-        let (result, blocking_queue, blocking_work) = tokio::task::spawn_blocking(move || {
+        let dispatch = tokio::task::spawn_blocking(move || {
             let _request_drive = process_request_drive;
             let _entered = blocking_span.enter();
             drop(queue_span);
@@ -6486,6 +6561,7 @@ async fn handle_served_daemon_dfs_message(
                     process_reply_readmission,
                     Some(&process_served),
                     try_inline_genesis,
+                    &mut process_stored,
                 )
             });
             // A blocking task keeps running when its async JoinHandle is dropped.
@@ -6507,7 +6583,7 @@ async fn handle_served_daemon_dfs_message(
                         admission_observed_command.as_ref(),
                         None,
                     ) {
-                        return (Err(error), blocking_queue, blocking_started.elapsed());
+                        return (Err(error), blocking_queue, blocking_started.elapsed(), None);
                     }
                 }
             }
@@ -6516,13 +6592,19 @@ async fn handle_served_daemon_dfs_message(
                 .map(placement_admission::PlacementDispatch::release)
                 .transpose();
             let result = result.and_then(|outcome| release.map(|_| outcome));
-            (result, blocking_queue, blocking_started.elapsed())
+            (
+                result,
+                blocking_queue,
+                blocking_started.elapsed(),
+                process_stored,
+            )
         })
         .await
         .map_err(|source| DaemonError::Network {
             address: "DFS message".to_string(),
             detail: format!("DFS message task failed: {source}"),
         })?;
+        let (result, blocking_queue, blocking_work, retained_content) = dispatch;
         let result = match result {
             Ok(result) => result,
             Err(error) => match last_unknown.take() {
@@ -6537,11 +6619,94 @@ async fn handle_served_daemon_dfs_message(
         if !matches!(result, DaemonDfsMessageDispatchAttempt::Complete(_)) {
             drop(execution);
         }
-        try_inline_genesis &= matches!(
+        let preflight_retry = matches!(
             result,
             DaemonDfsMessageDispatchAttempt::AuthorityPreflightStale(_)
         );
+        // Neither a stale preflight nor a busy genesis owner consumed
+        // the stored result. Keep its claim while refreshing outside the lane.
+        stored_content = retained_content;
+        try_inline_genesis &= preflight_retry
+            || matches!(
+                result,
+                DaemonDfsMessageDispatchAttempt::PrepareContent(_)
+                    | DaemonDfsMessageDispatchAttempt::WaitForContent(_)
+            );
         let result = match result {
+            DaemonDfsMessageDispatchAttempt::PrepareContent(prepared) => {
+                let (original, work, preflight) = *prepared;
+                work.wait_for_turn().await;
+                let topology = scheduler.hold_topology_for_content().await;
+                let owner = Arc::clone(&data_owner_lock);
+                let drive = request_drive.clone();
+                let current = preflight.clone();
+                let span = tracing::Span::current();
+                #[cfg(test)]
+                let hook = daemon_dfs_pre_dispatch_test_hook(&data_dir);
+                let _execution = served.enter_execution();
+                let (original, content) = tokio::task::spawn_blocking(move || {
+                    // A cancelled waiter can drop its JoinHandle. The actual
+                    // worker keeps all ownership until the store ends.
+                    let _owners = (topology, owner, drive);
+                    let _entered = span.enter();
+                    #[cfg(test)]
+                    if let Some(hook) = hook.as_ref() {
+                        hook(
+                            DaemonDfsPreDispatchTestPoint::BeforeInlineContentPersistence,
+                            Some(&original),
+                            current.as_ref(),
+                        )?;
+                    }
+                    let content = if let Some(cut) = current.as_ref()
+                        && daemon_dfs_require_retained_authority(&cut.authority, cut.generation)
+                            .is_ok()
+                    {
+                        work.persist()
+                    } else {
+                        // A scheduling wake cannot certify a stale generation.
+                        // Re-enter normal admission with no reusable result.
+                        work.replan()
+                    };
+                    #[cfg(test)]
+                    if let Some(hook) = hook.as_ref() {
+                        hook(
+                            DaemonDfsPreDispatchTestPoint::AfterInlineContentPersistence,
+                            Some(&original),
+                            current.as_ref(),
+                        )?;
+                    }
+                    Ok::<_, crate::DfsError>((original, content))
+                })
+                .await
+                .map_err(|error| DaemonError::Network {
+                    address: "DFS content preparation".into(),
+                    detail: error.to_string(),
+                })??;
+                command = original;
+                metadata_authority_preflight = preflight;
+                stored_content = Some(content);
+                continue;
+            }
+            DaemonDfsMessageDispatchAttempt::WaitForContent(waiting) => {
+                let (original, blob, mut released) = *waiting;
+                // Both a conflict and an overflow waiter need a released
+                // slot. An earlier write starting its peer round is insufficient.
+                while released.changed().await.is_ok() {}
+                command = original;
+                preingested_blob = blob;
+                metadata_authority_preflight = Some(
+                    warm_daemon_dfs_metadata_authority_for_peer_snapshot_before(
+                        &cluster_paths,
+                        &peer_snapshot,
+                        runtime,
+                        peer_deadline,
+                        #[cfg(test)]
+                        Some(&command),
+                    )
+                    .await?,
+                );
+                continue;
+            }
             DaemonDfsMessageDispatchAttempt::PrepareInlineWrite(original) => {
                 // Admission and execution have both ended. Strict preparation
                 // may wait or replay storage. Keep the same operation and budget.
@@ -7029,6 +7194,7 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
         background_response,
         None,
         false,
+        &mut None,
     );
     if let Some(placement) = placement {
         drop(mutation_admission.take());
@@ -7077,10 +7243,13 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
             false,
             None,
             false,
+            &mut None,
         )?;
     }
     let result = match attempt {
-        DaemonDfsMessageDispatchAttempt::PrepareInlineWrite(_) => {
+        DaemonDfsMessageDispatchAttempt::PrepareContent(_)
+        | DaemonDfsMessageDispatchAttempt::WaitForContent(_)
+        | DaemonDfsMessageDispatchAttempt::PrepareInlineWrite(_) => {
             unreachable!("only served inline writes may defer genesis preparation")
         }
         DaemonDfsMessageDispatchAttempt::ReadmitOnWriteLane(_) => {
@@ -7115,5 +7284,7 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
 
 #[cfg(test)]
 mod genesis_cache_lookup_tests;
+#[cfg(test)]
+mod inline_preparation_tests;
 
 mod placement_admission;

@@ -1301,6 +1301,7 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
     prepared: Option<crate::DfsPreparedOperationDigest>,
     retained_write_command: Option<&DfsMessageCommand>,
     served: Option<&crate::DfsServedRequestScope>,
+    inline_write: &mut crate::inline_preparation::InlineWrite,
 ) -> Result<DfsRuntimeMessageExecution, crate::DfsError> {
     let completes_fetch = matches!(
         &command.routed_message.message,
@@ -1401,6 +1402,7 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
         &mut service_lane.service.read_handoff.host_reruns,
         resume_command.is_some(),
     );
+    service_lane.service.namespace_execution.inline_write = std::mem::take(inline_write);
     let mut process_report = match verified_fetch {
         Some(verified) => service_lane
             .service
@@ -1413,6 +1415,7 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
                 prepared.as_ref(),
             ),
     };
+    *inline_write = std::mem::take(&mut service_lane.service.namespace_execution.inline_write);
     service_lane.service.read_handoff.host_reruns = host_reruns;
     if let Some(served_request) = served_request {
         service_lane.service.leave_served_request(served_request);

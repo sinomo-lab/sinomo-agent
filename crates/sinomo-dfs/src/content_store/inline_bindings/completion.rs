@@ -1,8 +1,8 @@
-//! Reuse a durable binding only at canonical current-write completion.
+//! Recheck the certified binding for an admitted owner resuming its own
+//! content write or for canonical current-write completion.
 //!
-//! Generic staging remains a renewal. This seam additionally requires the
-//! response handler's current-publication proof and the live reservation's
-//! exact current catalog cut. An old scan must not consume a reservation whose
+//! Generic staging remains a renewal. Both continuations require the live
+//! reservation cut. An old scan must not consume a reservation whose
 //! causal stamp has advanced.
 
 use super::*;
@@ -14,6 +14,15 @@ impl LocalContentStore {
         proof: &CanonicalCurrentWriteCompletion,
     ) -> Result<Option<ContentManifest>> {
         self.try_complete_current_inline_manifest(proof.manifest())
+    }
+
+    /// This is the same storage operation returning to its admitted caller.
+    /// No authority to publish a namespace version follows from this check.
+    pub(crate) fn verify_prepared_inline_binding(
+        &self,
+        prepared: &crate::inline_preparation::PreparedBinding,
+    ) -> Result<Option<ContentManifest>> {
+        self.try_complete_current_inline_manifest(prepared.manifest())
     }
 
     fn try_complete_current_inline_manifest(
