@@ -131,7 +131,145 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 records.push(record);
             }
         }
-        self.recover_prepared_operations_pass(records, should_cancel)
+        if self.replication.recovery_exchanges.is_empty()
+            && !self
+                .publication_execution
+                .current()
+                .is_some_and(|owner| owner.concurrent_inline_enabled())
+        {
+            return self.recover_prepared_operations_pass(records, should_cancel);
+        }
+        // The intent scan and hydration share one live exchange. A newer
+        // epoch can list both the retiring prepare and its replacement.
+        // Only the original drives recovery of that pair in this pass.
+        sort_prepared_operations(&mut records);
+        let mut remaining = Vec::new();
+        let mut handled = BTreeSet::new();
+        for record in records {
+            if should_cancel() {
+                return Ok(DfsPreparedRecoveryPass {
+                    completed: false,
+                    first_unknown: None,
+                });
+            }
+            if let Some(intent) = &record.terminal_intent {
+                let key = (record.shard_id.clone(), intent.intent_id.clone());
+                if handled.contains(&key)
+                    && crate::metadata_records::recovered_operation_id(
+                        &record.operation_id,
+                        record.owner_epoch,
+                    )
+                    .is_some()
+                    && record
+                        .completed_request_completion
+                        .as_ref()
+                        .is_some_and(|c| crate::posix::owner_write::proves_completion(&record, c))
+                {
+                    continue;
+                }
+                if self.recover_browser_write_step(&record)? {
+                    handled.insert(key);
+                    continue;
+                }
+            }
+            remaining.push(record);
+        }
+        self.replication
+            .recovery_exchanges
+            .retain(|key, _| handled.contains(key));
+        let mut pass = self.recover_prepared_operations_pass(remaining, should_cancel)?;
+        pass.completed &= self.replication.recovery_exchanges.is_empty();
+        Ok(pass)
+    }
+
+    /// Only maintenance can park without a caller. Keep the same response
+    /// owner across the intent scan and hydration: either can encounter
+    /// the original operation or its successor's replacement first.
+    pub(crate) fn recover_browser_write_step(
+        &mut self,
+        record: &DfsPreparedOperationRecord,
+    ) -> Result<bool, DfsError> {
+        use crate::inline_preparation::InlineWrite;
+        use tokio::sync::oneshot::{channel, error::TryRecvError};
+        let Some(data) = self
+            .publication_execution
+            .current()
+            .filter(|owner| {
+                owner.concurrent_inline_enabled() || !self.replication.recovery_exchanges.is_empty()
+            })
+            .map(|owner| sinomo_core::local::SinomoDataDir::new(owner.data_root()))
+        else {
+            return Ok(false);
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(false);
+        };
+        if record.expected_journal_sequence.is_some()
+            || record.transaction.objects.len() != 1
+            || record.transaction.file_version_pins.is_some()
+            || !record.transaction.extension_expectations.is_empty()
+            || !record
+                .completed_request_completion
+                .as_ref()
+                .is_some_and(|completion| {
+                    crate::posix::owner_write::proves_completion(record, completion)
+                })
+        {
+            return Ok(false);
+        }
+        let Some(intent) = &record.terminal_intent else {
+            return Ok(false);
+        };
+        if !self
+            .retained_metadata_replica_context(&record.file_system_id, &record.shard_id)?
+            .is_some_and(|context| {
+                context.shard.primary_node_id == self.node_id
+                    && context.shard.epoch > record.owner_epoch
+            })
+        {
+            return Ok(false);
+        }
+        let id = (record.shard_id.clone(), intent.intent_id.clone());
+        let pending = &mut self.replication.recovery_exchanges;
+        if pending.len() >= 2 && !pending.contains_key(&id) {
+            return Ok(false);
+        }
+        let exchange = match pending.get_mut(&id).map(|rx| rx.try_recv()) {
+            Some(Err(TryRecvError::Empty)) => return Ok(true),
+            Some(Ok(answer)) => answer,
+            _ => Default::default(),
+        };
+        pending.remove(&id);
+        let previous = std::mem::replace(
+            &mut self.namespace_execution.inline_write,
+            InlineWrite::Recovering(exchange),
+        );
+        let outcome = self.recover_one_prepared_operation(record.clone());
+        let active = std::mem::replace(&mut self.namespace_execution.inline_write, previous);
+        if let InlineWrite::Recovering(mut exchange) = active
+            && exchange.waiting()
+        {
+            let (mut tx, rx) = channel();
+            self.replication.recovery_exchanges.insert(id, rx);
+            runtime.spawn(async move {
+                let request = crate::DfsServedRequestScope::default();
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = exchange.wait(&request) => {}
+                }
+                if tx.send(exchange).is_ok() {
+                    let paths = crate::runtime_host::DfsRuntimePaths::new(&data);
+                    if let Err(error) =
+                        crate::runtime_host::request_daemon_dfs_maintenance_reconciliation(&paths)
+                    {
+                        tracing::debug!(%error, "prepared write recovery wake failed");
+                    }
+                }
+            });
+        } else {
+            outcome?;
+        }
+        Ok(true)
     }
 
     /// [`Self::recover_durable_namespace_prepares_pass`] over the durable

@@ -12,6 +12,12 @@ pub(crate) struct RoutedReplicaProjection {
 
 #[derive(Debug, Default)]
 pub(crate) struct DfsReplicationState {
+    /// At most two live peer rounds during recovery. A lane rebuild can
+    /// discard their answers safely: the journal owns the pending changes.
+    pub(crate) recovery_exchanges: BTreeMap<
+        (DfsMetadataShardId, String),
+        tokio::sync::oneshot::Receiver<crate::service_replica::InlineExchange>,
+    >,
     pub(crate) local_metadata_journal_cursors: BTreeMap<DfsMetadataShardId, u64>,
     pub(crate) routed_replica_projections: BTreeMap<DfsMetadataShardId, RoutedReplicaProjection>,
     pub(crate) metadata_replication_cursors: BTreeMap<(NodeId, DfsMetadataShardId), u64>,
@@ -42,11 +48,12 @@ pub(crate) struct DfsReplicationState {
 }
 
 impl DfsReplicationState {
-    /// Only outbound peer cursors survive rebuilding the request shell. Other
+    /// Keep peer cursors and live recovery calls across lazy shell rebuilds. Other
     /// projections are refreshed from the exact durable backend generation.
     pub(crate) fn into_lazy(self) -> Self {
         Self {
             metadata_replication_cursors: self.metadata_replication_cursors,
+            recovery_exchanges: self.recovery_exchanges,
             ..Self::default()
         }
     }

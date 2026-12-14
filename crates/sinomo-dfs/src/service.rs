@@ -1274,6 +1274,8 @@ impl Service for DfsService {
                     {
                         crate::test_runtime::pause_decoded_write_commit_publication(&command).await?;
                     }
+                    #[cfg(test)]
+                    let held = crate::test_runtime::authority_reply_gate(&command);
                     let may_have_deferred_materialization =
                         command.durable_replication.is_some() || command.authority_probe.is_some();
                     let materialize_shard_id = command.batch.shard_id.clone();
@@ -1321,6 +1323,12 @@ impl Service for DfsService {
                             )
                             .await
                             .map_err(service_error)?;
+                        #[cfg(test)]
+                        if let Some(hold) = held
+                            && response.verified_authority_probe_id.is_some()
+                        {
+                            hold.pause().await?;
+                        }
                         ctx.respond_value(DFS_METADATA_JOURNAL_BATCH_ROUTE, response)?;
                         operation_metrics.succeed();
                         return Ok(ServiceDisposition::Continue);
@@ -1351,6 +1359,12 @@ impl Service for DfsService {
                             (*data_dir).clone(),
                             materialize_shard_id,
                         );
+                    }
+                    #[cfg(test)]
+                    if let Some(hold) = held
+                        && response.verified_authority_probe_id.is_some()
+                    {
+                        hold.pause().await?;
                     }
                     ctx.respond_value(DFS_METADATA_JOURNAL_BATCH_ROUTE, response)?;
                 }
@@ -1553,6 +1567,19 @@ impl Service for DfsDataPlaneService {
                             crate::test_runtime::pause_decoded_write_commit_publication(batch).await?;
                         }
                     }
+                    #[cfg(test)]
+                    let held = match &command.routed_message.message {
+                        crate::DfsNetworkMessage::MetadataJournalBatch(batch) => {
+                            crate::test_runtime::authority_reply_gate(batch)
+                        }
+                        crate::DfsNetworkMessage::StageBlob(stage) => {
+                            crate::test_runtime::write_reply_gate(&format!(
+                                "write:{}",
+                                stage.intent_id
+                            ))
+                        }
+                        _ => None,
+                    };
                     let message_response = service
                         .host
                         .handle_message(
@@ -1565,6 +1592,10 @@ impl Service for DfsDataPlaneService {
                         )
                         .await
                         .map_err(service_error)?;
+                    #[cfg(test)]
+                    if let Some(hold) = held {
+                        hold.pause().await?;
+                    }
                     if let Some(attachment) = message_response.attachment {
                         let response = crate::body_rpc::encode_dfs_attachment_message_rpc_response(
                             route,

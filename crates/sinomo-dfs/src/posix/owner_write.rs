@@ -122,7 +122,7 @@ pub(crate) fn proves_completion(
                 &object.object_id,
                 &completion.request_id,
             )
-        && prepare.operation_id == format!("write:{}", intent.intent_id)
+        && proves_write_origin(prepare, &intent.intent_id)
         && completion.operation_id
             == crate::service_routed_namespace::namespace_request_operation_id(
                 &completion.requester_node_id,
@@ -141,6 +141,47 @@ pub(crate) fn proves_completion(
         .as_ref()
         .ok()
             == Some(&completion.command_digest)
+}
+
+/// A successor rebinds the authority epoch and adds one exact supersession.
+/// Reconstruct each predecessor before accepting the original caller's
+/// receipt. The table validator additionally requires the actual live row.
+fn proves_write_origin(prepare: &crate::DfsPreparedOperationPayload, intent_id: &str) -> bool {
+    let original = format!("write:{intent_id}");
+    if prepare.operation_id == original {
+        return true;
+    }
+    let mut body = prepare.clone();
+    while body.operation_id != original {
+        let Some(crate::DfsPreparedMetadataEffect::ResolvePreparedOperation {
+            digest,
+            status: crate::DfsPreparedOperationStatus::Superseded,
+        }) = body.metadata_effects.pop()
+        else {
+            return false;
+        };
+        if digest.owner_epoch >= body.owner_epoch
+            || crate::metadata_records::recovered_operation_id(&body.operation_id, body.owner_epoch)
+                != Some(digest.operation_id.as_str())
+        {
+            return false;
+        }
+        body.operation_id.clone_from(&digest.operation_id);
+        body.owner_epoch = digest.owner_epoch;
+        for intent in body
+            .prepared_intent
+            .iter_mut()
+            .chain(&mut body.terminal_intent)
+        {
+            intent.owner_epoch = digest.owner_epoch;
+        }
+        if !crate::DfsPreparedOperationDigest::at_sequence(&body, digest.prepare_sequence)
+            .is_ok_and(|actual| actual == digest)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {

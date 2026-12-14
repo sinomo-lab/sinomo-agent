@@ -19,25 +19,108 @@ fn grouped_inline_drops_a_departed_successor_before_accepting_the_pair() {
     grouped_overwrites("grouped-inline-dropped", Interrupt::BeforeSync);
 }
 
+#[test]
+fn concurrent_inline_b_publishes_before_held_a() {
+    grouped_overwrites("inline-held-a", Interrupt::HoldA);
+}
+
+#[test]
+fn concurrent_inline_each_requires_its_own_answer() {
+    grouped_overwrites("inline-held-both", Interrupt::HoldBoth);
+}
+
+#[test]
+fn concurrent_inline_simultaneous_overwrites_finish_in_reverse_order() {
+    grouped_overwrites("inline-simultaneous", Interrupt::Simultaneous);
+}
+
+#[test]
+fn concurrent_inline_departure_preserves_the_original_prepare() {
+    grouped_overwrites("inline-departure", Interrupt::Depart);
+}
+
+#[test]
+fn concurrent_inline_outside_holder_confirms_each_overwrite() {
+    grouped_overwrites("inline-outside", Interrupt::Outside);
+}
+
+#[test]
+fn concurrent_inline_a_below_w_does_not_block_b() {
+    grouped_overwrites("inline-below-w", Interrupt::BelowW);
+}
+
+#[test]
+fn concurrent_inline_w_one_still_needs_metadata() {
+    grouped_overwrites("inline-w-one", Interrupt::WOne);
+}
+
+#[test]
+fn concurrent_inline_restart_replays_b_and_resolves_the_original_a() {
+    grouped_overwrites("inline-restart", Interrupt::Restart);
+}
+
+#[test]
+fn concurrent_inline_takeover_recovers_b_while_a_is_held() {
+    grouped_overwrites("inline-takeover", Interrupt::Takeover);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interrupt {
     None,
     BeforeSync,
     AfterSync,
+    HoldA,
+    HoldBoth,
+    Simultaneous,
+    Depart,
+    Outside,
+    BelowW,
+    WOne,
+    Restart,
+    Takeover,
 }
 
 fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     const A: &str = "/services/grouped-inline-a";
     const B: &str = "/services/grouped-inline-b";
-    let (native, owner, shard) =
-        crate::test_support::current_native_metadata_service(name, 3, A).unwrap();
+    let (native, owner, shard) = if interrupt == Interrupt::Takeover {
+        crate::test_support::current_native_metadata_service_with_kv_voters(name, 3, A)
+    } else {
+        crate::test_support::current_native_metadata_service(name, 3, A)
+    }
+    .unwrap();
     drop(owner);
+    let concurrent = !matches!(
+        interrupt,
+        Interrupt::None | Interrupt::BeforeSync | Interrupt::AfterSync
+    );
+    let (mut native, shard) = if concurrent {
+        let (native, shard) = crate::control_plane::switch_services(native, shard, Some((2, 3)));
+        crate::control_plane::raise_n(&native, &shard, 2);
+        (native, shard)
+    } else {
+        (native, shard)
+    };
     let primary = &shard.primary_node_id;
     let caller = &shard.replica_node_ids[0];
-    let mut placement =
-        crate::DfsPlacementPolicy::new(sinomo_core::DfsObjectPolicy::ReplicatedEventual, 2, 3)
-            .unwrap();
+    let outside = matches!(interrupt, Interrupt::Outside | Interrupt::BelowW);
+    if outside {
+        crate::control_plane::shrink(&native, &shard, caller, 2);
+    }
+    let mut placement = crate::DfsPlacementPolicy::new(
+        sinomo_core::DfsObjectPolicy::ReplicatedEventual,
+        if interrupt == Interrupt::WOne { 1 } else { 2 },
+        if outside || interrupt == Interrupt::WOne {
+            2
+        } else {
+            3
+        },
+    )
+    .unwrap();
     placement.required_node_ids.push(primary.clone());
+    if outside {
+        placement.required_node_ids.push(caller.clone());
+    }
     for path in [A, B] {
         let job = native
             .apply_placement_policy(
@@ -125,6 +208,260 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
         )
     });
     let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    let rpc = |message: &crate::DfsMessageCommand| {
+        native.rpc_result_future(
+            caller,
+            primary,
+            sinomo_core::network::ObjectRpcCall::value(
+                crate::dfs_message_rpc_request(message).unwrap(),
+            ),
+            deadline.saturating_duration_since(Instant::now()),
+        )
+    };
+    let receipt = |response: Result<sinomo_core::network::ObjectRpcResult, String>, id: &str| {
+        let response = response.unwrap_or_else(|error| panic!("{id} failed ({error})"));
+        let reply: crate::DfsMessageResponse = runtime
+            .block_on(response.into_materialized_value_response(64 * 1024))
+            .unwrap()
+            .decode_body()
+            .unwrap();
+        let answer = reply
+            .outbound_messages
+            .into_iter()
+            .find_map(|m| match m.message {
+                crate::DfsNetworkMessage::NamespaceResponse(answer) => Some(answer),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{id} had no namespace reply"));
+        assert_eq!(answer.request_id, id);
+        if reply.request_id == "b" {
+            // The live operation owns a normal foreground publication.
+            // Recovery of an abandoned prepare is exercised separately.
+            assert!(answer.committed_work.publish_metadata);
+            assert!(answer.committed_work.semantic_changes);
+            assert!(!answer.committed_work.repair_maintenance);
+        }
+        assert_eq!(
+            answer.result,
+            crate::DfsNamespaceResult::Applied,
+            "{answer:?}"
+        );
+        let Some(crate::DfsPosixCoordinationResult::FileWritten(receipt)) =
+            answer.posix_coordination_result
+        else {
+            panic!("{id} had no committed receipt")
+        };
+        receipt
+    };
+    if concurrent {
+        scheduler.concurrent_inline.store(true, Ordering::Release);
+        let member = if interrupt == Interrupt::BelowW {
+            caller
+        } else {
+            &shard.replica_node_ids[1]
+        };
+        let hold_reply = |object: &str, request: &str| {
+            let object = crate::DfsObjectId::new(object).unwrap();
+            let intent = crate::intent::stable_write_intent_id(caller, &object, request);
+            let operation_id = format!("write:{intent}");
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let (reached, observed) = mpsc::channel();
+            native.install_fault(crate::test_runtime::FaultRule {
+                source: Some(primary.clone()),
+                target: Some(member.clone()),
+                route: (interrupt == Interrupt::BelowW)
+                    .then(|| crate::DFS_DATA_STAGE_BLOB_ROUTE.into()),
+                call_id: None,
+                origin: None,
+                remaining_hits: 32,
+                action: crate::test_runtime::FaultAction::PauseAuthorityReply {
+                    operation_id: operation_id.clone(),
+                    reached,
+                    gate: gate.clone(),
+                },
+            });
+            (gate, observed, operation_id)
+        };
+        let _survivor_schedulers = (interrupt == Interrupt::Takeover).then(|| {
+            shard
+                .replica_node_ids
+                .iter()
+                .map(|node| {
+                    let scheduler = daemon_dfs_mutation_scheduler(native.data_dir(node)).unwrap();
+                    scheduler.concurrent_inline.store(true, Ordering::Release);
+                    scheduler
+                })
+                .collect::<Vec<_>>()
+        });
+        let commit_gate = (interrupt == Interrupt::Takeover).then(|| {
+            let object = crate::DfsObjectId::new(&base_b.object_id).unwrap();
+            let intent = crate::intent::stable_write_intent_id(caller, &object, "write-b");
+            crate::control_plane::hold_concurrent_commit(&native, &shard, format!("write:{intent}"))
+        });
+        let (gate_a, held_a, op_a) = hold_reply(&base_a.object_id, "write-a");
+        let hold_b = matches!(interrupt, Interrupt::HoldBoth | Interrupt::Simultaneous)
+            .then(|| hold_reply(&base_b.object_id, "write-b"));
+        let pending = |id: &str| {
+            let store = native.node_metadata(primary).unwrap();
+            let record = store.prepared_operation_record(id).unwrap().unwrap();
+            assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
+            record.digest.prepare_sequence
+        };
+        // For simultaneous arrival, hold both after content persistence.
+        // Neither writer may need the other one's peer send to get here.
+        let (stored, ready) = mpsc::channel();
+        let (release, start) = mpsc::channel();
+        let start = Mutex::new(start);
+        let barrier = (interrupt == Interrupt::Simultaneous).then(|| {
+            install_daemon_dfs_pre_dispatch_test_hook(
+                data,
+                Arc::new(move |point, cmd, _| {
+                    if matches!(
+                        point,
+                        DaemonDfsPreDispatchTestPoint::AfterInlineContentPersistence
+                    ) && cmd.is_some_and(|c| matches!(c.request_id.as_str(), "a" | "b"))
+                    {
+                        stored.send(()).unwrap();
+                        start
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .unwrap();
+                    }
+                    Ok(())
+                }),
+            )
+        });
+        let a = runtime.spawn(rpc(&first));
+        let simultaneous = barrier.as_ref().map(|_| {
+            let b = runtime.spawn(rpc(&second));
+            for _ in 0..2 {
+                ready
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("both bindings durable");
+            }
+            release.send(()).unwrap();
+            release.send(()).unwrap();
+            b
+        });
+        held_a
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("A reached receiver");
+        let seq = pending(&op_a);
+        let b = simultaneous.unwrap_or_else(|| runtime.spawn(rpc(&second)));
+        if let Some((gate_b, held_b, op_b)) = hold_b {
+            held_b
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("B reached receiver");
+            let seq_b = pending(&op_b);
+            assert_ne!(seq_b, seq);
+            if interrupt != Interrupt::Simultaneous {
+                assert!(seq_b > seq);
+            }
+            assert!(!a.is_finished() && !b.is_finished());
+            gate_b.add_permits(32);
+        }
+        let answer_b = receipt(runtime.block_on(b).unwrap(), "write-b");
+        assert_eq!(pending(&op_a), seq);
+        assert!(!a.is_finished());
+        if let Some(gate) = commit_gate {
+            crate::control_plane::check_concurrent_takeover(
+                &native,
+                &shard,
+                &op_a,
+                B,
+                &answer_b.version,
+            );
+            a.abort();
+            gate_a.add_permits(32);
+            gate.add_permits(32);
+            native.clear_faults();
+            drop((client, scheduler));
+            native.close().unwrap();
+            return;
+        }
+        assert_eq!(
+            client.posix_read_file_distributed(B).unwrap(),
+            vec![2; 4096]
+        );
+        drop(barrier);
+        if interrupt == Interrupt::Restart {
+            a.abort();
+            assert!(matches!(runtime.block_on(a), Err(error) if error.is_cancelled()));
+            assert_eq!(pending(&op_a), seq);
+            drop((client, scheduler));
+            native.stop_node(primary).unwrap();
+            gate_a.add_permits(32);
+            native.clear_faults();
+            native.reopen_node(primary.clone()).unwrap();
+            native
+                .wait_published_configuration_current(primary)
+                .unwrap();
+            let retry = |message: &crate::DfsMessageCommand| {
+                runtime.block_on(native.rpc_result_future(
+                    caller,
+                    primary,
+                    sinomo_core::network::ObjectRpcCall::value(
+                        crate::dfs_message_rpc_request(message).unwrap(),
+                    ),
+                    sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+                ))
+            };
+            assert_eq!(receipt(retry(&replay_b), "write-b"), answer_b);
+            let answer_a = receipt(retry(&replay_a), "write-a");
+            assert_eq!(answer_a.object_id, base_a.object_id);
+            let committed = native
+                .node_metadata(primary)
+                .unwrap()
+                .prepared_operation_record(&op_a)
+                .unwrap()
+                .unwrap();
+            assert_eq!(committed.status, DfsPreparedOperationStatus::Committed);
+            assert_eq!(committed.digest.prepare_sequence, seq);
+            let mut fresh = native.client(caller).unwrap();
+            assert_eq!(fresh.posix_read_file_distributed(B).unwrap(), vec![2; 4096]);
+            assert_eq!(fresh.posix_read_file_distributed(A).unwrap(), vec![1; 4096]);
+            drop(fresh);
+            native.close().unwrap();
+            return;
+        }
+        let answer_a = if interrupt == Interrupt::Depart {
+            a.abort();
+            assert!(matches!(runtime.block_on(a), Err(error) if error.is_cancelled()));
+            assert_eq!(pending(&op_a), seq);
+            scheduler.concurrent_inline.store(false, Ordering::Release);
+            gate_a.add_permits(32);
+            receipt(runtime.block_on(rpc(&replay_a)), "write-a")
+        } else {
+            gate_a.add_permits(32);
+            receipt(runtime.block_on(a).unwrap(), "write-a")
+        };
+        assert_eq!(answer_a.object_id, base_a.object_id);
+        assert_eq!(answer_b.object_id, base_b.object_id);
+        let committed = native
+            .node_metadata(primary)
+            .unwrap()
+            .prepared_operation_record(&op_a)
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.status, DfsPreparedOperationStatus::Committed);
+        assert_eq!(committed.digest.prepare_sequence, seq);
+        assert_eq!(
+            client.posix_read_file_distributed(A).unwrap(),
+            vec![1; 4096]
+        );
+        assert_eq!(
+            answer_a,
+            receipt(runtime.block_on(rpc(&replay_a)), "write-a")
+        );
+        assert_eq!(
+            answer_b,
+            receipt(runtime.block_on(rpc(&replay_b)), "write-b")
+        );
+        drop((client, scheduler));
+        native.close().unwrap();
+        return;
+    }
     let (events, observed) = mpsc::channel();
     let (resume_a, wait_a) = mpsc::channel();
     let (resume_b, wait_b) = mpsc::channel();
@@ -204,16 +541,6 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             Ok(())
         }),
     );
-    let rpc = |message: &crate::DfsMessageCommand| {
-        native.rpc_result_future(
-            caller,
-            primary,
-            sinomo_core::network::ObjectRpcCall::value(
-                crate::dfs_message_rpc_request(message).unwrap(),
-            ),
-            deadline.saturating_duration_since(Instant::now()),
-        )
-    };
     let expect = |phase| {
         let seen = observed
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -263,46 +590,12 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     };
     drop(hook);
     let phases = observed.try_iter().collect::<Vec<_>>();
-    let receipt = |response: Result<sinomo_core::network::ObjectRpcResult, String>, id: &str| {
-        let response = response.unwrap_or_else(|error| panic!("{id} failed ({error}), {phases:?}"));
-        let reply: crate::DfsMessageResponse = runtime
-            .block_on(response.into_materialized_value_response(64 * 1024))
-            .unwrap()
-            .decode_body()
-            .unwrap();
-        let answer = reply
-            .outbound_messages
-            .into_iter()
-            .find_map(|m| match m.message {
-                crate::DfsNetworkMessage::NamespaceResponse(answer) => Some(answer),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{id} had no namespace reply, {phases:?}"));
-        assert_eq!(answer.request_id, id);
-        if reply.request_id == "b" {
-            // The live operation owns a normal foreground publication.
-            // Recovery of an abandoned prepare is exercised separately.
-            assert!(answer.committed_work.publish_metadata);
-            assert!(answer.committed_work.semantic_changes);
-            assert!(!answer.committed_work.repair_maintenance);
-        }
-        assert_eq!(
-            answer.result,
-            crate::DfsNamespaceResult::Applied,
-            "{answer:?}, {phases:?}"
-        );
-        let Some(crate::DfsPosixCoordinationResult::FileWritten(receipt)) =
-            answer.posix_coordination_result
-        else {
-            panic!("{id} had no committed receipt, {phases:?}")
-        };
-        receipt
-    };
     let a = receipt(response_a, "write-a");
     let expected: &[&str] = match interrupt {
         Interrupt::None => &["commit A and prepare B synced", "publish B"],
         Interrupt::AfterSync => &["commit A and prepare B synced"],
         Interrupt::BeforeSync => &[],
+        _ => unreachable!("concurrent cases return above"),
     };
     assert_eq!(
         phases.as_slice(),

@@ -3025,3 +3025,133 @@ fn native_primary_records_a_restored_replica_without_its_write_set() {
     assert_eq!(read_bytes, bytes);
     runtime.close().unwrap();
 }
+
+/// Lose the primary after it answered B. Both survivors must still have
+/// both hidden prepares, so a published B cannot come from commit replay.
+pub(crate) fn check_concurrent_takeover(
+    runtime: &DfsTestRuntime,
+    config: &DfsMetadataShardConfig,
+    a: &str,
+    path: &str,
+    version: &str,
+) {
+    let p = &config.primary_node_id;
+    let [b, c] = config.replica_node_ids.as_slice() else {
+        unreachable!()
+    };
+    for node in [b, c] {
+        for id in ["write-a", "write-b"] {
+            wait_until(
+                "member retained the hidden prepare",
+                runtime,
+                &[node],
+                || {
+                    changes(runtime, node, config, id)
+                        .iter()
+                        .any(|held| held.status == DfsPreparedOperationStatus::Prepared)
+                },
+            );
+        }
+    }
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (reached, held) = mpsc::channel();
+    runtime.install_fault(FaultRule {
+        source: None,
+        target: None,
+        route: None,
+        call_id: None,
+        origin: None,
+        remaining_hits: 32,
+        action: FaultAction::PauseAuthorityReply {
+            operation_id: crate::metadata_records::recovery_operation_id(a, config.epoch + 1),
+            reached,
+            gate: gate.clone(),
+        },
+    });
+    runtime.partition_node(
+        p,
+        Partition {
+            kv: true,
+            dfs: true,
+        },
+    );
+    lose(runtime, &[b, c], p);
+    let successor = taken_over(runtime, config, p, b, c);
+    held.recv_timeout(EVENT_BOUND)
+        .expect("A reached its successor's receiver");
+    wait_until(
+        "successor commits B while A lacks its answer",
+        runtime,
+        &[b, c],
+        || {
+            changes(runtime, &successor, config, "write-b")
+                .iter()
+                .any(|held| held.status == DfsPreparedOperationStatus::Committed)
+        },
+    );
+    assert!(
+        !changes(runtime, &successor, config, "write-a")
+            .iter()
+            .any(|held| held.status == DfsPreparedOperationStatus::Committed)
+    );
+    let committed = changes(runtime, &successor, config, "write-b")
+        .into_iter()
+        .find(|r| r.status == DfsPreparedOperationStatus::Committed)
+        .unwrap();
+    let completion = committed.completed_request_completion.as_ref().unwrap();
+    assert!(crate::posix::owner_write::proves_completion(
+        &committed, completion
+    ));
+    let mut wrong = (*committed.payload).clone();
+    let Some(crate::DfsPreparedMetadataEffect::ResolvePreparedOperation { digest, .. }) =
+        wrong.metadata_effects.last_mut()
+    else {
+        panic!("missing predecessor")
+    };
+    digest.payload_digest.push('0');
+    assert!(!crate::posix::owner_write::proves_completion(
+        &wrong, completion
+    ));
+    let (stat, bytes) = read(runtime, b, path);
+    assert_eq!(stat.version.to_string(), version);
+    assert_eq!(bytes, vec![2; 4096]);
+    release(&gate);
+    wait_until(
+        "successor resolves A after release",
+        runtime,
+        &[b, c],
+        || {
+            changes(runtime, &successor, config, "write-a")
+                .iter()
+                .any(|held| held.status == DfsPreparedOperationStatus::Committed)
+        },
+    );
+}
+
+pub(crate) fn hold_concurrent_commit(
+    runtime: &DfsTestRuntime,
+    config: &DfsMetadataShardConfig,
+    operation_id: String,
+) -> Arc<tokio::sync::Semaphore> {
+    let [b, c] = config.replica_node_ids.as_slice() else {
+        unreachable!()
+    };
+    keep_with_paths(runtime, config, &[b, c]);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    for member in [b, c] {
+        runtime.install_fault(FaultRule {
+            source: Some(config.primary_node_id.clone()),
+            target: Some(member.clone()),
+            route: None,
+            call_id: None,
+            origin: Some(RpcOrigin::RegisteredHost),
+            remaining_hits: 32,
+            action: FaultAction::PauseExactWriteCommitPublication {
+                operation_id: operation_id.clone(),
+                gate: gate.clone(),
+                captured: Default::default(),
+            },
+        });
+    }
+    gate
+}

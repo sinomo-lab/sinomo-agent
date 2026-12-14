@@ -75,7 +75,7 @@ pub(super) fn switched_with_kv_voters(
     switch_services(runtime, config, rule)
 }
 
-pub(super) fn switch_services(
+pub(crate) fn switch_services(
     runtime: DfsTestRuntime,
     config: DfsMetadataShardConfig,
     rule: Option<(usize, usize)>,
@@ -129,13 +129,13 @@ pub(super) fn switch_services(
     (runtime, config)
 }
 
-pub(super) fn raise_n(runtime: &DfsTestRuntime, config: &DfsMetadataShardConfig, w: usize) {
+pub(crate) fn raise_n(runtime: &DfsTestRuntime, config: &DfsMetadataShardConfig, w: usize) {
     let change = build_metadata_write_set_raise_n(&cut(runtime, config), w).unwrap();
     submit(runtime, config, &change);
     assert_eq!(write_set_of(runtime, config).accepted_w(), w);
 }
 
-pub(super) fn shrink(
+pub(crate) fn shrink(
     runtime: &DfsTestRuntime,
     config: &DfsMetadataShardConfig,
     member: &NodeId,
