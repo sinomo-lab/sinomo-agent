@@ -1003,6 +1003,79 @@ fn native_abort_of_an_open_write_its_requester_took_over_after_early_ticks_is_an
     abort_of_an_open_write_its_requester_took_over("native-successor-abort-local-early", true);
 }
 
+/// An open write past a lost primary, written by the member `requester`:
+/// B took it over and completed it from a live copy of its bytes up to its
+/// final prepare, whose commit at B is held, so the prepare stays undecided
+/// and the write's row stays open at B's epoch. The requester's abort, sent
+/// once the hold ends, finishes that prepare and is answered with its
+/// commit, once: a write with a durable final prepare is never aborted.
+fn abort_meeting_a_final_prepare_its_successor_made(name: &str, requester: usize) {
+    let (runtime, config) = owned_shard(name);
+    let b = config.replica_node_ids[0].clone();
+    let requester = config.replica_node_ids[requester].clone();
+    let path = "/services/owned/aborted-prepared.txt";
+    let operation = "successor-abort-prepared";
+    let before = committed_before(&runtime, &config, path);
+    let intent_id = crate::intent::stable_write_intent_id(&requester, &before.object_id, operation);
+    let prepare = format!("write:{intent_id}");
+    let hold = crate::metadata_backend::prepared_operation::hold_prepared_commit(
+        &[shard_root(&runtime, &b, &config)],
+        &prepare,
+    );
+    let (mut writer, opened) = open_write_past_a_lost_primary(
+        &runtime, &config, &before, operation, &requester, &b, false,
+    );
+    assert_eq!(opened, intent_id);
+    wait_until(
+        "B prepares the write's final change",
+        &runtime,
+        &[&b],
+        || {
+            prepared_at(&runtime, &b, &config, &prepare)
+                == Some(crate::DfsPreparedOperationStatus::Prepared)
+        },
+    );
+    let open = intent_at(&runtime, &b, &config, &before.object_id, &intent_id).unwrap();
+    assert!(
+        crate::intent::write_intent_status_is_active(&open.status),
+        "the write's row stays open while its final prepare is undecided: {:?}",
+        open.status
+    );
+    drop(hold);
+    writer.set_transport_operation_deadline(Some(Instant::now() + EVENT_BOUND));
+    let answer = writer
+        .abort_pending_write(&intent_id)
+        .expect("the abort is answered with the commit of the write's final prepare");
+    assert_eq!(answer.state, crate::DfsWriteIntentState::Committed);
+    let (version, content) = assert_abort_answered_once(
+        &runtime, &config, &b, &before, &intent_id, &answer, operation,
+    );
+    assert_ne!(
+        prepared_at(&runtime, &b, &config, &prepare),
+        Some(crate::DfsPreparedOperationStatus::Prepared),
+        "the abort finished the write's final prepare"
+    );
+    drop(writer);
+    heal(&runtime, &config);
+    let (stat, bytes) = read(&runtime, &requester, path);
+    assert_eq!(stat.version, version, "the write committed once");
+    assert_eq!(bytes, content);
+    runtime.close().unwrap();
+}
+
+#[test]
+fn native_abort_meeting_a_final_prepare_at_a_successor_is_answered_with_the_commit() {
+    abort_meeting_a_final_prepare_its_successor_made("native-successor-abort-prepare", 1);
+}
+
+/// [`native_abort_meeting_a_final_prepare_at_a_successor_is_answered_with_the_commit`]
+/// where the requester's own node took over and prepared the final change
+/// from its own copy.
+#[test]
+fn native_abort_meeting_a_final_prepare_its_requester_made_is_answered_with_the_commit() {
+    abort_meeting_a_final_prepare_its_successor_made("native-successor-abort-own-prepare", 0);
+}
+
 /// An open write whose only copy is on the primary that wrote it: the
 /// primary's own client wrote it, the primary could stage it to neither
 /// member and answered it `Pending`, and the primary is lost. The member that
