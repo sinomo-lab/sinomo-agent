@@ -249,6 +249,8 @@ An unknown outcome is neither success nor failure. The caller retries the same o
 | Browser conditional replace | `DaemonDfsBrowserReplaceFileIfVersionOutcome::Unknown { detail }`, also used for a pending write and a possibly applied dispatch |
 | Same-shard namespace jobs and prepared-change recovery | the job stays `Running`; a recovery pass attempts every other body and reports itself incomplete so it runs again; an unknown caused by cancellation stops the pass, and `DfsError::is_cancellation` treats it as the cancellation it is |
 
+A recovery pass also goes past a body it cannot recover now. A typed refusal whose cause ends on its own event, such as a guard, a closed storage, a pending handoff or a delivery failure, leaves the pass incomplete like an unknown outcome, and the pass's owner answers with it after the other bodies had their turn. Any other error is recovery refusing the body itself under the shard's current record: the pass reports it (`dfs.metadata.prepare.recovery_held`) and later passes leave the body until that record changes or the node restarts. An owner that recovers the body for its own work, such as a request's admission or a publication finishing the earlier bodies over its rows, still tries it. The held body stays prepared and keeps its rows reserved.
+
 #### Shard write sets
 
 A shard on the write-set protocol keeps its configuration at

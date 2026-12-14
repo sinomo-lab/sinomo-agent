@@ -1774,8 +1774,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     )
                 })
                 .collect::<BTreeSet<_>>();
-            let recovered =
-                self.recover_durable_namespace_prepares_for_requests(&request_keys, max_requests)?;
+            let recovered = self.recover_durable_namespace_prepares_for_requests(
+                &request_keys,
+                max_requests,
+                true,
+            )?;
             report.scanned = report.scanned.saturating_add(recovered);
             report.resolved = report.resolved.saturating_add(recovered);
             report.remaining = report.remaining.saturating_sub(recovered);
@@ -2203,6 +2206,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 self.recover_durable_namespace_prepares_for_requests(
                     &request_keys,
                     request_keys.len(),
+                    false,
                 )?;
                 return self.admit_durable_namespace_request(
                     requester_node_id,

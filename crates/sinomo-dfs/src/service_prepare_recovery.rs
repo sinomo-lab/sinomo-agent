@@ -12,11 +12,50 @@ use crate::*;
 
 /// Result of one pass over durable prepares.
 pub(crate) struct DfsPreparedRecoveryPass {
-    /// False when cancellation stopped the pass or a body's commit outcome
-    /// stayed unknown, so the pass must run again.
+    /// False when cancellation stopped the pass, or a body's commit outcome
+    /// stayed unknown or a retryable refusal deferred its recovery, so the
+    /// pass must run again.
     pub(crate) completed: bool,
-    /// The first body whose commit outcome stayed unknown.
-    pub(crate) first_unknown: Option<DfsError>,
+    /// The first body whose commit outcome stayed unknown, or else the first
+    /// retryable refusal: what the pass's owner answers with.
+    pub(crate) first_unsettled: Option<DfsError>,
+}
+
+/// Whether recovery refused a body only for now: `error` is a typed refusal
+/// whose cause ends on its own event (a guard or fence, a closed or preparing
+/// storage, a pending handoff or configuration, a held placement permit, a
+/// moved record, an earlier body over its rows, a replica's state), or a
+/// failed delivery. The body is tried again on its owner's next pass. Any
+/// other error is recovery refusing the body itself under the shard's
+/// current record (see `prepare_recovery_holds.rs`).
+fn recovery_refusal_is_retryable(file_system_id: &DfsFileSystemId, error: &DfsError) -> bool {
+    match error {
+        DfsError::Network { .. }
+        | DfsError::NetworkDelivery { .. }
+        | DfsError::Distributed { .. }
+        | DfsError::ContentStore { .. }
+        | DfsError::InsufficientContentSpace { .. }
+        | DfsError::WriteConfigurationPending
+        | DfsError::MetadataShardMembershipHandoffParked { .. }
+        | DfsError::StoragePreparationPending { .. }
+        | DfsError::MetadataRejection { .. }
+        | DfsError::CommitContentRepairPending { .. }
+        | DfsError::StaleOwnerEpoch { .. }
+        | DfsError::Busy { .. }
+        | DfsError::PlacementPermitBusy { .. }
+        | DfsError::ShardStorageClosed { .. }
+        | DfsError::MountedMutationOutboxBusy { .. }
+        | DfsError::RecordWaitParked { .. }
+        | DfsError::ShardRecordChanged { .. }
+        | DfsError::ShardAnswerDue { .. }
+        | DfsError::PredecessorFinished { .. } => true,
+        // A retiring primary frozen for a handoff refuses until it ends.
+        DfsError::Metadata { message } => {
+            crate::maintenance::job_triggers::RefusingHandoff::in_refusal(file_system_id, message)
+                .is_some()
+        }
+        _ => false,
+    }
 }
 
 /// Journal order on each shard: a prepare recovers after the prepares its
@@ -57,8 +96,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     #[cfg(test)]
     pub(crate) fn recover_durable_namespace_prepares(&mut self) -> Result<(), DfsError> {
-        self.recover_durable_namespace_prepares_until_cancelled(&|| false)?;
-        Ok(())
+        // An unknown outcome leaves the body prepared; a retryable refusal
+        // is this caller's answer.
+        match self
+            .recover_durable_namespace_prepares_pass(&|| false)?
+            .first_unsettled
+        {
+            Some(error) if !error.is_commit_outcome_unknown() => Err(error),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn recover_durable_namespace_prepares_until_cancelled(
@@ -81,7 +127,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let Some(backend) = self.metadata_backend.as_ref() else {
             return Ok(DfsPreparedRecoveryPass {
                 completed: true,
-                first_unknown: None,
+                first_unsettled: None,
             });
         };
         let records = backend.list_prepared_operations()?;
@@ -103,7 +149,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let Some(backend) = self.metadata_backend.as_ref() else {
             return Ok(DfsPreparedRecoveryPass {
                 completed: true,
-                first_unknown: None,
+                first_unsettled: None,
             });
         };
         let listed = backend.list_prepared_operations()?;
@@ -144,7 +190,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let Some(backend) = self.metadata_backend.as_ref() else {
             return Ok(DfsPreparedRecoveryPass {
                 completed: true,
-                first_unknown: None,
+                first_unsettled: None,
             });
         };
         let records = backend.prepared_operations_on_shard(shard_id)?;
@@ -158,33 +204,91 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<DfsPreparedRecoveryPass, DfsError> {
         let mut pass = DfsPreparedRecoveryPass {
             completed: true,
-            first_unknown: None,
+            first_unsettled: None,
         };
+        let mut first_retryable = None;
         sort_prepared_operations(&mut records);
         for record in records {
             if should_cancel() {
                 pass.completed = false;
                 return Ok(pass);
             }
+            // A body recovery refused under this record waits for an event
+            // that can change that; this pass leaves it.
+            if crate::prepare_recovery_holds::is_held(&self.node_id, &record.digest)
+                && crate::prepare_recovery_holds::held_under(
+                    &self.node_id,
+                    &record.digest,
+                    self.recovery_record(&record.digest).as_ref(),
+                )
+            {
+                continue;
+            }
+            let digest = record.digest.clone();
             // Current complete bodies already seal W receipts and terminal
             // intent, so content and namespace use the same recovery decision.
+            // Each body has its own requirements: one that does not recover
+            // now leaves the others to recover.
             match self.recover_one_prepared_operation(record) {
                 Ok(_) => {}
                 Err(error) if error.is_commit_outcome_unknown() => {
                     // The other bodies are still attempted, but the pass is
                     // not complete: its owner runs recovery again.
                     let cancelled = error.is_cancellation();
-                    pass.first_unknown.get_or_insert(error);
+                    pass.first_unsettled.get_or_insert(error);
                     if cancelled {
                         pass.completed = false;
                         return Ok(pass);
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) if error.is_cancellation() => return Err(error),
+                Err(error) if recovery_refusal_is_retryable(&digest.file_system_id, &error) => {
+                    // Not now: the pass is not complete, and its owner runs
+                    // recovery again on its own events.
+                    first_retryable.get_or_insert(error);
+                }
+                Err(error) => self.hold_refused_prepare(&digest, &error),
             }
         }
-        pass.completed = pass.first_unknown.is_none() && !should_cancel();
+        if pass.first_unsettled.is_none() {
+            pass.first_unsettled = first_retryable;
+        }
+        pass.completed = pass.first_unsettled.is_none() && !should_cancel();
         Ok(pass)
+    }
+
+    /// The shard record recovery of `digest` runs under on this node, if the
+    /// node holds one.
+    fn recovery_record(
+        &self,
+        digest: &DfsPreparedOperationDigest,
+    ) -> Option<crate::DfsMetadataShardConfig> {
+        self.control_plane.as_ref()?;
+        self.retained_metadata_replica_context(&digest.file_system_id, &digest.shard_id)
+            .ok()
+            .flatten()
+            .map(|context| context.shard)
+    }
+
+    /// Report `digest`, a body recovery refused with `error`, and hold it
+    /// back from later passes under the shard's current record.
+    fn hold_refused_prepare(&self, digest: &DfsPreparedOperationDigest, error: &DfsError) {
+        let record = self.recovery_record(digest);
+        let attempts = crate::prepare_recovery_holds::hold(&self.node_id, digest, record.clone());
+        tracing::warn!(
+            target: "sinomo.dfs",
+            event = "dfs.metadata.prepare.recovery_held",
+            node = %self.node_id,
+            file_system = %digest.file_system_id,
+            shard = %digest.shard_id.0,
+            operation = %digest.operation_id,
+            owner_epoch = digest.owner_epoch,
+            prepare_sequence = digest.prepare_sequence,
+            record_epoch = ?record.as_ref().map(|record| record.epoch),
+            attempts,
+            %error,
+            "recovery refused a prepared body; later passes leave it until the shard's record changes"
+        );
     }
 
     /// Recover the live prepares of at most `max_requests` of `requests`,
@@ -192,10 +296,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// any. A request's prepares recover in journal order, its row prepares
     /// first; the first whose commit outcome stays unknown ends that
     /// request's turn, since what follows it depends on it.
+    ///
+    /// `pass` is maintenance's pass over pending requests. There, a body
+    /// that does not recover ends only its own request's turn: a body
+    /// recovery refuses is reported and held back (see
+    /// `prepare_recovery_holds.rs`), a held one is left, and the first
+    /// retryable refusal is returned once the other requests had theirs. A
+    /// request's own admission (`pass` false) is answered with the first
+    /// error, as its caller's own retry is the event that tries it again.
     pub(crate) fn recover_durable_namespace_prepares_for_requests(
         &mut self,
         requests: &BTreeSet<(DfsMetadataShardId, NodeId, String)>,
         max_requests: usize,
+        pass: bool,
     ) -> Result<usize, DfsError> {
         let Some(backend) = self.metadata_backend.as_ref() else {
             return Ok(0);
@@ -213,9 +326,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
         }
         let mut recovered = 0;
+        let mut first_retryable = None;
         for records in pending {
             let mut done_any = false;
             for record in records {
+                if pass
+                    && crate::prepare_recovery_holds::is_held(&self.node_id, &record.digest)
+                    && crate::prepare_recovery_holds::held_under(
+                        &self.node_id,
+                        &record.digest,
+                        self.recovery_record(&record.digest).as_ref(),
+                    )
+                {
+                    break;
+                }
+                let digest = record.digest.clone();
                 // An unknown outcome leaves the request pending; its admission
                 // answers the caller with that unknown outcome. Cancellation
                 // still stops this caller, which keeps the unfinished turn.
@@ -224,12 +349,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     Err(error) if error.is_commit_outcome_unknown() && !error.is_cancellation() => {
                         break;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) if !pass || error.is_cancellation() => return Err(error),
+                    Err(error) if recovery_refusal_is_retryable(&digest.file_system_id, &error) => {
+                        first_retryable.get_or_insert(error);
+                        break;
+                    }
+                    Err(error) => {
+                        self.hold_refused_prepare(&digest, &error);
+                        break;
+                    }
                 }
             }
             recovered += usize::from(done_any);
         }
-        Ok(recovered)
+        match first_retryable {
+            Some(error) => Err(error),
+            None => Ok(recovered),
+        }
     }
 
     /// Abort `record` if it is a row prepare of a request whose final
@@ -307,7 +443,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(true)
     }
 
+    /// Recover `record`, a prepared body, at this node if it is its shard's
+    /// primary. Whoever calls this for its own work tries the body even if
+    /// passes hold it back; a recovery ends that hold.
     pub(crate) fn recover_one_prepared_operation(
+        &mut self,
+        record: DfsPreparedOperationRecord,
+    ) -> Result<bool, DfsError> {
+        let digest = record.digest.clone();
+        let recovered = self.recover_prepared_operation_body(record)?;
+        if recovered {
+            crate::prepare_recovery_holds::release(&self.node_id, &digest);
+        }
+        Ok(recovered)
+    }
+
+    fn recover_prepared_operation_body(
         &mut self,
         record: DfsPreparedOperationRecord,
     ) -> Result<bool, DfsError> {

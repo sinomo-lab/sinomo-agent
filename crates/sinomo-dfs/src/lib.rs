@@ -174,6 +174,7 @@ mod posix;
 mod posix_model;
 mod posix_object;
 mod posix_path;
+mod prepare_recovery_holds;
 mod protocol;
 mod read_handoff;
 mod renewable_lease;

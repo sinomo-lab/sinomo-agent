@@ -520,10 +520,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let recovery = self
                 .recover_durable_namespace_prepares_pass_outside_pending_handoffs(should_cancel)?;
             if !recovery.completed {
-                // A live unknown prepare must be reported to the owner, not
-                // mistaken for callback cancellation (or a completed rebuild).
-                // Keep its hidden effects out of the hydration projection.
-                if let Some(unknown) = recovery.first_unknown {
+                // A live unknown prepare, or one a retryable refusal left
+                // for now, must be reported to the owner, not mistaken for
+                // callback cancellation (or a completed rebuild). Keep its
+                // hidden effects out of the hydration projection. A body
+                // recovery refused outright is held back and reported, and
+                // does not keep the rebuild from completing.
+                if let Some(unknown) = recovery.first_unsettled {
                     return Err(unknown);
                 }
                 return Ok(false);

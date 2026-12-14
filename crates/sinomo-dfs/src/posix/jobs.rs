@@ -210,8 +210,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 None => self.recover_durable_namespace_prepares_pass(&cancelled)?,
             };
             // A sealed move that has not committed must not be planned over;
-            // the job stays running and resumes once it commits.
-            if let Some(unknown) = pass.first_unknown {
+            // the job stays running and resumes once it commits. One that
+            // recovery refused outright is held back: its rows stay reserved,
+            // so a later step over them meets it rather than replanning them.
+            if let Some(unknown) = pass.first_unsettled {
                 return Err(unknown.into());
             }
             if !pass.completed {
