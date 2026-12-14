@@ -474,12 +474,12 @@ impl LocalSobjMetadataBackend {
             )
         };
         // Source, scope, complete body and target prefix have been checked
-        // under this shard writer. Only a new single prepare has independent
-        // holder and journal I/O. A duplicate still verifies its durable bytes.
+        // under this shard writer. Repeated frames still need byte verification
+        // and never qualify for the parallel append.
         let persisted = match holder {
             Some(holder)
-                if newly_persisted == 1
-                    && batch.entries.len() == 1
+                if newly_persisted == batch.entries.len()
+                    && self.holder_append_is_independent(&batch.entries, holder)
                     && matches!(
                         witness.as_ref().map(|w| &w.ack),
                         Some(JournalAck::Authority(_))
@@ -577,6 +577,41 @@ impl LocalSobjMetadataBackend {
         ));
         report.journal_ack = witness.filter(|_| ack_certified).map(|w| w.ack);
         Ok(report)
+    }
+
+    /// The authority witness binds the final prepare. Ordered suffix validation
+    /// has rolled back its temporary changes, so the holder check above saw the
+    /// pre-commit tables. The leading commit must leave that object's base,
+    /// versions and receipts alone. Use the same reservations as publication.
+    fn holder_append_is_independent(
+        &self,
+        entries: &[DfsMetadataJournalEntry],
+        holder: &crate::DfsCarriedHolderWrite<'_>,
+    ) -> bool {
+        let [prior, prepare] = entries else {
+            return entries.len() == 1;
+        };
+        let DfsMetadataMutation::CommitPreparedOperationV7 { digest, .. } = &prior.mutation else {
+            return false;
+        };
+        let DfsMetadataMutation::PrepareOperationV7 { record, .. } = &prepare.mutation else {
+            return false;
+        };
+        let Some(previous) = self.tables.prepared_operations_v7.get(&digest.operation_id) else {
+            return false;
+        };
+        previous.digest == *digest
+            && previous.status == crate::DfsPreparedOperationStatus::Prepared
+            && previous.owner_epoch == record.owner_epoch
+            && previous.terminal_intent.is_some()
+            && self
+                .tables
+                .namespace_prepare_object_owner_other_than(
+                    &record.file_system_id,
+                    holder.object_id(),
+                    &record.operation_id,
+                )
+                .is_none()
     }
 
     fn validate_ingress_counts(

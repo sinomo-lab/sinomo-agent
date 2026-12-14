@@ -60,16 +60,71 @@ fn native_holder_prepare_crash_between_flushes() {
         );
     }
 
-    for side in ["content", "journal"] {
-        let label = format!("native-holder-prepare-crash-{side}");
+    for (side, pair) in [
+        ("content", false),
+        ("journal", false),
+        ("content", true),
+        ("journal", true),
+        ("same-object", true),
+    ] {
+        let label = format!("native-holder-prepare-crash-{side}-{pair}");
         let (mut runtime, config) = shard(&label);
         let primary = &config.primary_node_id;
         let member = &config.replica_node_ids[0];
         let path = "/services/single/crash.bin";
         let bytes = b"one exact write across both crash windows";
-        let record = change_its_named_member_never_received(&runtime, &config, path, &label, bytes);
+        // Leave a real earlier write prepared at this member. Its commit
+        // travels in the same suffix as the next preparation.
+        let prior_path = if side == "same-object" {
+            path
+        } else {
+            "/services/single/prior.bin"
+        };
+        if pair {
+            runtime.install_fault(FaultRule {
+                source: Some(primary.clone()),
+                target: Some(member.clone()),
+                route: None,
+                call_id: None,
+                origin: None,
+                remaining_hits: 32,
+                action: FaultAction::PauseWriteCommitCarriage {
+                    gate: Arc::new(tokio::sync::Semaphore::new(0)),
+                    captured: Arc::new(Mutex::new(Vec::new())),
+                },
+            });
+            write(
+                &runtime,
+                primary,
+                prior_path,
+                b"prior content",
+                options(&[primary, member]),
+                "prior-write",
+            )
+            .unwrap();
+        }
+        // Keep both the background and foreground faults installed through
+        // shutdown so no catch-up can advance the member between observations.
+        fail_journal_calls(&runtime, &config, member);
+        let outcome = write_at_authority(
+            &runtime,
+            &config,
+            path,
+            bytes,
+            options(&[primary, member]),
+            &label,
+        );
+        assert!(
+            unknown_missing(&outcome)
+                .is_some_and(|(_, _, missing)| missing == vec![member.clone()]),
+            "{outcome:?}"
+        );
+        let record = change(&runtime, primary, &config, &label);
+        assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
         let cut = record_from(&runtime, &config, primary);
         runtime.stop_node(member).unwrap();
+        runtime.clear_faults();
+        assert!(!holds_content(&runtime, member, &record));
         let (command, confirmation) = probe_command(
             &runtime,
             &config,
@@ -87,14 +142,28 @@ fn native_holder_prepare_crash_between_flushes() {
             member: member.clone(),
             command,
         };
-        // Align the durable prefix to the actual prepare's predecessor. A
-        // catch-up batch has deliberately serial persistence.
+        // Align to the predecessor of the exact suffix being tested.
         let batch = &mut input.command.batch;
-        let prepare = batch
+        let count = if pair { 2 } else { 1 };
+        assert!(
+            batch.journal_frames.len() >= count,
+            "missing suffix for {label}"
+        );
+        let suffix = batch
             .journal_frames
-            .pop()
-            .expect("member lacks the hidden preparation");
-        assert_eq!(prepare.sequence, record.digest.prepare_sequence);
+            .split_off(batch.journal_frames.len() - count);
+        assert_eq!(
+            suffix.last().unwrap().sequence,
+            record.digest.prepare_sequence
+        );
+        if pair {
+            let prior = change(&runtime, primary, &config, "prior-write");
+            assert_eq!(prior.status, DfsPreparedOperationStatus::Committed);
+            assert_eq!(suffix[0].sequence, prior.digest.prepare_sequence + 1);
+            let previous = prepared_write_holders(&prior.payload).unwrap();
+            let next = prepared_write_holders(&record.payload).unwrap();
+            assert_eq!(previous.object_id == next.object_id, side == "same-object");
+        }
         if let Some(last) = batch.journal_frames.last() {
             let older = crate::DfsMetadataJournalFrameBatch {
                 shard_id: batch.shard_id.clone(),
@@ -114,7 +183,33 @@ fn native_holder_prepare_crash_between_flushes() {
                 crate::DfsMetadataJournalBatchResult::Applied
             );
         }
-        input.command.batch.journal_frames.push(prepare);
+        input.command.batch.journal_frames = suffix;
+        // A mismatched target must not start either durable operation.
+        let mut wrong = input.command.clone();
+        let prefix = &mut wrong.authority_probe.as_mut().unwrap().prepared_prefix;
+        let last = prefix.digest.pop().unwrap();
+        prefix.digest.push(if last == '0' { '1' } else { '0' });
+        let refused = input.deliver(wrong);
+        assert_ne!(
+            refused.result,
+            crate::DfsMetadataJournalBatchResult::Applied
+        );
+        assert!(refused.verified_authority_probe_id.is_none());
+        assert!(!holds_content(&runtime, member, &record));
+        if side == "same-object" {
+            // The leading commit publishes the overwrite's own base. Both
+            // frames are fresh, but the member must take the serial path.
+            let saved = HOLDER_SYNC_HOOK.replace(Some(|_| panic!("overlapped a dependent commit")));
+            let ack = input.deliver(input.command.clone());
+            HOLDER_SYNC_HOOK.set(saved);
+            assert_eq!(ack.result, crate::DfsMetadataJournalBatchResult::Applied);
+            assert_eq!(ack.verified_authority_probe_id, confirmation);
+            assert!(!ack.holder_content_missing);
+            assert!(holds_content(&runtime, member, &record));
+            runtime.reopen_node(member.clone()).unwrap();
+            runtime.close().unwrap();
+            continue;
+        }
         let dir = sinomo_testdir::TestDir::new(&label);
         let input_path = dir.path().join("input.json");
         std::fs::write(&input_path, serde_json::to_vec(&input).unwrap()).unwrap();
@@ -167,12 +262,16 @@ fn native_holder_prepare_crash_between_flushes() {
             assert_ne!(failed.result, crate::DfsMetadataJournalBatchResult::Applied);
             assert!(failed.verified_authority_probe_id.is_none());
         }
+        // At least one frame is now durable, even after an injected append
+        // failure. Exact retries must not launch a fresh overlap.
+        let saved = HOLDER_SYNC_HOOK.replace(Some(|_| panic!("overlapped a repeated frame")));
         for _ in 0..2 {
             let ack = input.deliver(input.command.clone());
             assert_eq!(ack.result, crate::DfsMetadataJournalBatchResult::Applied);
             assert_eq!(ack.verified_authority_probe_id, confirmation);
             assert!(!ack.holder_content_missing);
         }
+        HOLDER_SYNC_HOOK.set(saved);
         assert!(holds_content(&runtime, member, &record));
         runtime.reopen_node(member.clone()).unwrap();
         let stat = write(
@@ -190,6 +289,9 @@ fn native_holder_prepare_crash_between_flushes() {
         let (read_stat, data) = read(&runtime, member, path);
         assert_eq!(stat.version, read_stat.version);
         assert_eq!(data, bytes);
+        if pair {
+            assert_eq!(read(&runtime, member, prior_path).1, b"prior content");
+        }
         runtime.close().unwrap();
     }
 }

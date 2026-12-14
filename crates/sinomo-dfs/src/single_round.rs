@@ -193,6 +193,10 @@ pub struct DfsCarriedHolderWrite<'a> {
 }
 
 impl DfsCarriedHolderWrite<'_> {
+    pub(crate) fn object_id(&self) -> &DfsObjectId {
+        &self.write.object_id
+    }
+
     pub(crate) fn storage_allowed<B: DfsMetadataBackend + ?Sized>(&self, backend: &B) -> bool {
         match holder_content_fence(backend, self.content, self.member, &self.write) {
             Ok(None) => return true,
@@ -343,7 +347,22 @@ pub(crate) fn persist_holder_batch(
     work: Option<DfsCarriedHolderWrite<'_>>,
 ) -> crate::metadata_error::Result<crate::DfsMetadataReplicaApplyReport> {
     if let Some(work) = work {
-        if let (Some(probe), [entry]) = (probe, decoded.batch().entries.as_slice())
+        // A replica one commit behind receives that commit and the next
+        // prepare together. Only the ingest writer can establish whether
+        // the two fresh frames leave the holder's storage fences independent.
+        let prepare = match decoded.batch().entries.as_slice() {
+            [entry] => Some(entry),
+            [prior, entry]
+                if matches!(
+                    prior.mutation,
+                    DfsMetadataMutation::CommitPreparedOperationV7 { .. }
+                ) =>
+            {
+                Some(entry)
+            }
+            _ => None,
+        };
+        if let (Some(probe), Some(entry)) = (probe, prepare)
             && let DfsMetadataMutation::PrepareOperationV7 { record, .. } = &entry.mutation
             && record.status == crate::DfsPreparedOperationStatus::Prepared
             && record.digest.prepare_sequence == entry.sequence
