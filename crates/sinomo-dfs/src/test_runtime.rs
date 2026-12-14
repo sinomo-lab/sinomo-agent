@@ -5349,19 +5349,22 @@ impl DfsTestRuntime {
         }
         let active = active.decode::<DfsMetadataShardConfig>()?;
         let proof = proof.decode::<crate::DfsMetadataShardMembershipHandoffProof>()?;
-        let Some(head) = handoff.required_head_watermark.as_ref() else {
-            return Ok(None);
-        };
+        // A shard that never published a head, such as a born one before its
+        // first handoff, requires none: its frozen journal is authenticated
+        // from its genesis below.
+        let head = handoff.required_head_watermark.as_ref();
         if active != handoff.desired_shard
             || proof.handoff_id != handoff.handoff_id
             || proof.cause != handoff.cause
             || proof.retiring_shard != handoff.retiring_shard
             || proof.desired_shard != handoff.desired_shard
-            || head.file_system_id != handoff.retiring_shard.file_system_id
-            || head.shard_id != handoff.retiring_shard.shard_id
-            || head.primary_node_id != handoff.retiring_shard.primary_node_id
-            || head.epoch != handoff.retiring_shard.epoch
-            || proof.journal_sequence < head.journal_sequence
+            || head.is_some_and(|head| {
+                head.file_system_id != handoff.retiring_shard.file_system_id
+                    || head.shard_id != handoff.retiring_shard.shard_id
+                    || head.primary_node_id != handoff.retiring_shard.primary_node_id
+                    || head.epoch != handoff.retiring_shard.epoch
+                    || proof.journal_sequence < head.journal_sequence
+            })
             || proof.journal_sequence < handoff.required_prepared_sequence
             || proof.state_fingerprint.is_empty()
             || !crate::control_plane::metadata_shard_membership_handoff_acknowledgements_are_safe(
@@ -5422,10 +5425,17 @@ impl DfsTestRuntime {
         // The request's published watermark can precede the actual freeze.
         // Authenticate every intervening immutable native frame; sequence
         // advancement alone cannot prove that the frozen head extends it.
-        let Some(mut prefix) = DfsMetadataPrefixProof::from_digest(
-            head.journal_sequence,
-            head.state_fingerprint.clone(),
-        ) else {
+        // With no published head, every frame from the empty genesis prefix.
+        let start = match head {
+            Some(head) => DfsMetadataPrefixProof::from_digest(
+                head.journal_sequence,
+                head.state_fingerprint.clone(),
+            ),
+            None => Some(crate::metadata_records::dfs_metadata_prefix_proof_genesis(
+                &shard,
+            )),
+        };
+        let Some(mut prefix) = start else {
             return Ok(None);
         };
         while prefix.journal_sequence < proof.journal_sequence {
