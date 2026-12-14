@@ -224,6 +224,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             {
                 continue;
             }
+            // A destination's adoption prepare is recovered when its move's
+            // coordinator sends the adoption again, under the source's claim
+            // of it (see `posix/cross_shard/source_reservation.rs`).
+            if crate::metadata_records::is_adoption_operation_id(&record.digest.operation_id) {
+                continue;
+            }
             let digest = record.digest.clone();
             // Current complete bodies already seal W receipts and terminal
             // intent, so content and namespace use the same recovery decision.

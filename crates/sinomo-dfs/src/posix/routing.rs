@@ -1019,9 +1019,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         placement: Option<crate::placement::AdmittedPlacement>,
     ) -> Result<()> {
         let _source_scope = match operation {
-            DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } => {
-                Some(self.source_adoption.install(source_offer.clone()))
-            }
+            DfsNamespaceOperation::AdoptObjectAtPath {
+                source_offer: Some(source_offer),
+                ..
+            } => Some(self.source_adoption.install(source_offer.clone())),
+            DfsNamespaceOperation::AdoptObjectAtPath {
+                source: Some(source),
+                ..
+            } => Some(self.source_adoption.install_reservation((**source).clone())),
             _ => None,
         };
         if let DfsNamespaceOperation::ContentReference { request } = operation {
@@ -1327,6 +1332,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             DfsNamespaceOperation::AdoptObjectAtPath {
                 source_offer: _,
+                source: _,
                 object,
                 source_path,
                 pin_transfer_id,

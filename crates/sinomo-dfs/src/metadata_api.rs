@@ -2596,6 +2596,21 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         path: &str,
     ) -> Result<Vec<DfsNamespaceJobRecord>>;
 
+    /// Whether the source family reservation `job_id` on `shard_id` still
+    /// fences its family.
+    fn source_family_reservation_fences(
+        &self,
+        shard_id: &DfsMetadataShardId,
+        job_id: &str,
+    ) -> Result<bool>;
+
+    /// The outcome of the adoption chain `scope` names, from this copy of
+    /// its shard's rows.
+    fn adoption_outcome_on_shard(
+        &self,
+        scope: &crate::DfsPreparedOperationScope,
+    ) -> Result<crate::source_adoption::DfsSourceAdoptionOutcome>;
+
     fn get_namespace_job(&self, job_id: &str) -> Result<Option<DfsNamespaceJobRecord>>;
 
     /// Read the job and outstanding prepares over its row from one coordinator

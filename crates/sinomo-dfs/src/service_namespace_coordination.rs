@@ -187,7 +187,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // The stamped shard must be the one that holds the job the phase
         // names, where the phase names it.
         let job_path: &str = match operation {
-            DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } => {
+            DfsNamespaceOperation::AdoptObjectAtPath {
+                source: Some(source),
+                ..
+            } => &source.binding.job_root,
+            DfsNamespaceOperation::AdoptObjectAtPath {
+                source_offer: Some(source_offer),
+                ..
+            } => {
                 let job = &source_offer.job_offer.job_config;
                 if job.file_system_id != command.file_system_id || job.shard_id != stamp.shard_id {
                     return Ok(Some(format!(

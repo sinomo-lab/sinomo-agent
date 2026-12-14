@@ -33,6 +33,83 @@ pub struct NativeHeldMetadataSnapshotV1 {
 }
 
 impl LocalSobjMetadataBackend {
+    /// The refusal of `payload` by a source family reservation on this
+    /// shard that fences rows it would change (see
+    /// [`DfsMetadataTables::source_reservation_refusal`]), reported as the
+    /// guard that refused it.
+    fn source_reservation_refusal(
+        &self,
+        payload: &DfsPreparedOperationPayload,
+    ) -> Option<MetadataBackendError> {
+        let refusal = self.tables.source_reservation_refusal(payload)?;
+        crate::maintenance::guard_waits::report_refusing_guard(
+            crate::maintenance::guard_waits::DfsRefusingGuard::SourceReservation {
+                job_id: refusal.job_id,
+                shard_id: self.shard_id.clone(),
+                path: refusal.path.clone(),
+            },
+        );
+        Some(MetadataBackendError::SourceFamilyFenced { path: refusal.path })
+    }
+
+    /// A body that creates a source family reservation reserves the family
+    /// it captured: under this writer, the shard's own rows of the moved
+    /// object must still be exactly those rows, at the head the reservation
+    /// names, with no write open on it. Otherwise the body is refused and the
+    /// move plans its reservation again.
+    fn validate_new_source_family_reservations(
+        &self,
+        payload: &DfsPreparedOperationPayload,
+    ) -> Result<()> {
+        for effect in &payload.metadata_effects {
+            let crate::DfsPreparedMetadataEffect::PutNamespaceJob { job } = effect else {
+                continue;
+            };
+            if job.kind != crate::DfsNamespaceJobKind::SourceFamilyReservation
+                || self.tables.namespace_jobs.contains_key(&job.job_id)
+                || self.tables.namespace_job_receipts.contains_key(&job.job_id)
+            {
+                continue;
+            }
+            let Some(reservation) = job.source_family_reservation() else {
+                return Err(MetadataBackendError::Serde(
+                    "source family reservation changes its declared shape".into(),
+                ));
+            };
+            let changed = || MetadataBackendError::SourceFamilyChanged {
+                path: reservation.source_path.clone(),
+            };
+            let family: crate::DfsCrossShardSourceFamily =
+                match crate::metadata_shard_migration::collect_object_shard_migration_bundle(
+                    self,
+                    &reservation.object_id,
+                    OBJECT_LOCAL_METADATA_PAGE_SIZE,
+                ) {
+                    Ok(bundle) => bundle.into(),
+                    Err(MetadataBackendError::UnknownObject { .. }) => return Err(changed()),
+                    Err(error) => return Err(error),
+                };
+            let head = &reservation.expected_source;
+            let open_write = family.intents.iter().any(|intent| {
+                matches!(intent.status, crate::DfsWriteIntentStatus::Staging)
+                    || (matches!(intent.status, crate::DfsWriteIntentStatus::ReceiptsPending)
+                        && intent.target_version != head.version)
+            });
+            if family.source_object != *head
+                || crate::namespace::metadata_path(&family.source_object.path)
+                    != crate::namespace::metadata_path(&reservation.source_path)
+                || open_write
+                || crate::metadata_records::source_family_digest(&family)?
+                    != reservation.family_digest
+            {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LocalSobjMetadataBackend {
     /// Negative ingress observation from this actual resident writer's current
     /// certified/materialized cut. It never opens a writer, recovers a suffix,
     /// syncs, certifies readable bytes or clears uncertainty.
@@ -214,6 +291,18 @@ impl LocalSobjMetadataBackend {
         {
             return Err(refusal);
         }
+        if !self
+            .tables
+            .prepared_operations_v7
+            .contains_key(&payload.operation_id)
+            && !self
+                .tables
+                .prepared_operation_evictions
+                .contains_key(&payload.operation_id)
+            && let Some(refusal) = self.source_reservation_refusal(&payload)
+        {
+            return Err(refusal);
+        }
         if self
             .instance_authority_epoch
             .is_some_and(|epoch| epoch != payload.owner_epoch)
@@ -366,6 +455,7 @@ impl LocalSobjMetadataBackend {
 
         self.tables.validate_parent_count_writes(&payload)?;
         crate::namespace_counts::validate_new_counted_publication(&self.tables, &payload)?;
+        self.validate_new_source_family_reservations(&payload)?;
         let digest = DfsPreparedOperationDigest::at_sequence(&payload, self.next_sequence.max(1))?;
         let source_family = source
             .map(|source| source.validate_for(&payload, &digest))
@@ -557,6 +647,12 @@ impl LocalSobjMetadataBackend {
             && record.status == crate::DfsPreparedOperationStatus::Prepared
             && let Some(refusal) =
                 crate::publication_guard::fenced_source_rows_refusal(&scope, &record.payload)
+        {
+            return Err(refusal);
+        }
+        if let Some(record) = self.tables.prepared_operations_v7.get(&digest.operation_id)
+            && record.status == crate::DfsPreparedOperationStatus::Prepared
+            && let Some(refusal) = self.source_reservation_refusal(&record.payload)
         {
             return Err(refusal);
         }
@@ -2452,6 +2548,9 @@ fn validate_metadata_effects(
                 )?;
             }
             E::PutNamespaceJob { job } => {
+                if job.kind == crate::DfsNamespaceJobKind::SourceFamilyReservation {
+                    tables.validate_source_family_reservation_step(job, record)?;
+                }
                 crate::service_restore_jobs::validate_content_copy_job(job)?;
                 if let Some(previous) = tables.namespace_jobs.get(&job.job_id) {
                     crate::service_restore_jobs::validate_content_copy_job_transition(
@@ -2469,6 +2568,9 @@ fn validate_metadata_effects(
                 }
             }
             E::PutNamespaceJobReceipt { receipt } => {
+                if receipt.kind == crate::DfsNamespaceJobKind::SourceFamilyReservation {
+                    tables.validate_source_family_reservation_settlement(receipt, record)?;
+                }
                 crate::service_restore_jobs::validate_content_copy_job_receipt(receipt)?;
             }
             E::MergeContentReferenceOutcomeRetention { retention, .. } => {

@@ -305,6 +305,11 @@ impl TargetScope<'_> {
                 old_path,
             } => self.owns_object(moved_object) || self.owns(old_path),
             Frame::CrossShardHardlinkAdopt { alias, .. } => self.owns_object(alias),
+            Frame::SourceFamilyReservation { reservation } => {
+                self.owns_object(&reservation.expected_source)
+                    || self.owns(&reservation.source_path)
+                    || self.owns_object(&reservation.destination)
+            }
             Frame::CrossShardHardlinkTargetFenceInstall { fence, source_path } => {
                 self.owns(source_path)
                     || self.owns(&fence.root_path)

@@ -2715,13 +2715,39 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
         let _namespace_plan = self.namespace_execution.begin_independent_planning();
-        if let DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } = &command.operation
+        if let DfsNamespaceOperation::AdoptObjectAtPath {
+            source_offer: Some(source_offer),
+            ..
+        } = &command.operation
             && (requester_node_id != source_offer.job_offer.coordinator_node_id
                 || command.requesting_node_id != source_offer.job_offer.coordinator_node_id)
         {
             return Err(DfsError::Metadata {
                 message: "source adoption requester is not its original coordinator".into(),
             });
+        }
+        // A reserved adoption comes only from the current primary of its
+        // job's shard, the move's coordinator.
+        if let DfsNamespaceOperation::AdoptObjectAtPath {
+            source: Some(source),
+            ..
+        } = &command.operation
+        {
+            let coordinator = self
+                .namespace_shards_for_exact_paths(
+                    &command.file_system_id,
+                    [source.binding.job_root.as_str()],
+                )?
+                .into_iter()
+                .next()
+                .map(|shard| shard.primary_node_id);
+            if coordinator.as_ref() != Some(&requester_node_id)
+                || command.requesting_node_id != requester_node_id
+            {
+                return Err(DfsError::Metadata {
+                    message: "source adoption requester is not its original coordinator".into(),
+                });
+            }
         }
         let placement = match self.namespace_execution.placement.take() {
             Some(crate::placement::PlacementAdmission::Namespace(cut))
@@ -4876,6 +4902,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn forget_answered_remote_reads(&mut self, request_id: &str) {
         let marker = format!("/{request_id}|");
         self.answered_remote_reads
+            .retain(|key, _| !key.starts_with('|') && !key.contains(&marker));
+        self.answered_source_adoption_calls
             .retain(|key, _| !key.starts_with('|') && !key.contains(&marker));
     }
 

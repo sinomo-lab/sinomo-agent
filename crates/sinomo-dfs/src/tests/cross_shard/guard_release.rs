@@ -637,8 +637,11 @@ fn guard_release_an_adoption_into_a_locked_path_waits_instead_of_conflicting() {
 /// paced: each re-send waits for the step's re-send timer, whose backoff
 /// doubles, and an admission release on R does not make it due; once a
 /// reply arrives the job completes, answered from what the first delivery
-/// did. The rule loses four replies; the transport may deliver a call whose
-/// reply is lost twice, so it covers at least two of the job's sends.
+/// did. The adoption's reply is lost once; the step then asks S for the
+/// outcome of the adoption S claimed the move's reservation for, and the
+/// rule loses three of those replies, so at least two of the step's sends
+/// are paced by its timer (the transport may deliver a call whose reply is
+/// lost twice).
 #[test]
 fn guard_release_an_undecided_phase_is_sent_again_at_its_timer_pace() {
     let (mut cluster, _) = disjoint_shard_cluster("native-guard-release-undecided");
@@ -660,17 +663,22 @@ fn guard_release_an_undecided_phase_is_sent_again_at_its_timer_pace() {
     let (job, pause) = start_origin_less_job_paused(&cluster, "/x4", |service| {
         let _ = service.posix_rename("/x4", "/services/f/x4");
     });
-    cluster
-        ._runtime
-        .install_fault(crate::test_runtime::FaultRule {
-            source: Some(r.clone()),
-            target: Some(s.clone()),
-            route: Some(crate::DFS_DATA_NAMESPACE_ROUTE.into()),
-            call_id: None,
-            origin: None,
-            remaining_hits: 4,
-            action: crate::test_runtime::FaultAction::LoseReplyAfterDispatch,
-        });
+    for (route, hits) in [
+        (crate::DFS_DATA_NAMESPACE_ROUTE, 1),
+        (crate::source_adoption::SOURCE_ADOPTION_ROUTE, 3),
+    ] {
+        cluster
+            ._runtime
+            .install_fault(crate::test_runtime::FaultRule {
+                source: Some(r.clone()),
+                target: Some(s.clone()),
+                route: Some(route.into()),
+                call_id: None,
+                origin: None,
+                remaining_hits: hits,
+                action: crate::test_runtime::FaultAction::LoseReplyAfterDispatch,
+            });
+    }
     release_paused_job(&cluster, pause);
     let owner = DfsReadOwner::Job(job.clone());
     wait_for("the first undecided answer parks the step", || {
@@ -691,16 +699,18 @@ fn guard_release_an_undecided_phase_is_sent_again_at_its_timer_pace() {
         parked_at.elapsed() < FIRST,
         "the release came before the first backoff ended, so only it could have made the step due"
     );
-    // The spent rule is removed once four deliveries lost their replies, so a
-    // later send is answered.
+    // Each spent rule is removed once its deliveries lost their replies, so
+    // a later send is answered.
+    let mut spent = 0;
     wait_for("four replies are lost", || {
-        cluster._runtime.remove_faults_matching(|rule| {
+        spent += cluster._runtime.remove_faults_matching(|rule| {
             rule.remaining_hits == 0
                 && matches!(
                     rule.action,
                     crate::test_runtime::FaultAction::LoseReplyAfterDispatch
                 )
-        }) == 1
+        });
+        spent == 2
     });
     let ended = wait_job_ended(&cluster, &job);
     let paced = parked_at.elapsed();

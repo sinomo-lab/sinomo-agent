@@ -1741,6 +1741,29 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
             .move_destination_reservations_covering(file_system_id, path)
     }
 
+    fn source_family_reservation_fences(
+        &self,
+        shard_id: &DfsMetadataShardId,
+        job_id: &str,
+    ) -> Result<bool> {
+        if shard_id != &self.shard_id {
+            return Err(MetadataBackendError::Serde(
+                "source reservation physical shard mismatch".into(),
+            ));
+        }
+        Ok(self
+            .current_tables_snapshot()?
+            .fencing_source_family_reservation(job_id)
+            .is_some())
+    }
+
+    fn adoption_outcome_on_shard(
+        &self,
+        scope: &crate::DfsPreparedOperationScope,
+    ) -> Result<crate::source_adoption::DfsSourceAdoptionOutcome> {
+        self.source_adoption_outcome(scope, None, None)
+    }
+
     fn get_namespace_job(&self, job_id: &str) -> Result<Option<DfsNamespaceJobRecord>> {
         let tables = self.current_tables_snapshot()?;
         Ok(tables.namespace_jobs.get(job_id).cloned())

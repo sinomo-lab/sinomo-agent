@@ -978,7 +978,13 @@ pub enum DfsNamespaceOperation {
     AdoptObjectAtPath {
         /// Current live source custody offer. Deserialization grants no
         /// permission; the target claims it from the authenticated source actor.
-        source_offer: crate::DfsSourceAdoptionOffer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_offer: Option<crate::DfsSourceAdoptionOffer>,
+        /// The source family reservation this adoption adopts. The target
+        /// claims it at the source shard's current primary before it prepares
+        /// the adoption; deserialization grants no permission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Box<crate::DfsSourceFamilyRef>>,
         object: DfsObjectMetadata,
         source_path: String,
         /// Stable identity for the pin-family handoff. It remains unchanged

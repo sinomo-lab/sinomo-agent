@@ -82,9 +82,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         operation: &DfsNamespaceOperation,
     ) -> posix_model::Result<Option<DfsPosixCoordinationResult>> {
         let _source_scope = match operation {
-            DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } => {
-                Some(self.source_adoption.install(source_offer.clone()))
-            }
+            DfsNamespaceOperation::AdoptObjectAtPath {
+                source_offer: Some(source_offer),
+                ..
+            } => Some(self.source_adoption.install(source_offer.clone())),
+            DfsNamespaceOperation::AdoptObjectAtPath {
+                source: Some(source),
+                ..
+            } => Some(self.source_adoption.install_reservation((**source).clone())),
             _ => None,
         };
         self.ensure_namespace_operation_not_reserved_by_directory_move(operation)?;
@@ -150,6 +155,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
             DfsNamespaceOperation::AdoptObjectAtPath {
                 source_offer: _,
+                source: _,
                 object,
                 source_path,
                 pin_transfer_id: Some(pin_transfer_id),
@@ -175,6 +181,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         ),
                     }));
                 }
+                // A prepare of it a lost primary of this shard left is
+                // recovered first, under the source's claim of it.
+                self.recover_reserved_adoption(object)?;
                 // A re-sent adoption is answered from its own recorded
                 // adoption, whatever has happened at the destination since.
                 // One still prepared is finished below, through the claim of

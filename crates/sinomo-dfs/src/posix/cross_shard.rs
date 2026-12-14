@@ -40,6 +40,7 @@ pub use destination_reservation::DfsDirectoryMoveScanRefusal;
 #[cfg(test)]
 pub(crate) use destination_reservation::fail_directory_move_scan_of;
 mod parent_counts;
+mod source_reservation;
 #[cfg(test)]
 pub(crate) use parent_counts::{
     ParentCountTestPoint, hold_parent_apply_commit, install_parent_count_test_hook,
@@ -545,6 +546,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         moved.changed_at_unix_nanos =
             now_unix_nanos().max(source.changed_at_unix_nanos.saturating_add(1));
         moved.version = next_version(&source.version);
+        let moved_for_reservation = moved.clone();
         let job = match self.namespace_job(&job_id)? {
             Some(job) => job,
             None => {
@@ -578,7 +580,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             old_path: from.clone(),
                         },
                         DfsNamespaceJobFrame::CrossShardAdopt {
-                            moved_object: moved,
+                            moved_object: moved.clone(),
                             old_path: from.clone(),
                             promotion_alias: promotion_alias.clone(),
                             destination_primary_node_id: destination_primary,
@@ -593,7 +595,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
             }
         };
-        self.persist_namespace_job(&job)?;
+        // A new file move reserves its family in the body that creates the
+        // job; a job that exists already reserved it, or keeps the
+        // source-session custody it was created with.
+        let reserved = match self.namespace_job(&job.job_id)? {
+            None => self.persist_reserved_file_move_job(
+                &job,
+                &source,
+                &moved_for_reservation,
+                promotion_alias.as_ref(),
+            )?,
+            Some(_) => false,
+        };
+        if !reserved {
+            self.persist_namespace_job(&job)?;
+        }
         self.drive_cross_shard_namespace_job(job)
     }
 
@@ -1506,9 +1522,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         frame_object: &DfsObjectMetadata,
         old_path: &str,
+        promotion_alias: Option<&DfsNamespaceObjectPrecondition>,
         job: &DfsNamespaceJobRecord,
     ) -> Result<Option<DfsNamespaceJobRecord>> {
         let old_path = normalize_posix_path(old_path)?;
+        // A step that reserved its family runs from its reservation, read
+        // before any path state.
+        if self
+            .run_reserved_adopt_step(frame_object, &old_path, job, promotion_alias)?
+            .is_some()
+        {
+            return Ok(None);
+        }
         let target_path = normalize_posix_path(&frame_object.path)?;
         let phase_key = Self::cross_shard_job_phase_operation_id(
             job,
@@ -1925,86 +1950,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 job,
             );
         }
-        let (
-            mut versions,
-            version_pins,
-            receipts,
-            intents,
-            intent_receipts,
-            intent_receipt_retention,
-            content_reference_outcomes,
-            content_reference_outcome_retention,
-            advisory_lock_state,
-        ) = source_family
-            .as_ref()
-            .map(|family| {
-                (
-                    family.versions.clone(),
-                    family.version_pins.clone(),
-                    family.receipts.clone(),
-                    family.intents.clone(),
-                    family.intent_receipts.clone(),
-                    family.intent_receipt_retention.clone(),
-                    family.content_reference_outcomes.clone(),
-                    family.content_reference_outcome_retention.clone(),
-                    family.advisory_lock_state.clone(),
-                )
-            })
-            .ok_or_else(|| {
-                DfsPosixError::Dfs(DfsError::Metadata {
-                    message: "current cross-shard adoption lost its complete source family".into(),
-                })
-            })?;
-        if !content_reference_outcomes.is_empty()
-            || content_reference_outcome_retention.is_some()
-            || versions.iter().any(|version| {
-                !version.retention.is_empty()
-                    || !version.module_metadata.is_empty()
-                    || version.content_durability.is_some()
-            })
-        {
-            self.require_file_history_shard_support(&moved.file_system_id, &moved.path)
-                .map_err(DfsPosixError::from)?;
-        }
-        let mut moved_version = cross_shard_object_version_record(moved);
-        if let Some(source_version) = source_family.as_ref().and_then(|family| {
-            family
-                .versions
-                .iter()
-                .find(|version| version.version == family.source_object.version)
-        }) && source_version.content_durability.is_some()
-        {
-            if source_version.file_system_id != moved.file_system_id
-                || source_version.object_id != moved.object_id
-                || source_version.content_hash != moved.content_hash
-                || source_version.size_bytes != moved.content_size_bytes
-            {
-                return Err(DfsPosixError::Dfs(DfsError::Metadata {
-                    message:
-                        "cross-shard metadata move cannot change the recorded content identity"
-                            .into(),
-                }));
-            }
-            moved_version.content_durability = source_version.content_durability.clone();
-        }
-        for (namespace, order) in
-            crate::metadata_summary::retention_orders_for_versions(versions.iter())
-        {
-            let state = moved_version.retention.entry(namespace).or_default();
-            state.order = state.order.max(order);
-        }
-        if let Some(existing) = versions.iter_mut().find(|version| {
-            version.object_id == moved_version.object_id && version.version == moved_version.version
-        }) {
-            if existing.content_durability.is_none() {
-                existing.content_durability = moved_version.content_durability;
-            }
-        } else {
-            versions.push(moved_version);
-        }
-        let version_pin_set_fingerprint =
-            crate::protocol::cross_shard_version_pin_set_fingerprint(moved, &version_pins)
-                .map_err(DfsPosixError::from)?;
         let target_cfg = match local_preparation.as_ref() {
             Some(plan) => plan.target_config.clone(),
             None => self
@@ -2067,26 +2012,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     message: "clustered source adoption lacks its native owned capture".into(),
                 })
             })?;
+            let family = source_family.as_ref().ok_or_else(|| {
+                DfsPosixError::Dfs(DfsError::Metadata {
+                    message: "current cross-shard adoption lost its complete source family".into(),
+                })
+            })?;
+            let operation = self.adoption_operation_for_family(
+                moved,
+                source_path,
+                family,
+                Some(source_offer),
+                None,
+            )?;
             let result = self.route_cross_shard_job_phase_with_result(
                 job,
                 &format!("adopt-object-family\0{}\0{source_path}", moved.object_id),
                 primary,
-                DfsNamespaceOperation::AdoptObjectAtPath {
-                    source_offer,
-                    object: moved.clone(),
-                    source_path: source_path.to_string(),
-                    pin_transfer_id: Some(pin_transfer_id.clone()),
-                    versions,
-                    version_pins,
-                    version_pin_set_fingerprint: Some(version_pin_set_fingerprint),
-                    receipts,
-                    intents,
-                    intent_receipts,
-                    intent_receipt_retention,
-                    content_reference_outcomes,
-                    content_reference_outcome_retention,
-                    advisory_lock_state,
-                },
+                operation,
             )?;
             match result {
                 Some(DfsPosixCoordinationResult::ObjectFamilyAdoption {
@@ -2112,6 +2054,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 } else {
                     0
                 },
+                None,
             )?;
         }
         if pin_transfer_installed {
@@ -2123,6 +2066,117 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             )?;
         }
         Ok(())
+    }
+
+    /// The adoption of `family` as `moved` at its destination, with the
+    /// source custody the destination claims it under.
+    fn adoption_operation_for_family(
+        &mut self,
+        moved: &DfsObjectMetadata,
+        source_path: &str,
+        family: &crate::DfsCrossShardSourceFamily,
+        source_offer: Option<crate::DfsSourceAdoptionOffer>,
+        source: Option<Box<crate::DfsSourceFamilyRef>>,
+    ) -> Result<DfsNamespaceOperation> {
+        let (
+            mut versions,
+            version_pins,
+            receipts,
+            intents,
+            intent_receipts,
+            intent_receipt_retention,
+            content_reference_outcomes,
+            content_reference_outcome_retention,
+            advisory_lock_state,
+        ) = Some(family)
+            .map(|family| {
+                (
+                    family.versions.clone(),
+                    family.version_pins.clone(),
+                    family.receipts.clone(),
+                    family.intents.clone(),
+                    family.intent_receipts.clone(),
+                    family.intent_receipt_retention.clone(),
+                    family.content_reference_outcomes.clone(),
+                    family.content_reference_outcome_retention.clone(),
+                    family.advisory_lock_state.clone(),
+                )
+            })
+            .ok_or_else(|| {
+                DfsPosixError::Dfs(DfsError::Metadata {
+                    message: "current cross-shard adoption lost its complete source family".into(),
+                })
+            })?;
+        if !content_reference_outcomes.is_empty()
+            || content_reference_outcome_retention.is_some()
+            || versions.iter().any(|version| {
+                !version.retention.is_empty()
+                    || !version.module_metadata.is_empty()
+                    || version.content_durability.is_some()
+            })
+        {
+            self.require_file_history_shard_support(&moved.file_system_id, &moved.path)
+                .map_err(DfsPosixError::from)?;
+        }
+        let mut moved_version = cross_shard_object_version_record(moved);
+        if let Some(source_version) = Some(family).and_then(|family| {
+            family
+                .versions
+                .iter()
+                .find(|version| version.version == family.source_object.version)
+        }) && source_version.content_durability.is_some()
+        {
+            if source_version.file_system_id != moved.file_system_id
+                || source_version.object_id != moved.object_id
+                || source_version.content_hash != moved.content_hash
+                || source_version.size_bytes != moved.content_size_bytes
+            {
+                return Err(DfsPosixError::Dfs(DfsError::Metadata {
+                    message:
+                        "cross-shard metadata move cannot change the recorded content identity"
+                            .into(),
+                }));
+            }
+            moved_version.content_durability = source_version.content_durability.clone();
+        }
+        for (namespace, order) in
+            crate::metadata_summary::retention_orders_for_versions(versions.iter())
+        {
+            let state = moved_version.retention.entry(namespace).or_default();
+            state.order = state.order.max(order);
+        }
+        if let Some(existing) = versions.iter_mut().find(|version| {
+            version.object_id == moved_version.object_id && version.version == moved_version.version
+        }) {
+            if existing.content_durability.is_none() {
+                existing.content_durability = moved_version.content_durability;
+            }
+        } else {
+            versions.push(moved_version);
+        }
+        let version_pin_set_fingerprint =
+            crate::protocol::cross_shard_version_pin_set_fingerprint(moved, &version_pins)
+                .map_err(DfsPosixError::from)?;
+        Ok(DfsNamespaceOperation::AdoptObjectAtPath {
+            source_offer,
+            source,
+            object: moved.clone(),
+            source_path: source_path.to_string(),
+            pin_transfer_id: Some(
+                crate::protocol::cross_shard_pin_transfer_id(moved, source_path)
+                    .map_err(DfsPosixError::from)?,
+            ),
+            versions,
+            version_pins,
+            version_pin_set_fingerprint: Some(version_pin_set_fingerprint),
+            receipts,
+            intents,
+            intent_receipts,
+            intent_receipt_retention,
+            content_reference_outcomes,
+            content_reference_outcome_retention,
+            advisory_lock_state,
+        })
     }
 
     fn finish_completed_source_adoption_phase(
@@ -3362,6 +3416,27 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                     | crate::DfsParentCountPhase::Settling
                             )
                         });
+                    if structured {
+                        match self.refuse_reserved_adoption(
+                            &job,
+                            moved_object,
+                            old_path,
+                            error.to_string(),
+                        )? {
+                            Some(true) => return Err(error),
+                            Some(false) => {
+                                // The claimed adoption is still undecided:
+                                // the job runs on, and the step settles it.
+                                self.namespace_execution.record_job();
+                                return Err(DfsPosixError::Dfs(DfsError::Distributed {
+                                    message: format!(
+                                        "destination refused a claimed adoption: {error}"
+                                    ),
+                                }));
+                            }
+                            None => {}
+                        }
+                    }
                     if structured
                         && (!parent_effects_issued
                             || (job.kind == DfsNamespaceJobKind::RenameDirectoryAcrossShardPrimaries
@@ -3443,10 +3518,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     moved_object,
                     old_path,
                     destination_primary_node_id,
-                    ..
+                    promotion_alias,
                 } => {
                     let _ = destination_primary_node_id;
-                    match self.run_cross_shard_adopt_for_job(&moved_object, &old_path, &job) {
+                    match self.run_cross_shard_adopt_for_job(
+                        &moved_object,
+                        &old_path,
+                        promotion_alias.as_ref(),
+                        &job,
+                    ) {
                         Ok(Some(saved)) => {
                             self.persist_namespace_job(&saved)?;
                             self.record_job_answers(&saved.answer_entries);
@@ -3643,7 +3723,25 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     // coordinator terminal commit, never a Running empty job.
                     let finishing_parent_plan = matches!(&frame, DfsNamespaceJobFrame::CrossShardDirFinish { count_plan: Some(counts), .. } if counts.parent_participants.is_some());
                     if !finishing_parent_plan {
-                        self.persist_namespace_job(&job)?;
+                        // A move's completion settles its released
+                        // reservation in the same checkpoint.
+                        let settle = match &frame {
+                            DfsNamespaceJobFrame::CrossShardComplete {
+                                moved_object,
+                                old_path,
+                            } => self.reserved_adoption_settlement(&job, moved_object, old_path)?,
+                            _ => Vec::new(),
+                        };
+                        if settle.is_empty() {
+                            self.persist_namespace_job(&job)?;
+                        } else {
+                            self.persist_namespace_job_with(&job, |_| {
+                                Ok(super::jobs::DfsJobBodyExtras {
+                                    effects: settle,
+                                    ..Default::default()
+                                })
+                            })?;
+                        }
                     }
                     #[cfg(test)]
                     if hardlink_alias_commit_frame {
@@ -3759,6 +3857,35 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<()> {
         self.clear_metadata_lookup_cache();
         let old_path = normalize_posix_path(old_path)?;
+        // A move that reserved its family retired its source in the body
+        // that released the reservation, whichever prepare of the
+        // destination's adoption chain committed.
+        match self.reserved_adoption_retired(job, moved_object, &old_path)? {
+            Some(true) => {
+                if let Some(backend) = self.metadata_backend.as_mut()
+                    && let Ok(family) =
+                        backend.capture_cross_shard_source_family(&moved_object.object_id, &old_path)
+                    && family.source_object.kind == DfsObjectKind::Tombstone
+                {
+                    self.record_moved_entry_answer(&family.source_object, None);
+                }
+                self.apply_metadata_object_to_service_state(moved_object.clone())?;
+                self.clear_metadata_lookup_cache();
+                if touch_parent {
+                    self.touch_parent_directory_if_local_primary(&old_path)?;
+                }
+                return Ok(());
+            }
+            Some(false) => {
+                return Err(DfsPosixError::Dfs(DfsError::Distributed {
+                    message: format!(
+                        "move of {} completes only once its source is retired",
+                        moved_object.object_id
+                    ),
+                }));
+            }
+            None => {}
+        }
         // Native adoption retires the original source before this frame runs.
         // Observe that exact committed effect on its known physical shard before
         // attempting to recapture a family whose live authority row is gone.
@@ -3946,6 +4073,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 &family,
                 None,
                 source_parent_delta,
+                None,
             )?;
         }
         self.clear_metadata_lookup_cache();
@@ -3978,6 +4106,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         family: &crate::DfsCrossShardSourceFamily,
         transfer_id: Option<&str>,
         source_parent_delta: i64,
+        reservation: Option<DfsNamespaceJobRecord>,
     ) -> Result<()> {
         let source_scope = self.metadata_effect_scope_for_object(
             &family.source_object,
@@ -4061,7 +4190,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 payload.normalize();
             }
         }
-        payload.expected_journal_sequence = Some(plan.expected_journal_sequence);
+        match reservation {
+            // The reservation released in the same body orders the
+            // retirement: the kernel takes it only from the claimed row the
+            // fence kept the family under, so no journal cut is pinned and a
+            // successor recovers the body as it is.
+            Some(job) => {
+                payload
+                    .metadata_effects
+                    .push(crate::DfsPreparedMetadataEffect::PutNamespaceJob { job });
+                payload.normalize();
+            }
+            None => payload.expected_journal_sequence = Some(plan.expected_journal_sequence),
+        }
         let retired = source_retirement_tombstone(&payload.metadata_effects, old_path);
         self.publish_metadata_effect_payload(payload)?;
         if let Some(retired) = retired {
@@ -4556,6 +4697,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             family_effects.extend(destination_reservation.take().map(|job| {
                 crate::DfsPreparedMetadataEffect::PutNamespaceJob { job }
             }));
+            // The adoption of a reserved family is prepared only under the
+            // destination's claim of it.
+            self.claim_reserved_source_family(object)?;
             let mut visible_version = cross_shard_object_version_record(object);
             visible_version.content_durability = versions
                 .iter()

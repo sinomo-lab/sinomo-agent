@@ -10,10 +10,9 @@ use super::commit_native_tests::{
     catch_up, directory, hold_replies, primary, release, shard_root, switch_services,
 };
 use super::takeover_driver_native_tests::{keep_with_paths, lose};
-use super::takeover_loss_native_tests::{record_from, shard_events, wait_until};
+use super::takeover_loss_native_tests::{record_from, wait_until};
 use super::takeover_native_tests::{prepare_unknown, shard_id_of};
 use super::*;
-use crate::DfsMetadataTakeoverEvent;
 use crate::source_adoption::{DfsSourceAdoptionOutcome as Outcome, actor_for_root};
 use crate::test_runtime::executor;
 use crate::test_support::DfsTestRuntime;
@@ -207,16 +206,273 @@ fn successor_outcome(
         .map_err(|error| error.to_string())
 }
 
-/// The target shard's primary stops after the target prepared an adoption
-/// and before it commits: the prepare is durable on both other members, and
-/// a member takes over. The successor holds no witness of the source's
-/// claim, so it answers from its rows. The prepare can still commit, so the
-/// adoption is active there: the source keeps its custody and the source
-/// family stays fenced, through reconciliation as well. Once the chain is
-/// aborted, the outcome follows it: the source releases its custody and the
-/// fence ends with it.
+use crate::DfsSourceFamilyReservationState as State;
+
+/// Record the steps of a source family reservation that `node` publishes, in
+/// order, as its attempt and state, and hold the first claim's body until the
+/// returned sender lets it go on: the receiver reports the claimed scope. A
+/// body is seen before its prepare; one that is no step from the last one
+/// recorded, a claim computed from a row that an earlier body then changed,
+/// is refused by the kernel and not recorded.
+#[allow(clippy::type_complexity)]
+fn record_reservation_steps(
+    runtime: &DfsTestRuntime,
+    node: &NodeId,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<(u32, State)>>>,
+    std::sync::mpsc::Receiver<DfsPreparedOperationScope>,
+    std::sync::mpsc::SyncSender<()>,
+    Box<dyn std::any::Any + Send>,
+) {
+    let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u32, State)>::new()));
+    let recorded = std::sync::Arc::clone(&steps);
+    let last = std::sync::Mutex::new(None::<crate::DfsSourceFamilyReservation>);
+    let (claimed, claim_seen) = std::sync::mpsc::sync_channel(1);
+    let (proceed, proceed_seen) = std::sync::mpsc::sync_channel::<()>(1);
+    let stop = std::sync::Mutex::new(Some((claimed, proceed_seen)));
+    let hook = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        runtime.data_dir(node),
+        std::sync::Arc::new(move |point, _, _| {
+            let crate::runtime_host::DaemonDfsPreDispatchTestPoint::BeforeMetadataEffectPrepare {
+                payload,
+            } = point
+            else {
+                return Ok(());
+            };
+            let next = payload.metadata_effects.iter().find_map(|effect| match effect {
+                DfsPreparedMetadataEffect::PutNamespaceJob { job } => {
+                    job.source_family_reservation().cloned()
+                }
+                _ => None,
+            });
+            let Some(next) = next else {
+                return Ok(());
+            };
+            let step = (next.attempt, next.state.clone());
+            {
+                let mut last = last.lock().unwrap();
+                // A body prepared again, or one no step from the last.
+                if last
+                    .as_ref()
+                    .is_none_or(|last| *last != next && last.may_become(&next))
+                {
+                    recorded.lock().unwrap().push(step.clone());
+                    *last = Some(next);
+                }
+            }
+            if let (_, State::Claimed { target }) = step
+                && let Some((claimed, proceed)) = stop.lock().unwrap().take()
+            {
+                claimed.send(target).unwrap();
+                // Ends on the go-ahead, or when the test drops it.
+                let _ = proceed.recv();
+            }
+            Ok(())
+        }),
+    );
+    (steps, claim_seen, proceed, Box::new(hook))
+}
+
+/// The services shard switched to the write-set protocol with P its
+/// primary and B and C its other members, the users and root shards moved to
+/// B, and a file written at `from` on B: a move from `from` into services is
+/// coordinated by B, its source shard's primary, so the loss of P, the
+/// target shard's primary, takes neither with it.
+fn move_coordinated_by_b(
+    name: &str,
+    from: &str,
+) -> (
+    DfsTestRuntime,
+    DfsMetadataShardConfig,
+    NodeId,
+    NodeId,
+    NodeId,
+    crate::DfsStat,
+) {
+    let (runtime, _service, config) =
+        crate::test_support::current_native_metadata_service_with_kv_voters(name, 3, "/services")
+            .unwrap();
+    drop(_service);
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    let c = config.replica_node_ids[1].clone();
+    for shard_id in ["root", "users"] {
+        let shard = runtime
+            .metadata_shards()
+            .unwrap()
+            .into_iter()
+            .find(|shard| shard.shard_id == shard_id)
+            .unwrap();
+        let replicas = std::iter::once(shard.primary_node_id.clone())
+            .chain(shard.replica_node_ids.iter().cloned())
+            .filter(|node| *node != b)
+            .collect();
+        runtime
+            .reassign_metadata_shard(&shard.file_system_id, shard_id, b.clone(), replicas)
+            .unwrap();
+    }
+    let (runtime, config) = switch_services(runtime, config, None);
+    assert_eq!(config.primary_node_id, p);
+    let moved = runtime
+        .client(&b)
+        .unwrap()
+        .posix_write_file(
+            from,
+            b"bytes a lost target claimed",
+            crate::DfsWriteOptions::replicated_eventual(vec![b.clone()]),
+        )
+        .unwrap();
+    for member in [&b, &c] {
+        catch_up(&runtime, &config, member);
+    }
+    (runtime, config, p, b, c, moved)
+}
+
+/// The target shard's primary claims a move's reservation and is lost
+/// before it prepares the adoption: its claim reaches the source, and no
+/// member holds a prepare. The successor reports the claimed adoption
+/// inactive; the coordinator gives the claim back at the next attempt and
+/// sends the adoption again, which the successor claims at its own epoch
+/// and adopts. The move finishes once, with no `recover:` replacement.
 #[test]
-fn native_adoption_prepared_at_a_lost_target_stays_active_at_its_successor() {
+fn native_claim_of_a_lost_target_that_prepared_nothing_is_given_back_and_claimed_again() {
+    let from = "/users/claim-target-loss.txt";
+    let to = "/services/claim-target-loss.txt";
+    let (mut runtime, config, p, b, c, moved) =
+        move_coordinated_by_b("native-claim-target-loss", from);
+    let (steps, claim_seen, proceed, hook) = record_reservation_steps(&runtime, &b);
+    let mut requester = runtime.client(&b).unwrap();
+    // A bound for the test only.
+    requester.set_transport_operation_deadline(Some(Instant::now() + Duration::from_secs(90)));
+    let first = std::thread::scope(|scope| {
+        let rename = scope.spawn(move || requester.posix_rename(from, to));
+        let claimed_scope = claim_seen
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the target claims the reservation");
+        assert_eq!(claimed_scope.owner_epoch, config.epoch);
+        // P is cut off before its claim's answer reaches it: the claim
+        // commits at the source, and P prepares nothing.
+        keep_with_paths(&runtime, &config, &[&b, &c]);
+        runtime.partition_node(
+            &p,
+            crate::test_runtime::Partition {
+                kv: true,
+                dfs: true,
+            },
+        );
+        proceed.send(()).unwrap();
+        drop(proceed);
+        lose(&runtime, &[&b, &c], &p);
+        wait_until("a member takes over", &runtime, &[&b, &c], || {
+            record_from(&runtime, &config, &b).shard.primary_node_id != p
+        });
+        // The call may end either way: once the move finishes, or at its
+        // bound. The move itself is the job's.
+        let _ = rename.join().unwrap();
+        claimed_scope
+    });
+    let successor = record_from(&runtime, &config, &b).shard;
+    let s = successor.primary_node_id.clone();
+    assert_eq!(successor.epoch, config.epoch + 1);
+    let users_copy = |node: &NodeId| {
+        let shard = crate::DfsMetadataShardId::new("users");
+        let root = crate::local_dfs_metadata_shard_path(runtime.data_dir(node), &shard);
+        crate::LocalSobjMetadataBackend::open_for_inspection(shard, root)
+            .unwrap()
+            .export_table_snapshot()
+            .unwrap()
+            .tables
+    };
+    wait_until("the move finishes", &runtime, &[&b, &c], || {
+        let tables = users_copy(&b);
+        tables.namespace_jobs.iter().all(|job| {
+            job.kind != crate::DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries
+                || job.status == crate::DfsNamespaceJobStatus::Completed
+        }) && tables
+            .namespace_job_receipts
+            .iter()
+            .any(|receipt| receipt.kind == crate::DfsNamespaceJobKind::SourceFamilyReservation)
+    });
+    drop(hook);
+    // Given back once, at the next attempt, and claimed again by the
+    // successor at its epoch for the same adoption.
+    let steps = steps.lock().unwrap().clone();
+    let again = DfsPreparedOperationScope {
+        owner_epoch: successor.epoch,
+        ..first.clone()
+    };
+    assert!(
+        matches!(steps.as_slice(), [
+            (0, State::Bound),
+            (0, State::Claimed { target: claimed }),
+            (1, State::Bound),
+            (1, State::Claimed { target: reclaimed }),
+            (1, State::Released { outcome: crate::DfsSourceFamilyReservationOutcome::Committed { digest, .. } }),
+        ] if *claimed == first && *reclaimed == again && digest.operation_id == first.operation_id
+            && digest.owner_epoch == successor.epoch),
+        "{steps:?}"
+    );
+    // The successor's own prepare committed; nothing of P's epoch did.
+    let outcome = crate::LocalSobjMetadataBackend::open_for_inspection(
+        shard_id_of(&successor),
+        shard_root(&runtime, &s, &successor),
+    )
+    .unwrap()
+    .source_adoption_outcome(&again, None, None)
+    .unwrap();
+    assert!(
+        matches!(&outcome, Outcome::Committed { digest, .. }
+            if digest.operation_id == again.operation_id && digest.owner_epoch == again.owner_epoch),
+        "{outcome:?}"
+    );
+    let mut reader = runtime.client(&b).unwrap();
+    assert_eq!(reader.posix_stat_distributed(to).unwrap().object_id, moved.object_id);
+    assert!(matches!(
+        reader.posix_stat_distributed(from),
+        Err(crate::DfsPosixError::NotFound { .. })
+    ));
+    drop(reader);
+    let tables = users_copy(&b);
+    assert_eq!(
+        tables
+            .namespace_jobs
+            .iter()
+            .filter(|job| job.kind == crate::DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries)
+            .map(|job| job.status.clone())
+            .chain(
+                tables
+                    .namespace_job_receipts
+                    .iter()
+                    .filter(|receipt| {
+                        receipt.kind == crate::DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries
+                    })
+                    .map(|receipt| receipt.status.clone()),
+            )
+            .collect::<Vec<_>>(),
+        [crate::DfsNamespaceJobStatus::Completed],
+        "the move finished once"
+    );
+    assert!(
+        tables
+            .namespace_jobs
+            .iter()
+            .all(|job| job.source_family_reservation().is_none()),
+        "the reservation is settled"
+    );
+    runtime.close().unwrap();
+}
+
+/// The target shard's primary stops after it prepared a move's adoption
+/// and before it commits it: the prepare is durable on both other members,
+/// and a member takes over. Generic recovery leaves the adoption prepare to
+/// its move: the coordinator finds the reservation claimed for it, the
+/// successor reports the claimed adoption active, and the coordinator sends
+/// the adoption again. The successor reads the claim from the source and
+/// recovers the prepare under its `recover:` id; that replacement's commit
+/// is the claimed adoption's, and the coordinator retires the source from
+/// it. The move finishes once.
+#[test]
+fn native_adoption_prepared_at_a_lost_target_is_recovered_when_its_move_sends_it_again() {
     let name = "native-adopt-target-loss";
     let (runtime, _service, config) =
         crate::test_support::current_native_metadata_service_with_kv_voters(name, 3, "/services")
@@ -258,53 +514,36 @@ fn native_adoption_prepared_at_a_lost_target_stays_active_at_its_successor() {
     for member in [&b, &c] {
         catch_up(&runtime, &config, member);
     }
-    let source = actor_for_root(&runtime.data_dir(&b).root()).unwrap();
-    // The target holds its claim until the test holds every acknowledgement
-    // of what it prepares next: its request row commits first, unheld.
-    let (claimed, claim_seen) = std::sync::mpsc::channel();
-    let (proceed, proceed_seen) = std::sync::mpsc::channel::<()>();
-    crate::source_adoption::observe_next_claim(&runtime.data_dir(&p).root(), move |_, offer| {
-        claimed.send(offer.clone()).unwrap();
-        // Ends on the go-ahead, or when the test drops it after a failure.
-        let _ = proceed_seen.recv();
-    });
+    // B holds the claim of the move's reservation until the test holds every
+    // acknowledgement of the adoption P prepares under it.
+    let (steps, claim_seen, proceed, hook) = record_reservation_steps(&runtime, &b);
     let mut requester = runtime.client(&b).unwrap();
-    // A bound for the test only: the move itself ends when its target stops.
+    // A bound for the test only.
     requester.set_transport_operation_deadline(Some(Instant::now() + Duration::from_secs(90)));
-    let (offer, claim, moved_result) = std::thread::scope(|scope| {
+    let scope = std::thread::scope(|scope| {
         let rename = scope.spawn(move || requester.posix_rename(from, to));
-        let offer = claim_seen
+        let claimed_scope = claim_seen
             .recv_timeout(Duration::from_secs(60))
-            .expect("the target claims the source");
-        assert_eq!(offer.source_node_id, b);
-        assert_eq!(offer.target_config, config);
-        // The target's adoption prepare reaches B and C; P hears neither
-        // acknowledgement, so it never commits.
+            .expect("the target claims the reservation");
+        assert_eq!(claimed_scope.shard_id, shard_id_of(&config));
+        assert_eq!(claimed_scope.owner_epoch, config.epoch);
+        // The adoption P prepares under the claim reaches B and C; P hears
+        // neither acknowledgement, so it never commits.
         let gates = [&b, &c].map(|member| hold_replies(&runtime, &config, member));
         proceed.send(()).unwrap();
         drop(proceed);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let claim = loop {
-            let claim = source
-                .held_source_custody(&offer)
-                .and_then(|held| held.claim)
-                .filter(|(_, _, bound)| bound.is_some());
-            if let Some(claim) = claim.filter(|(scope, _, bound)| {
-                [&b, &c].into_iter().all(|member| {
-                    prepared_record(&runtime, member, &config, &scope.operation_id)
-                        .is_some_and(|record| Some(&record.digest) == bound.as_ref())
-                })
-            }) {
-                break claim;
-            }
+        while ![&b, &c].into_iter().all(|member| {
+            prepared_record(&runtime, member, &config, &claimed_scope.operation_id)
+                .is_some_and(|record| record.status == DfsPreparedOperationStatus::Prepared)
+        }) {
             assert!(
                 Instant::now() < deadline,
-                "both members never hold the target's adoption prepare: custody {:?}; prepares {:?}",
-                source.held_source_custody(&offer),
+                "both members never hold the target's adoption prepare: {:?}",
                 [&p, &b, &c].map(|node| prepared_operations(&runtime, node, &config)),
             );
             std::thread::sleep(Duration::from_millis(100));
-        };
+        }
         keep_with_paths(&runtime, &config, &[&b, &c]);
         runtime.stop_node(&p).unwrap();
         for gate in &gates {
@@ -314,83 +553,75 @@ fn native_adoption_prepared_at_a_lost_target_stays_active_at_its_successor() {
         wait_until("a member takes over", &runtime, &[&b, &c], || {
             record_from(&runtime, &config, &b).shard.primary_node_id != p
         });
-        (offer, claim, rename.join().unwrap())
+        // The call may end either way: once the move finishes, or at its
+        // bound. The move itself is the job's.
+        let _ = rename.join().unwrap();
+        claimed_scope
     });
-    assert!(
-        moved_result.is_err(),
-        "the move cannot finish without its target: {moved_result:?}"
-    );
-    let (scope, hash, bound) = claim;
-    let bound = bound.unwrap();
+    drop(hook);
     let successor = record_from(&runtime, &config, &b).shard;
     let s = successor.primary_node_id.clone();
     assert_eq!(successor.epoch, config.epoch + 1);
-    wait_until("the successor activates", &runtime, &[&b, &c], || {
-        !shard_events(&runtime, &s, &config, DfsMetadataTakeoverEvent::ACTIVATED).is_empty()
+    // B is the users shard's primary, the move's coordinator and source.
+    let users_copy = |node: &NodeId| {
+        let shard = crate::DfsMetadataShardId::new("users");
+        let root = crate::local_dfs_metadata_shard_path(runtime.data_dir(node), &shard);
+        crate::LocalSobjMetadataBackend::open_for_inspection(shard, root)
+            .unwrap()
+            .export_table_snapshot()
+            .unwrap()
+            .tables
+    };
+    wait_until("the move finishes", &runtime, &[&b, &c], || {
+        let tables = users_copy(&b);
+        tables.namespace_jobs.iter().all(|job| {
+            job.kind != crate::DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries
+                || job.status == crate::DfsNamespaceJobStatus::Completed
+        }) && tables
+            .namespace_job_receipts
+            .iter()
+            .any(|receipt| receipt.kind == crate::DfsNamespaceJobKind::SourceFamilyReservation)
     });
-
-    let outcome = settled_outcome(
-        "the successor answers the source",
-        &runtime,
-        &[&b, &c],
-        || {
-            source
-                .query_target_outcome(&s, &offer, &scope, &hash, Some(&bound))
-                .map_err(|error| error.to_string())
-        },
-    );
-    // Once the successor answers, reconciliation, like every other wake of
-    // it, keeps the custody.
-    assert_eq!(source.reconcile_pending_once().unwrap(), 0);
-    let held = source
-        .held_source_custody(&offer)
-        .expect("the source keeps its custody");
-    assert_eq!(
-        held.claim.as_ref().map(|(scope, _, bound)| (scope, bound)),
-        Some((&scope, &Some(bound.clone())))
-    );
-    assert_eq!(held.object_id, moved.object_id);
-    assert!(held.fenced(), "the source family stays fenced");
+    // The claimed adoption committed through the successor's replacement.
+    let outcome = crate::LocalSobjMetadataBackend::open_for_inspection(
+        shard_id_of(&successor),
+        shard_root(&runtime, &s, &successor),
+    )
+    .unwrap()
+    .source_adoption_outcome(&scope, None, None)
+    .unwrap();
     assert!(
-        matches!(outcome, Outcome::Active),
-        "a prepare that can still commit is active: {outcome:?}"
-    );
-    assert_eq!(
-        prepared_record(&runtime, &s, &config, &scope.operation_id).map(|record| record.status),
-        Some(DfsPreparedOperationStatus::Prepared)
-    );
-
-    // The chain's only prepare aborts: the adoption has no effect, and the
-    // source learns it at its next reconciliation.
-    abort_prepare(
-        &runtime,
-        &successor,
-        &s,
-        &bound,
-        "abort-adoption-target-loss",
-    );
-    let outcome = settled_outcome(
-        "the successor answers the aborted adoption",
-        &runtime,
-        &[&b, &c],
-        || {
-            source
-                .query_target_outcome(&s, &offer, &scope, &hash, Some(&bound))
-                .map_err(|error| error.to_string())
-        },
-    );
-    assert!(
-        matches!(&outcome, Outcome::Inactive { digest: Some(digest), status: Some(DfsPreparedOperationStatus::Aborted) } if *digest == bound),
+        matches!(&outcome, Outcome::Committed { digest, .. }
+            if digest.operation_id.starts_with("recover:")
+                && crate::metadata_records::commits_claimed_adoption(&scope, digest)),
         "{outcome:?}"
     );
-    wait_until(
-        "the source releases its custody",
-        &runtime,
-        &[&b, &c],
-        || source.reconcile_pending_once().is_ok() && source.held_source_custody(&offer).is_none(),
+    let mut reader = runtime.client(&b).unwrap();
+    assert_eq!(reader.posix_stat_distributed(to).unwrap().object_id, moved.object_id);
+    assert!(matches!(
+        reader.posix_stat_distributed(from),
+        Err(crate::DfsPosixError::NotFound { .. })
+    ));
+    drop(reader);
+    let tables = users_copy(&b);
+    assert!(
+        tables
+            .namespace_jobs
+            .iter()
+            .all(|job| job.source_family_reservation().is_none()),
+        "the reservation is settled"
     );
-    assert!(!held.fenced(), "the fence ends with the custody");
-    drop(source);
+    // A claim whose adoption is live is never given back: its one attempt
+    // is the one released as committed.
+    let steps = steps.lock().unwrap().clone();
+    assert!(
+        matches!(steps.as_slice(), [
+            (0, State::Bound),
+            (0, State::Claimed { target }),
+            (0, State::Released { outcome: crate::DfsSourceFamilyReservationOutcome::Committed { .. } }),
+        ] if *target == scope),
+        "{steps:?}"
+    );
     runtime.close().unwrap();
 }
 

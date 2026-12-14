@@ -107,6 +107,10 @@ mod metadata_read_snapshot;
 mod metadata_receipt;
 mod metadata_record_codec;
 mod metadata_records;
+pub use metadata_records::{
+    DfsSourceAdoptionBinding, DfsSourceFamilyRef, DfsSourceFamilyReservation,
+    DfsSourceFamilyReservationOutcome, DfsSourceFamilyReservationState,
+};
 pub use metadata_records::{DfsParentCountAction, DfsParentCountBinding, DfsParentCountOutcome, DfsParentCountParticipant, DfsParentCountPhase, DfsParentCountPlan, DfsParentCountReceipt, DfsParentCountRejection, DfsParentCountState};
 mod metadata_rejection;
 mod metadata_replay;

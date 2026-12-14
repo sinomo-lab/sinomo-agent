@@ -130,6 +130,11 @@ pub enum MetadataBackendError {
     /// another node. The caller retries, as for a path in cross-shard flight.
     #[error("path {path} is moving between metadata shards; retry the operation")]
     SourceFamilyFenced { path: String },
+    /// A body that reserves a moving family found the family's rows other
+    /// than the rows its reservation captured, or a write still open on it.
+    /// The move plans its reservation again.
+    #[error("the family moving from {path} changed before its reservation; plan the move again")]
+    SourceFamilyChanged { path: String },
 }
 
 pub type Result<T> = std::result::Result<T, MetadataBackendError>;

@@ -347,7 +347,7 @@ impl LocalSobjMetadataBackend {
     pub(crate) fn source_adoption_outcome(
         &self,
         scope: &crate::DfsPreparedOperationScope,
-        payload_digest: &str,
+        payload_digest: Option<&str>,
         expected_digest: Option<&crate::DfsPreparedOperationDigest>,
     ) -> Result<crate::source_adoption::DfsSourceAdoptionOutcome> {
         use crate::source_adoption::DfsSourceAdoptionOutcome as Outcome;
@@ -413,7 +413,7 @@ impl LocalSobjMetadataBackend {
                 || digest.shard_id != scope.shard_id
                 || digest.owner_epoch != scope.owner_epoch
                 || digest.operation_id != scope.operation_id
-                || digest.payload_digest != payload_digest
+                || payload_digest.is_some_and(|expected| digest.payload_digest != expected)
                 || expected_digest.is_some_and(|expected| expected != digest)
             {
                 return Err(MetadataBackendError::Serde(

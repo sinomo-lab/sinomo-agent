@@ -1776,6 +1776,8 @@ pub use parent_counts::*;
 mod hardlink_fence;
 pub use hardlink_fence::DfsHardlinkTargetFence;
 mod move_destination_reservation;
+mod source_family_reservation;
+pub use source_family_reservation::*;
 
 /// Compact terminal evidence for a collected namespace job.
 ///
@@ -1871,6 +1873,11 @@ pub enum DfsNamespaceJobKind {
     /// subtree. The destination shard holds it from the root adoption until
     /// the coordinator releases it; maintenance never runs it.
     DirectoryMoveDestinationReservation,
+    /// Source-side reservation of the family a cross-shard move's adopt step
+    /// moves (see [`DfsSourceFamilyReservation`]). The source shard holds it
+    /// from the capture until the coordinator settles it; maintenance never
+    /// runs it.
+    SourceFamilyReservation,
 }
 
 impl DfsNamespaceJobKind {
@@ -2053,6 +2060,10 @@ pub enum DfsNamespaceJobFrame {
         coordinator_job_id: String,
         source_root: String,
         target_root: String,
+    },
+    /// The reservation a source family reservation job holds.
+    SourceFamilyReservation {
+        reservation: Box<DfsSourceFamilyReservation>,
     },
     /// Cross-shard-primary directory rename that failed after its root may
     /// have moved: release the destination reservation, then fail the job

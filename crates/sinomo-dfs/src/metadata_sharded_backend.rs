@@ -7065,6 +7065,23 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
             .directory_move_destination_reservations(shard_id, file_system_id, path)
     }
 
+    fn source_family_reservation_fences(
+        &self,
+        shard_id: &DfsMetadataShardId,
+        job_id: &str,
+    ) -> Result<bool> {
+        self.shard_backend(shard_id)?
+            .source_family_reservation_fences(shard_id, job_id)
+    }
+
+    fn adoption_outcome_on_shard(
+        &self,
+        scope: &crate::DfsPreparedOperationScope,
+    ) -> Result<crate::source_adoption::DfsSourceAdoptionOutcome> {
+        self.shard_backend(&scope.shard_id)?
+            .adoption_outcome_on_shard(scope)
+    }
+
     fn get_namespace_job(&self, job_id: &str) -> Result<Option<DfsNamespaceJobRecord>> {
         let mut found = None;
         // Every copy: a job lookup meets a closed copy's refusal.

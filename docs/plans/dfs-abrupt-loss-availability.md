@@ -91,7 +91,10 @@ The implementation differs from these requirements:
   nothing cancels it.
 - On a shard that has not switched, an epoch change also advances the store
   generation, which makes the metadata service reopen.
-- Cross-shard source-adoption sessions exist only in memory.
+- A cross-shard directory move keeps its source-adoption sessions only in
+  memory. A cross-shard file move keeps its custody in a reservation row on
+  its source shard, which every copy of the shard fences the moved family
+  from, so a successor finishes the move from the rows.
 
 These existing properties support the design:
 

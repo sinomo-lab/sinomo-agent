@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 mod job_custody;
 mod preparation;
+mod reservation;
 mod retained;
+pub(crate) use reservation::{DfsReservationWitness, SourceAdoptionCallPhase};
 pub use job_custody::DfsSourceAdoptionJobOffer;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use preparation::SourcePreparationToken;
@@ -23,7 +25,7 @@ pub(crate) use preparation::{PreparedSourceAdoption, SourcePreparationPlan};
 pub(crate) use retained::retained_custody_blocks_cleanup;
 pub(crate) use retained::{DfsSourceAdoptionCloseDisposition, retained_owner_for_mount};
 
-pub(crate) const SOURCE_ADOPTION_ROUTE: &str = "/dfs/source-adoption-v7";
+pub(crate) const SOURCE_ADOPTION_ROUTE: &str = "/dfs/source-adoption-v8";
 fn error(reason: impl std::fmt::Display) -> MetadataBackendError {
     MetadataBackendError::Serde(format!("source adoption custody: {reason}"))
 }
@@ -89,6 +91,25 @@ pub(crate) enum DfsSourceAdoptionRequest {
         payload_digest: String,
         expected_digest: Option<DfsPreparedOperationDigest>,
     },
+    /// A destination's current primary claims the source family
+    /// reservation of `phase_id` for the adoption it prepares in
+    /// `target_scope`, at the source shard's current primary.
+    ClaimReservation {
+        phase_id: String,
+        source_shard_id: crate::DfsMetadataShardId,
+        target_scope: DfsPreparedOperationScope,
+    },
+    /// The outcome of the adoption chain `target_scope` names, from the rows
+    /// of the target shard at its current primary.
+    InspectAdoption { target_scope: DfsPreparedOperationScope },
+    /// A destination's current primary that holds a prepare of the adoption
+    /// claimed in `target_scope` reads the claim and the family, to recover
+    /// that prepare: nothing is written.
+    WitnessReservation {
+        phase_id: String,
+        source_shard_id: crate::DfsMetadataShardId,
+        target_scope: DfsPreparedOperationScope,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,10 +141,18 @@ pub(crate) enum DfsSourceAdoptionRpcResponse {
     SourceCancelled {
         offer: DfsSourceAdoptionOffer,
     },
+    /// The reservation as the claim left it, and the family it reserves.
+    ReservationClaimed {
+        reservation: Box<crate::DfsSourceFamilyReservation>,
+        family: Box<DfsCrossShardSourceFamily>,
+    },
+    AdoptionOutcome {
+        outcome: DfsSourceAdoptionOutcome,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) enum DfsSourceAdoptionOutcome {
+pub enum DfsSourceAdoptionOutcome {
     Unavailable,
     Active,
     Committed {
@@ -957,6 +986,11 @@ impl DfsSourceAdoptionActor {
             DfsSourceAdoptionRequest::InspectOutcome { .. } => {
                 unreachable!("handled by exact native inspection")
             }
+            DfsSourceAdoptionRequest::ClaimReservation { .. }
+            | DfsSourceAdoptionRequest::InspectAdoption { .. }
+            | DfsSourceAdoptionRequest::WitnessReservation { .. } => {
+                return Err(error("reservation requests have their own typed responses"));
+            }
         };
         if authenticated_target != &offer.target_config.primary_node_id {
             return Err(error("claim is not from the bound target primary"));
@@ -1096,6 +1130,43 @@ impl DfsSourceAdoptionActor {
             }
         }
         match &request {
+            DfsSourceAdoptionRequest::ClaimReservation {
+                phase_id,
+                source_shard_id,
+                target_scope,
+            } => {
+                let (reservation, family) = self.claim_reservation(
+                    authenticated_source,
+                    phase_id,
+                    source_shard_id,
+                    target_scope,
+                )?;
+                return Ok(DfsSourceAdoptionRpcResponse::ReservationClaimed {
+                    reservation: Box::new(reservation),
+                    family: Box::new(family),
+                });
+            }
+            DfsSourceAdoptionRequest::InspectAdoption { target_scope } => {
+                return Ok(DfsSourceAdoptionRpcResponse::AdoptionOutcome {
+                    outcome: self.inspect_adoption(target_scope)?,
+                });
+            }
+            DfsSourceAdoptionRequest::WitnessReservation {
+                phase_id,
+                source_shard_id,
+                target_scope,
+            } => {
+                let (reservation, family) = self.witness_reservation(
+                    authenticated_source,
+                    phase_id,
+                    source_shard_id,
+                    target_scope,
+                )?;
+                return Ok(DfsSourceAdoptionRpcResponse::ReservationClaimed {
+                    reservation: Box::new(reservation),
+                    family: Box::new(family),
+                });
+            }
             DfsSourceAdoptionRequest::RevokeSourcePreparation { token } => {
                 return self
                     .revoke_unbound_preparation(authenticated_source, token)
@@ -1260,21 +1331,15 @@ impl DfsSourceAdoptionActor {
         let family = reply
             .family
             .ok_or_else(|| error("source omitted its actual family"))?;
-        let witness = Arc::new(DfsSourceAdoptionWitness {
+        let witness = Arc::new(DfsSourceAdoptionWitness::Session(DfsSessionWitness {
             actor: self.clone(),
             offer: offer.clone(),
             family,
             target_scope: scope,
             target_payload_digest: hash,
             bound_digest: OnceLock::new(),
-        });
+        }));
         target.witness = Some(Arc::downgrade(&witness));
-        #[cfg(test)]
-        {
-            drop(target_claims);
-            let observer = CLAIM_OBSERVERS.lock().unwrap_or_else(|error| error.into_inner()).remove(&self.data_root);
-            if let Some(observer) = observer { observer(self, offer); }
-        }
         Ok(witness)
     }
 
@@ -1476,84 +1541,14 @@ impl DfsSourceAdoptionActor {
             }
             Some(_actual_writer_cut) => {
                 crate::LocalSobjMetadataBackend::open_for_inspection(scope.shard_id.clone(), root)?
-                    .source_adoption_outcome(scope, hash, expected)
+                    .source_adoption_outcome(scope, Some(hash), expected)
             }
         }
     }
 }
 
-/// The source custody an actor still holds for one offer.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) struct HeldSourceCustody {
-    /// The target scope, payload digest and bound prepare of the target's
-    /// claim, once a target claimed the source.
-    pub(crate) claim: Option<(
-        DfsPreparedOperationScope,
-        String,
-        Option<DfsPreparedOperationDigest>,
-    )>,
-    /// The physical scope the source family is fenced in.
-    pub(crate) scope: crate::publication_guard::DfsPublicationOwnerScope,
-    pub(crate) object_id: crate::DfsObjectId,
-}
-#[cfg(test)]
-impl HeldSourceCustody {
-    /// Whether the source family is still fenced.
-    pub(crate) fn fenced(&self) -> bool {
-        crate::publication_guard::source_rows_fenced(&self.scope, &self.object_id)
-    }
-}
 #[cfg(test)]
 impl DfsSourceAdoptionActor {
-    /// The custody this actor, or a retained predecessor, still holds for
-    /// `offer`.
-    pub(crate) fn held_source_custody(
-        &self,
-        offer: &DfsSourceAdoptionOffer,
-    ) -> Option<HeldSourceCustody> {
-        let session = std::iter::once(self)
-            .chain(self.predecessors.iter().map(Arc::as_ref))
-            .find_map(|actor| {
-                actor
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .get(&offer.session_id)
-                    .cloned()
-            })?;
-        let claim = session
-            .claim
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        Some(HeldSourceCustody {
-            claim,
-            scope: session.capture.scope().clone(),
-            object_id: session.capture.family().source_object.object_id.clone(),
-        })
-    }
-    /// Ask `target`, as `offer`'s source, for the outcome of the adoption
-    /// prepared in `scope`, as reconciliation asks.
-    pub(crate) fn query_target_outcome(
-        &self,
-        target: &NodeId,
-        offer: &DfsSourceAdoptionOffer,
-        scope: &DfsPreparedOperationScope,
-        hash: &str,
-        expected: Option<&DfsPreparedOperationDigest>,
-    ) -> Result<Option<DfsSourceAdoptionOutcome>> {
-        let reply = self.call(
-            target,
-            &DfsSourceAdoptionRequest::InspectOutcome {
-                offer: offer.clone(),
-                target_scope: scope.clone(),
-                payload_digest: hash.into(),
-                expected_digest: expected.cloned(),
-            },
-        )?;
-        Ok(reply.outcome)
-    }
     /// What this node's rows of the target shard give for the adoption
     /// prepared in `scope`, with no live witness.
     pub(crate) fn retained_target_outcome_for_test(
@@ -1605,6 +1600,18 @@ fn validate_adoption_namespace_count(
             }
         }
     }
+    validate_adoption_namespace_count_for(promotion, None, source, destination, payload)
+}
+
+/// The canonical namespace count an adoption of `source` as `destination`
+/// keeps, a promotion of `promotion` decrementing it by one.
+fn validate_adoption_namespace_count_for(
+    promotion: Option<&crate::DfsNamespaceObjectPrecondition>,
+    _parent_plan: Option<&crate::DfsParentCountPlan>,
+    source: &crate::DfsObjectMetadata,
+    destination: &crate::DfsObjectMetadata,
+    payload: &DfsPreparedOperationPayload,
+) -> Result<()> {
     if source.object_id != destination.object_id || source.file_system_id != destination.file_system_id
         || source.kind != destination.kind
         || (promotion.is_some() && source.kind == crate::DfsObjectKind::Directory)
@@ -1652,8 +1659,88 @@ fn validate_adoption_namespace_count(
     Ok(())
 }
 
-/// Live, private source authorization; serialized source rows create none.
-pub struct DfsSourceAdoptionWitness {
+/// Live, private source authorization; serialized source rows create none:
+/// a live source session's claim, or a claimed source family reservation.
+#[derive(Debug)]
+pub enum DfsSourceAdoptionWitness {
+    Session(DfsSessionWitness),
+    Reservation(DfsReservationWitness),
+}
+impl DfsSourceAdoptionWitness {
+    pub(crate) fn target_writer_custody(
+        &self,
+        scope: &crate::DfsPublicationOwnerScope,
+    ) -> Result<Option<crate::metadata_backend::DfsSourceAdoptionWriterCustody>> {
+        match self {
+            Self::Session(witness) => witness.target_writer_custody(scope),
+            // A reservation holds rows on its source shard, no writer here.
+            Self::Reservation(_) => Ok(None),
+        }
+    }
+    pub(crate) fn validate_for<'a>(
+        &'a self,
+        payload: &DfsPreparedOperationPayload,
+        digest: &DfsPreparedOperationDigest,
+    ) -> Result<Option<&'a DfsCrossShardSourceFamily>> {
+        match self {
+            Self::Session(witness) => witness.validate_for(payload, digest),
+            Self::Reservation(witness) => witness.validate_for(payload, digest),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_kernel_terminal(
+        &self,
+        scope: &crate::publication_guard::DfsPublicationOwnerScope,
+        configuration: &DfsMetadataShardConfig,
+        owner: &Arc<DfsDataOwnerLock>,
+        digest: &DfsPreparedOperationDigest,
+        commit: &crate::DfsPreparedOperationCommitReference,
+        prefix: &crate::DfsMetadataPrefixProof,
+        storage: crate::metadata_table_store::MetadataTableStorageGeneration,
+    ) -> Result<()> {
+        match self {
+            Self::Session(witness) => witness.record_kernel_terminal(
+                scope,
+                configuration,
+                owner,
+                digest,
+                commit,
+                prefix,
+                storage,
+            ),
+            // The target shard's rows are the outcome a reservation's
+            // coordinator inspects.
+            Self::Reservation(_) => Ok(()),
+        }
+    }
+    pub(crate) fn offer_session_id(&self) -> &str {
+        match self {
+            Self::Session(witness) => witness.offer_session_id(),
+            Self::Reservation(witness) => &witness.reservation.phase_id,
+        }
+    }
+    pub(crate) fn release_after_effect(&self, digest: &DfsPreparedOperationDigest) -> Result<()> {
+        match self {
+            Self::Session(witness) => witness.release_after_effect(digest),
+            // The coordinator completes a reservation from the rows.
+            Self::Reservation(_) => Ok(()),
+        }
+    }
+    /// Whether `payload` adopts the entry this witness authorizes.
+    pub(crate) fn adopts(&self, payload: &DfsPreparedOperationPayload) -> bool {
+        let destination = match self {
+            Self::Session(witness) => &witness.offer.destination,
+            Self::Reservation(witness) => &witness.reservation.destination,
+        };
+        payload.transaction.objects.iter().any(|object| object == destination)
+            || payload.metadata_effects.iter().any(|effect| matches!(effect,
+                crate::DfsPreparedMetadataEffect::PutObject { object } if object == destination))
+    }
+}
+
+/// A live source session's claim of its source family for one target
+/// prepare.
+pub struct DfsSessionWitness {
     actor: Arc<DfsSourceAdoptionActor>,
     offer: DfsSourceAdoptionOffer,
     family: DfsCrossShardSourceFamily,
@@ -1661,15 +1748,15 @@ pub struct DfsSourceAdoptionWitness {
     target_payload_digest: String,
     bound_digest: OnceLock<DfsPreparedOperationDigest>,
 }
-impl std::fmt::Debug for DfsSourceAdoptionWitness {
+impl std::fmt::Debug for DfsSessionWitness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DfsSourceAdoptionWitness")
+        f.debug_struct("DfsSessionWitness")
             .field("offer", &self.offer)
             .field("target", &self.target_scope)
             .finish_non_exhaustive()
     }
 }
-impl DfsSourceAdoptionWitness {
+impl DfsSessionWitness {
     /// Reuse only the exact job-root writer already held by this actual node.
     /// This shares real custody; fresh target authorization remains separate.
     pub(crate) fn target_writer_custody(
@@ -1814,7 +1901,10 @@ impl DfsSourceAdoptionWitness {
                 .witness
                 .as_ref()
                 .and_then(Weak::upgrade)
-                .is_none_or(|witness| !std::ptr::eq(witness.as_ref(), self))
+                .is_none_or(|witness| {
+                    !matches!(witness.as_ref(),
+                        DfsSourceAdoptionWitness::Session(session) if std::ptr::eq(session, self))
+                })
         {
             return Err(error(
                 "kernel terminal cut is not its actual claimed source witness",
@@ -1892,6 +1982,11 @@ pub(crate) enum RemoteNamespacePhase {
     /// paths waits, with its lanes and admission released, for a job on the
     /// node to end, then runs again and reads its paths afresh.
     AwaitJobEnd(AwaitJobEndPhase),
+    /// One source adoption request to another node's actor (a destination's
+    /// claim of a source family reservation, a coordinator's inspection of
+    /// an adoption), sent with the work's lanes and admission released. The
+    /// work runs again with its answer.
+    SourceAdoptionCall(SourceAdoptionCallPhase),
 }
 #[derive(Debug)]
 pub(crate) struct AwaitJobStepClaimPhase {
@@ -1991,6 +2086,12 @@ pub(crate) enum CompletedRemoteNamespacePhase {
         answer: std::result::Result<CompletedRemoteTargetNamespacePhase, crate::DfsError>,
         job_claim: Option<crate::maintenance::job_claims::DfsJobStepClaim>,
     },
+    /// A source adoption call came back, or failed as its send failed.
+    SourceAdoptionAnswered {
+        key: String,
+        answer: std::result::Result<DfsSourceAdoptionRpcResponse, crate::DfsError>,
+        job_claim: Option<crate::maintenance::job_claims::DfsJobStepClaim>,
+    },
 }
 #[derive(Clone, Debug)]
 pub(crate) struct CompletedRemoteTargetNamespacePhase {
@@ -2012,6 +2113,7 @@ impl RemoteNamespacePhase {
             Self::PrepareSource { job_claim, .. } => job_claim,
             Self::PublishTarget(phase) => &mut phase.job_claim,
             Self::ReadAtPrimary(phase) => &mut phase.read.job_claim,
+            Self::SourceAdoptionCall(phase) => &mut phase.job_claim,
             Self::AwaitRepairProgress(_) | Self::AwaitJobStepClaim(_) | Self::AwaitJobEnd(_) => {
                 return Some(claim);
             }
@@ -2028,6 +2130,7 @@ impl RemoteNamespacePhase {
             Self::PrepareSource { job_claim, .. } => job_claim.take(),
             Self::PublishTarget(phase) => phase.job_claim.take(),
             Self::ReadAtPrimary(phase) => phase.read.job_claim.take(),
+            Self::SourceAdoptionCall(phase) => phase.job_claim.take(),
             Self::AwaitRepairProgress(_) | Self::AwaitJobStepClaim(_) | Self::AwaitJobEnd(_) => {
                 None
             }
@@ -2054,6 +2157,7 @@ impl RemoteNamespacePhase {
             Self::PrepareSource { .. }
             | Self::AwaitRepairProgress(_)
             | Self::ReadAtPrimary(_)
+            | Self::SourceAdoptionCall(_)
             | Self::AwaitJobStepClaim(_)
             | Self::AwaitJobEnd(_) => Ok(()),
             Self::PublishTarget(phase) => match phase.source_offer()? {
@@ -2190,6 +2294,7 @@ impl RemoteNamespacePhase {
                     job_claim,
                 })
             }
+            Self::SourceAdoptionCall(phase) => phase.dispatch(),
         }
     }
 }
@@ -2274,7 +2379,7 @@ impl RemoteTargetNamespacePhase {
     fn source_offer(&self) -> Result<Option<&DfsSourceAdoptionOffer>> {
         match &self.command.operation {
             crate::DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } => {
-                Ok(Some(source_offer))
+                Ok(source_offer.as_ref())
             }
             crate::DfsNamespaceOperation::FinalizeObjectFamilyAdoption { .. }
             | crate::DfsNamespaceOperation::AdoptHardlinkAlias { .. }
@@ -2536,6 +2641,17 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 }
                 completed
             }
+            CompletedRemoteNamespacePhase::SourceAdoptionAnswered {
+                key,
+                answer,
+                job_claim,
+            } => {
+                self.answered_source_adoption_calls.insert(key, answer);
+                if let Some(claim) = job_claim {
+                    self.namespace_execution.hold_job_claim(claim);
+                }
+                return Ok(());
+            }
             CompletedRemoteNamespacePhase::ReadAnswered {
                 key,
                 answer,
@@ -2582,202 +2698,6 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         self.completed_remote_namespace_phases
             .insert(request, outcome);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-type ClaimObserver = Box<dyn FnOnce(&DfsSourceAdoptionActor, &DfsSourceAdoptionOffer) + Send>;
-#[cfg(test)]
-static CLAIM_OBSERVERS: Mutex<BTreeMap<PathBuf, ClaimObserver>> = Mutex::new(BTreeMap::new());
-/// Run `observer` once, at the next claim the target actor at `root` gets
-/// from a source, before the target prepares its effect.
-#[cfg(test)]
-pub(crate) fn observe_next_claim(
-    root: &std::path::Path,
-    observer: impl FnOnce(&DfsSourceAdoptionActor, &DfsSourceAdoptionOffer) + Send + 'static,
-) {
-    CLAIM_OBSERVERS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(root.to_owned(), Box::new(observer));
-}
-
-#[cfg(test)]
-mod guarded_kernel_terminal_tests {
-    use super::*;
-    use crate::{DfsNamespaceOperation, DfsNetworkMessage, DfsWriteOptions};
-
-    #[test]
-    fn undispatched_restore_cleanup_rejects_changed_or_claimed_native_custody() {
-        let node = NodeId::generate();
-        let mut native = crate::test_runtime::DfsTestRuntime::new("native-undispatched-claimed-custody", node.clone()).unwrap();
-        native.start_nodes().unwrap();
-        let root = native.data_dir(&node).root().to_owned();
-        let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = Arc::clone(&observed);
-        CLAIM_OBSERVERS.lock().unwrap().insert(root.clone(), Box::new(move |actor, offer| {
-            let (physical, scope, object_id) = {
-                let session = actor.source_session(offer, false).unwrap();
-                assert!(session.claim.lock().unwrap().is_some(), "actual production target owns the claim");
-                (session.capture.scope().root().to_owned(), session.capture.scope().clone(), session.capture.family().source_object.object_id.clone())
-            };
-            let mut changed = offer.clone();
-            changed.transfer_id.push_str("-changed");
-            assert!(actor.cancel_undispatched_local_offer(&changed).is_err());
-            let mut foreign = offer.clone();
-            foreign.source_node_id = NodeId::generate();
-            assert!(!actor.cancel_undispatched_local_offer(&foreign).unwrap());
-            assert!(actor.cancel_undispatched_local_offer(offer).is_err(), "claimed actual effect must retain custody");
-            assert!(actor.source_session(offer, false).unwrap().claim.lock().unwrap().is_some());
-            assert!(crate::metadata_lock::try_metadata_inspection_lock(physical.clone(), crate::metadata_cursor::journal_write_lock_path(&physical)).unwrap().is_some(), "the source holds no shard writer across the adopt step");
-            assert!(crate::publication_guard::source_rows_fenced(&scope, &object_id), "the claimed source family stays fenced");
-            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }));
-        let mut client = native.client(&node).unwrap();
-        client.posix_write_file("/services/claimed-restore-source", b"claimed bytes", DfsWriteOptions::replicated_eventual(vec![node.clone()])).unwrap();
-        client.posix_rename("/services/claimed-restore-source", "/users/claimed-restore-target").unwrap();
-        assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(client.posix_read_file_distributed("/users/claimed-restore-target").unwrap(), b"claimed bytes");
-        CLAIM_OBSERVERS.lock().unwrap().remove(&root);
-        drop(client);
-        native.close().unwrap();
-    }
-
-    #[test]
-    fn actual_native_terminal_cut_survives_a_busy_writer_without_authoring_or_missing_proof() {
-        let node = NodeId::generate();
-        let mut runtime = crate::test_runtime::DfsTestRuntime::new(
-            "native-source-kernel-terminal-busy-writer",
-            node.clone(),
-        )
-        .unwrap();
-        runtime.start_nodes().unwrap();
-        let from = "/users/kernel-terminal-source";
-        let to = "/services/kernel-terminal-target";
-        let mut requester = runtime.client(&node).unwrap();
-        let original = requester
-            .posix_write_file(
-                from,
-                b"actual source terminal bytes",
-                DfsWriteOptions::replicated_eventual(vec![node.clone()]),
-            )
-            .unwrap();
-        let pause = runtime.pause_remote_namespace_phase(&node).unwrap();
-        let (captured, moved) = std::thread::scope(|scope| {
-            let work = scope.spawn(move || requester.posix_rename(from, to));
-            let captured = pause.wait_captured(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT);
-            // Always release and join the actual native producer before assertions.
-            pause.release();
-            (captured, work.join().unwrap())
-        });
-        let captured = captured.expect("actual native adoption offer");
-        let DfsNetworkMessage::NamespaceRequest(command) = captured.routed_message.message else {
-            panic!("actual native namespace request");
-        };
-        let DfsNamespaceOperation::AdoptObjectAtPath {
-            source_offer: offer,
-            ..
-        } = command.operation
-        else {
-            panic!("actual native target adoption");
-        };
-        assert_eq!(moved.unwrap().object_id, original.object_id);
-        let actor = actor_for_root(&runtime.data_dir(&node).root()).unwrap();
-        let terminal = actor
-            .target_claims
-            .lock()
-            .unwrap()
-            .get(&offer.session_id)
-            .unwrap()
-            .terminal
-            .clone()
-            .expect("only the guarded actual native kernel records this cut");
-        assert_eq!(terminal.offer, offer);
-        terminal.commit.validate(&terminal.digest).unwrap();
-        let shard = terminal.digest.shard_id.clone();
-        let actual_prefix = || {
-            runtime
-                .metadata_primary_service(to)
-                .unwrap()
-                .metadata_backend()
-                .unwrap()
-                .metadata_prefix_proof(&shard)
-                .unwrap()
-                .unwrap()
-        };
-        let before = actual_prefix();
-        let query = DfsSourceAdoptionRequest::InspectOutcome {
-            offer: offer.clone(),
-            target_scope: DfsPreparedOperationScope {
-                file_system_id: terminal.digest.file_system_id.clone(),
-                shard_id: terminal.digest.shard_id.clone(),
-                owner_epoch: terminal.digest.owner_epoch,
-                operation_id: terminal.digest.operation_id.clone(),
-            },
-            payload_digest: terminal.digest.payload_digest.clone(),
-            expected_digest: Some(terminal.digest.clone()),
-        };
-        let root = terminal.scope.root().to_owned();
-        let writer = crate::metadata_lock::metadata_write_lock(
-            root.clone(),
-            crate::metadata_cursor::journal_write_lock_path(&root),
-        )
-        .unwrap();
-        let result = actor.call(&node, &query).unwrap();
-        assert!(matches!(result.outcome,
-            Some(DfsSourceAdoptionOutcome::Committed { digest, commit })
-                if digest == terminal.digest && commit == terminal.commit));
-        let mut changed = query.clone();
-        let DfsSourceAdoptionRequest::InspectOutcome {
-            expected_digest, ..
-        } = &mut changed
-        else {
-            unreachable!();
-        };
-        expected_digest.as_mut().unwrap().prepare_sequence += 1;
-        let rejected = actor.call(&node, &changed).unwrap_err();
-        assert!(
-            rejected
-                .to_string()
-                .contains("native target outcome changes its guarded kernel terminal identity")
-        );
-        let retained = actor
-            .target_claims
-            .lock()
-            .unwrap()
-            .get_mut(&offer.session_id)
-            .unwrap()
-            .terminal
-            .take()
-            .unwrap();
-        let missing = actor.call(&node, &query).unwrap();
-        assert!(
-            matches!(missing.outcome, Some(DfsSourceAdoptionOutcome::Unavailable)),
-            "a busy actual writer without its kernel cut remains unavailable"
-        );
-        actor
-            .target_claims
-            .lock()
-            .unwrap()
-            .get_mut(&offer.session_id)
-            .unwrap()
-            .terminal = Some(retained);
-        drop(writer);
-        assert_eq!(
-            actual_prefix(),
-            before,
-            "inspection and rejection publish no frames"
-        );
-        assert_eq!(
-            runtime
-                .client(&node)
-                .unwrap()
-                .posix_read_file_distributed(to)
-                .unwrap(),
-            b"actual source terminal bytes"
-        );
-        drop(actor);
-        runtime.close().unwrap();
     }
 }
 

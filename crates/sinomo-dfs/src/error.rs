@@ -546,7 +546,8 @@ impl From<MetadataBackendError> for DfsError {
                 predecessors,
             },
             MetadataBackendError::DirectoryNotEmpty { path } => Self::DirectoryNotEmpty { path },
-            MetadataBackendError::SourceFamilyFenced { path } => Self::Busy { path },
+            MetadataBackendError::SourceFamilyFenced { path }
+            | MetadataBackendError::SourceFamilyChanged { path } => Self::Busy { path },
             error => Self::Metadata {
                 message: error.to_string(),
             },

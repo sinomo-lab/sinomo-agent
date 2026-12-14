@@ -215,21 +215,6 @@ pub(crate) fn record_refused_by_fence(
     }
 }
 
-/// Whether `object_id`'s family is fenced on `scope`.
-#[cfg(test)]
-pub(crate) fn source_rows_fenced(
-    scope: &DfsPublicationOwnerScope,
-    object_id: &crate::DfsObjectId,
-) -> bool {
-    FAMILY_FENCES.get().is_some_and(|fences| {
-        fences
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .values()
-            .any(|rows| &rows.scope == scope && rows.object_id.as_ref() == Some(object_id))
-    })
-}
-
 /// The refusal of a publication on `scope` that would change a fenced row:
 /// the moved family's object, versions, receipts, intents, pins or locks, its
 /// namespace entry, or a fenced job row. The caller holds the shard's writer,
@@ -932,6 +917,8 @@ impl Drop for DfsPublicationContextRestore {
 #[derive(Clone, Debug, Default)]
 struct SourceAdoptionContext {
     offer: Option<crate::DfsSourceAdoptionOffer>,
+    /// The source family reservation the adoption being served adopts.
+    reservation: Option<crate::DfsSourceFamilyRef>,
     witness: Option<Arc<crate::DfsSourceAdoptionWitness>>,
     released_session: Option<String>,
 }
@@ -957,6 +944,7 @@ impl DfsSourceAdoptionContextSlot {
             &mut *current,
             SourceAdoptionContext {
                 offer: Some(offer),
+                reservation: None,
                 witness: None,
                 released_session: None,
             },
@@ -965,6 +953,48 @@ impl DfsSourceAdoptionContextSlot {
             slot: self.clone(),
             previous: Some(previous),
         }
+    }
+    /// Serve an adoption of the source family reservation `source`: its
+    /// claim is bound once the destination claims it.
+    pub(crate) fn install_reservation(
+        &self,
+        source: crate::DfsSourceFamilyRef,
+    ) -> DfsSourceAdoptionContextRestore {
+        let mut current = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::mem::replace(
+            &mut *current,
+            SourceAdoptionContext {
+                offer: None,
+                reservation: Some(source),
+                witness: None,
+                released_session: None,
+            },
+        );
+        DfsSourceAdoptionContextRestore {
+            slot: self.clone(),
+            previous: Some(previous),
+        }
+    }
+    pub(crate) fn reservation(&self) -> Option<crate::DfsSourceFamilyRef> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .reservation
+            .clone()
+    }
+    /// Bind the claim of the reservation being served.
+    pub(crate) fn bind_reservation(
+        &self,
+        witness: Arc<crate::DfsSourceAdoptionWitness>,
+    ) -> Result<()> {
+        let mut current = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if current.reservation.is_none() || current.offer.is_some() {
+            return Err(MetadataBackendError::Serde(
+                "reservation claim bound outside its adoption".into(),
+            ));
+        }
+        current.witness = Some(witness);
+        Ok(())
     }
     pub(crate) fn offer(&self) -> Option<crate::DfsSourceAdoptionOffer> {
         self.0
@@ -1616,7 +1646,12 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             }
         }
         let offer = self.source_adoption.offer();
-        let source_witness = if let Some(offer) = offer {
+        let source_witness = if offer.is_none() {
+            // A claimed reservation authorizes only the body that adopts it.
+            self.source_adoption
+                .witness()
+                .filter(|witness| witness.adopts(&payload))
+        } else if let Some(offer) = offer {
             self.source_adoption.clear_body_witness(&offer);
             let execution = self.publication_execution.current().ok_or_else(|| {
                 MetadataBackendError::Serde(

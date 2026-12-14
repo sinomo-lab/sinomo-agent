@@ -252,7 +252,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // durable. Background maintenance must not expose it early.
             DfsNamespaceJobKind::HardlinkTargetFenceAcrossShardPrimary
             | DfsNamespaceJobKind::ParentCountParticipant
-            | DfsNamespaceJobKind::DirectoryMoveDestinationReservation => Ok(job),
+            | DfsNamespaceJobKind::DirectoryMoveDestinationReservation
+            | DfsNamespaceJobKind::SourceFamilyReservation => Ok(job),
         }
     }
 
@@ -903,6 +904,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     }
 
     pub(crate) fn persist_namespace_job(&mut self, job: &DfsNamespaceJobRecord) -> Result<()> {
+        self.persist_namespace_job_with(job, |_| Ok(DfsJobBodyExtras::default()))
+    }
+
+    /// [`Self::persist_namespace_job`], with `extras` in the same body:
+    /// further effects and the preconditions they need, read by `extras`
+    /// under the same hold of the job shard's admission as the body's
+    /// prepare, so nothing lands on the shard in between.
+    pub(crate) fn persist_namespace_job_with(
+        &mut self,
+        job: &DfsNamespaceJobRecord,
+        extras: impl FnOnce(&mut Self) -> Result<DfsJobBodyExtras>,
+    ) -> Result<()> {
         let existing = self
             .metadata_backend
             .as_ref()
@@ -932,11 +945,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 ),
             )?;
             let _execution = self.acquire_prepared_execution(&scope)?;
+            let extras = extras(self)?;
+            let mut effects =
+                vec![crate::DfsPreparedMetadataEffect::PutNamespaceJob { job: job.clone() }];
+            effects.extend(extras.effects);
             self.publish_metadata_effects_on_shard(
                 scope,
-                Vec::new(),
-                Vec::new(),
-                vec![crate::DfsPreparedMetadataEffect::PutNamespaceJob { job: job.clone() }],
+                extras.expected_objects,
+                extras.expected_paths,
+                effects,
             )?;
         }
         let persisted = true;
@@ -1294,6 +1311,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 | DfsNamespaceJobFrame::HardlinkTargetFenceReservation { .. }
                 | DfsNamespaceJobFrame::ParentCountParticipant { .. }
                 | DfsNamespaceJobFrame::DirectoryMoveDestinationReservation { .. }
+                | DfsNamespaceJobFrame::SourceFamilyReservation { .. }
                 | DfsNamespaceJobFrame::CrossShardDirAbort { .. }
                 | DfsNamespaceJobFrame::CrossShardDirStart { .. }
                 | DfsNamespaceJobFrame::CrossShardDirScan { .. }
@@ -1618,6 +1636,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 | DfsNamespaceJobFrame::HardlinkTargetFenceReservation { .. }
                 | DfsNamespaceJobFrame::ParentCountParticipant { .. }
                 | DfsNamespaceJobFrame::DirectoryMoveDestinationReservation { .. }
+                | DfsNamespaceJobFrame::SourceFamilyReservation { .. }
                 | DfsNamespaceJobFrame::CrossShardDirAbort { .. }
                 | DfsNamespaceJobFrame::CrossShardDirStart { .. }
                 | DfsNamespaceJobFrame::CrossShardDirScan { .. }
@@ -1878,4 +1897,13 @@ mod tests {
         );
         assert_eq!(rename_directory_job_move_batch_len([oversized.as_str()]), 1);
     }
+}
+
+/// What a namespace job's checkpoint body carries besides the job row (see
+/// [`NetworkedDfsService::persist_namespace_job_with`]).
+#[derive(Debug, Default)]
+pub(crate) struct DfsJobBodyExtras {
+    pub(crate) effects: Vec<crate::DfsPreparedMetadataEffect>,
+    pub(crate) expected_objects: Vec<crate::DfsNamespaceObjectVersionExpectation>,
+    pub(crate) expected_paths: Vec<crate::DfsNamespacePathOccupantExpectation>,
 }

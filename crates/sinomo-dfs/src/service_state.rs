@@ -946,6 +946,12 @@ pub struct NetworkedDfsService<T> {
         String,
         std::result::Result<crate::source_adoption::CompletedRemoteTargetNamespacePhase, DfsError>,
     >,
+    /// Answers to the source adoption calls this service's work handed to
+    /// the host, keyed like `answered_remote_reads`; the re-run takes each.
+    pub(crate) answered_source_adoption_calls: BTreeMap<
+        String,
+        std::result::Result<crate::source_adoption::DfsSourceAdoptionRpcResponse, DfsError>,
+    >,
     /// Who runs this service's work again when a read it makes on another
     /// node's primary is handed to the host instead of waited for.
     pub(crate) read_handoff: DfsReadHandoff,

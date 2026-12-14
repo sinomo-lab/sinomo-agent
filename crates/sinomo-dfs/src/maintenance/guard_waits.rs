@@ -60,6 +60,13 @@ pub(crate) enum DfsRefusingGuard {
         shard_id: DfsMetadataShardId,
         path: String,
     },
+    /// The source family reservation row `job_id` on `shard_id`, which
+    /// fences the family another move's adopt step moves.
+    SourceReservation {
+        job_id: String,
+        shard_id: DfsMetadataShardId,
+        path: String,
+    },
     /// The source-row fence `fence`, which another move's custody holds.
     Fence {
         fence: u64,
@@ -88,6 +95,16 @@ impl DfsRefusingGuard {
                 path,
             } => DfsJobGuard {
                 kind: DfsJobGuardKind::DestinationReservation,
+                shard_id: Some(shard_id.0.clone()),
+                job_id: Some(job_id.clone()),
+                path: path.clone(),
+            },
+            Self::SourceReservation {
+                job_id,
+                shard_id,
+                path,
+            } => DfsJobGuard {
+                kind: DfsJobGuardKind::SourceRowsFence,
                 shard_id: Some(shard_id.0.clone()),
                 job_id: Some(job_id.clone()),
                 path: path.clone(),
@@ -276,9 +293,14 @@ pub(crate) fn release_for_stopped_node(root: &std::path::Path) {
 /// The job id a phase names, where it names one.
 fn phase_job_id(operation: &DfsNamespaceOperation) -> Option<String> {
     match operation {
-        DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } => {
-            Some(source_offer.job_id.clone())
-        }
+        DfsNamespaceOperation::AdoptObjectAtPath {
+            source: Some(source),
+            ..
+        } => Some(source.binding.job_id.clone()),
+        DfsNamespaceOperation::AdoptObjectAtPath {
+            source_offer: Some(source_offer),
+            ..
+        } => Some(source_offer.job_id.clone()),
         DfsNamespaceOperation::ParentCountParticipant {
             coordinator_job, ..
         } => Some(coordinator_job.job_id.clone()),
@@ -359,7 +381,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .or_default()
                 .push(match &guard {
                     DfsRefusingGuard::Lock { job_id, .. } => format!("lock:{job_id}"),
-                    DfsRefusingGuard::Reservation { job_id, .. } => {
+                    DfsRefusingGuard::Reservation { job_id, .. }
+                    | DfsRefusingGuard::SourceReservation { job_id, .. } => {
                         format!("reservation:{}:{job_id}", self.node_id)
                     }
                     DfsRefusingGuard::Fence { fence, .. } => format!("fence:{fence}"),
@@ -390,6 +413,27 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         crate::publication_guard::record_refused_by_fence(*fence, request)
                     {
                         guard_ended([request]);
+                    }
+                }
+                DfsRefusingGuard::SourceReservation {
+                    job_id, shard_id, ..
+                } => {
+                    RESERVATIONS
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .entry((self.node_id.clone(), job_id.clone()))
+                        .or_default()
+                        .insert(request.key(), request);
+                    // The release may have come between the refusal and this
+                    // record: the reservation's row decides. A read that
+                    // fails keeps the record; the release reports it.
+                    let ended = self.metadata_backend.as_ref().is_some_and(|backend| {
+                        backend
+                            .source_family_reservation_fences(shard_id, job_id)
+                            .is_ok_and(|fences| !fences)
+                    });
+                    if ended {
+                        reservation_ended(&self.node_id, job_id);
                     }
                 }
                 DfsRefusingGuard::Reservation {
