@@ -92,6 +92,10 @@ pub(crate) fn change(command: &OperatorCommand) -> Option<(Option<ItemRef>, &'st
             match change {
                 ItemEdit::Approve { .. } => "vault.replica.approve",
                 ItemEdit::Remove { .. } => "vault.replica.remove",
+                ItemEdit::SetProviderSharing { scopes, .. } if scopes.is_empty() => {
+                    "vault.provider.unshare"
+                }
+                ItemEdit::SetProviderSharing { .. } => "vault.provider.share",
                 ItemEdit::Revoke(_) => "vault.grant.revoke",
                 ItemEdit::SetField { .. } | ItemEdit::ReplaceLogin(_) | ItemEdit::Rotate(_) => {
                     "vault.item.rotate"

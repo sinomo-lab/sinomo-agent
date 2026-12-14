@@ -255,16 +255,29 @@ fn materialize(
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).map_err(|error| io(parent, error))?;
     }
-    let status = crate::process::noninteractive_command("git")
-        .args(["clone", "--no-hardlinks", "--no-checkout", "--quiet"])
-        .arg(&source)
-        .arg(output)
-        .status()
+    let clone = crate::process::noninteractive_command("git")
+        .args([
+            "clone",
+            "--no-hardlinks",
+            "--no-checkout",
+            "--quiet",
+            "--config",
+            "core.autocrlf=false",
+            "--config",
+            "core.longpaths=true",
+            "--",
+        ])
+        .arg(sinomo_core::local::command_path(&source))
+        .arg(sinomo_core::local::command_path(output))
+        .output()
         .map_err(|error| io(output, error))?;
-    if !status.success() {
-        return Err(invalid("could not create isolated deployment checkout"));
+    if !clone.status.success() {
+        return Err(BuildError::Process {
+            command: format!("git clone {} {}", source.display(), output.display()),
+            status: clone.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&clone.stderr).trim().to_string(),
+        });
     }
-    git(output, &["config", "core.autocrlf", "false"])?;
     git(output, &["checkout", "--detach", &revision])?;
     let source_manifests = manifests(output)?;
     let pin_path = output.join("rollout-source.json");
@@ -527,13 +540,15 @@ mod tests {
         let revision = crate::build_source_head(&source).unwrap();
         let expected =
             prepare_deployment_source_at(&source, &revision, &root.join("expected"), &[]).unwrap();
-        let frozen = root.join("inputs/source");
+        let coordinator = fs::canonicalize(root.path()).unwrap().join("inputs");
+        let frozen = coordinator.join("source");
         fs::create_dir_all(frozen.parent().unwrap()).unwrap();
         crate::pin_rollout_source(&source, &revision, &frozen, true).unwrap();
         fs::remove_dir_all(source).unwrap();
         fs::remove_dir_all(dependency).unwrap();
         let actual =
-            prepare_deployment_source_at(&frozen, &revision, &root.join("actual"), &[]).unwrap();
+            prepare_deployment_source_at(&frozen, &revision, &coordinator.join("actual"), &[])
+                .unwrap();
         assert_eq!(actual, expected);
     }
 

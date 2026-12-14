@@ -72,6 +72,22 @@ pub(crate) fn validate_record(item: &Item) -> Result<()> {
     Ok(())
 }
 pub(crate) fn permits_operation(item: &Item, grant: &UseGrant) -> bool {
+    if matches!(grant.source, vault::GrantSource::Cluster { .. }) {
+        return item.module_owner.is_none()
+            && item.record.is_none()
+            && matches!(grant.lifetime, GrantLifetime::Ongoing)
+            && matches!(
+                grant.workload.strip_prefix("component/"),
+                Some(vault::MODEL_HOST | vault::FOREGROUND_HOST)
+            )
+            && vault::provider::sharing_provider(&grant.operation).is_some_and(|provider| {
+                item.renewal.map_or_else(
+                    || vault::ApiKeyProvider::from_id(provider).is_some(),
+                    |p| p.provider() == provider,
+                )
+            })
+            && approved_endpoint(&grant.destination);
+    }
     if grant.operation == vault::HUMAN_REVEAL {
         return item.module_owner.is_none()
             && item.renewal.is_none()
@@ -110,8 +126,7 @@ pub(crate) fn matches_scope(
     workload: &str,
     participant: Option<&Id>,
 ) -> bool {
-    &grant.source_node == origin
-        && grant.source_member_key == member
+    grant.source.member() == Some((origin, member))
         && (grant.workload == workload
             || (!matches!(grant.lifetime, GrantLifetime::Session)
                 && workload.starts_with("agent-session/")
@@ -119,6 +134,7 @@ pub(crate) fn matches_scope(
 }
 #[cfg(feature = "service")]
 pub(crate) fn permits_use(
+    cluster: &Id,
     item: &Item,
     grant: &UseGrant,
     origin: &Id,
@@ -128,7 +144,16 @@ pub(crate) fn permits_use(
     operation: &str,
     destination: &str,
 ) -> bool {
-    matches_scope(grant, origin, member_key, workload, participant)
+    // Both callers have resolved the exact authenticated origin in this cluster.
+    let source_matches = match &grant.source {
+        vault::GrantSource::Node { .. } => {
+            matches_scope(grant, origin, member_key, workload, participant)
+        }
+        vault::GrantSource::Cluster { source_cluster } => {
+            source_cluster == cluster && grant.workload == workload
+        }
+    };
+    source_matches
         && grant.operation == operation
         && grant.destination == destination
         && permits_operation(item, grant)

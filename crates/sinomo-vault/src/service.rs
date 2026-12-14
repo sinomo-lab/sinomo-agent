@@ -1115,7 +1115,12 @@ impl VaultService {
         }
         let source = grant
             .as_ref()
-            .map(|g| (&g.source_node, g.source_member_key.as_str()));
+            .map(|g| g.source.member().ok_or(Error::Denied))
+            .transpose()?;
+        let expected_revision = match &edit {
+            Some(ItemEdit::SetProviderSharing { revision, .. }) => Some(*revision),
+            _ => expected_revision,
+        };
         let (predecessor, current) =
             authority::resolve(cluster, cluster_id, reference, node, source).await?;
         if expected_revision
@@ -1128,6 +1133,36 @@ impl VaultService {
             return Err(Error::Denied);
         }
         let mut item = store.item(node, &current)?;
+        // Removing cluster use only withdraws permits. It must work even when
+        // the OAuth refresh slot needs reconnection or is being refreshed.
+        if matches!(&edit, Some(ItemEdit::SetProviderSharing { scopes, .. }) if scopes.is_empty())
+            && let Some(policy) = &current.withdrawal
+        {
+            let mut permits = Vec::new();
+            for grant in item
+                .grants
+                .iter()
+                .filter(|g| matches!(g.source, vault::GrantSource::Cluster { .. }))
+            {
+                let tag = crate::withdrawal::grant_tag(&signer, &current.placement, grant)?;
+                let permit = policy
+                    .grants
+                    .iter()
+                    .find(|p| p.tag == tag)
+                    .ok_or(Error::ReviewChanged)?;
+                permits.push(permit.id.clone());
+            }
+            return crate::withdrawal::withdraw_many(
+                cluster,
+                &current,
+                &predecessor,
+                &permits,
+                node,
+                &current.placement.recipients[node].member_key,
+                &signer,
+            )
+            .await;
+        }
         if item.module_owner.is_some() && matches!(edit, Some(ItemEdit::Rotate(_))) {
             return Err(Error::Denied);
         }
@@ -1158,6 +1193,9 @@ impl VaultService {
         }
         let mut placement = current.placement.clone();
         match (grant, edit) {
+            (None, Some(ItemEdit::SetProviderSharing { scopes, .. })) => {
+                crate::provider::set_cluster_sharing(&mut item, cluster_id, scopes)?;
+            }
             (Some(grant), None) => {
                 if !crate::records::permits_operation(&item, &grant) {
                     return Err(Error::Denied);
@@ -1694,8 +1732,7 @@ impl VaultService {
 }
 
 pub(super) fn same_grant(a: &crate::UseGrant, b: &crate::UseGrant) -> bool {
-    a.source_node == b.source_node
-        && a.source_member_key == b.source_member_key
+    a.source == b.source
         && a.workload == b.workload
         && a.operation == b.operation
         && a.destination == b.destination

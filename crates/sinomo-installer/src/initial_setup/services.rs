@@ -548,7 +548,7 @@ pub(super) fn install(root: &Path, options: &Options) -> Result<()> {
     Ok(())
 }
 
-fn manager_available() -> bool {
+pub(super) fn manager_available() -> bool {
     cfg!(target_os = "linux") && systemctl(&["show-environment"]).is_ok()
 }
 

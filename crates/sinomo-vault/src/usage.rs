@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 const USE_TIMEOUT: Duration = Duration::from_secs(90);
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) struct PendingUse {
     digest: [u8; 32],
     peer: Id,
@@ -386,12 +389,41 @@ impl VaultService {
                 )
                 .await;
         }
+        // Provider setup grants Chat to the model service. A chat turn carries its
+        // session identity as well, including when forwarded to another holder.
+        let model_service = (input.agent.as_ref().is_some_and(|session| {
+            workload.strip_prefix("agent-session/") == Some(session.as_str())
+        }) && matches!(
+            input.action,
+            vault::VaultAction::DeepSeekChat { .. }
+                | vault::VaultAction::ProviderChat { .. }
+                | vault::VaultAction::OAuth {
+                    kind: vault::OAuthOperation::Chat,
+                    ..
+                }
+        ))
+        .then(|| format!("component/{}", vault::MODEL_HOST));
+        let permits = |grant: &crate::UseGrant, subject: &str| {
+            crate::records::permits_use(
+                &cluster_id,
+                &item,
+                grant,
+                origin,
+                origin_key,
+                subject,
+                input.participant.as_ref(),
+                input.action.operation(),
+                input.action.destination(),
+            )
+        };
         let grant = item
             .grants
             .iter()
-            .find(|g| {
-                crate::records::permits_use(&item, g, origin, origin_key, workload,
-                    input.participant.as_ref(), input.action.operation(), input.action.destination())
+            .find(|grant| {
+                permits(grant, workload)
+                    || model_service
+                        .as_deref()
+                        .is_some_and(|host| permits(grant, host))
             })
             .ok_or(Error::Denied)?;
         if let vault::VaultAction::Record {

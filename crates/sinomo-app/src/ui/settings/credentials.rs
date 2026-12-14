@@ -1,5 +1,7 @@
 use super::*;
 mod library;
+mod sharing;
+pub(super) use sharing::open_provider_sharing;
 mod chat_request;
 use sinomo_runtime::api::vault::records::ChatGrantRequest;
 use sinomo_client::vault::recovery::RestoreDestination;
@@ -14,6 +16,7 @@ use sinomo_runtime::api::{
 use sinomo_runtime::core::Id;
 #[derive(Default, Copy, Clone, Eq, PartialEq)]
 enum Page {
+    ProviderSharing,
     RestoreReview,
     Withdrawals,
     #[default]
@@ -46,6 +49,7 @@ use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub(super) struct CredentialForm {
+    sharing_selection: BTreeMap<String, bool>,
     directories: Vec<sinomo_runtime::api::vault::withdrawal::Directory>,
     cleanup: Vec<sinomo_runtime::api::vault::withdrawal::CleanupStatus>,
     rekey_pending: bool,
@@ -97,6 +101,8 @@ pub(super) struct CredentialForm {
 
 #[derive(Copy, Clone)]
 enum Action {
+    OpenSharing,
+    SaveSharing,
     SetReveal,
     Withdrawals,
     Withdraw,
@@ -325,6 +331,7 @@ impl CredentialForm {
 }
 
 pub(super) enum Management {
+    ShareProviders(Vec<(String, OperatorCommand)>),
     Command(OperatorCommand),
     Browse,
     BrowseRequest(ChatGrantRequest),
@@ -361,6 +368,7 @@ impl Management {
             ))
         };
         let command = match self {
+            Self::ShareProviders(changes) => return Ok(sharing::save(data, pass, changes)),
             Self::BrowseRequest(request) => {
                 let lib = Library::load(data, pass)?;
                 let subject = chat_request::request_subject(
@@ -426,7 +434,8 @@ impl Management {
     fn run(self, data: &SinomoDataDir, passphrase: SecretValue) -> Result<OperatorReply, String> {
         use sinomo_client::vault::{self, platform, recovery};
         match self {
-            Self::Browse
+            Self::ShareProviders(_)
+            | Self::Browse
             | Self::BrowseRequest(_)
             | Self::Conversations
             | Self::Participants(_)
@@ -474,6 +483,8 @@ impl Management {
 }
 fn management(form: &mut CredentialForm, action: Action) -> Result<Management, String> {
     Ok(match action {
+        Action::OpenSharing => Management::Browse,
+        Action::SaveSharing => Management::ShareProviders(sharing::changes(form)?),
         Action::List => form
             .chat_request
             .clone()
@@ -523,6 +534,10 @@ fn management(form: &mut CredentialForm, action: Action) -> Result<Management, S
 }
 
 pub(super) enum Output {
+    Sharing {
+        library: Result<Library, String>,
+        feedback: String,
+    },
     RequestedLibrary(Library, Subject),
     Library(Library),
     Conversations(Vec<ChatHistorySessionSummary>),
@@ -537,7 +552,7 @@ impl Output {
     pub(super) fn changes_library(&self) -> bool {
         matches!(
             self,
-            Self::Managed {
+            Self::Sharing { .. } | Self::Managed {
                 refreshed: Some(_),
                 ..
             }
@@ -668,6 +683,17 @@ impl CredentialForm {
             }
         };
         match output {
+            Output::Library(lib) if matches!(action, Action::OpenSharing) => {
+                self.install(lib, None);
+                self.page = Page::ProviderSharing;
+                self.sharing_selection.clear();
+            }
+            Output::Sharing { library, feedback } => {
+                self.library = library.ok();
+                self.sharing_selection.clear();
+                self.page = Page::ProviderSharing;
+                self.feedback = feedback;
+            }
             Output::RequestedLibrary(lib, subject) => {
                 self.install(lib, None);
                 self.chat_subject = Some(subject);

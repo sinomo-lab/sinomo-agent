@@ -1,6 +1,7 @@
 //! Item selection owns the detail and review. Secret-bearing widgets exist only on
 //! the protected settings surface and are discarded when that surface closes.
 use super::*;
+mod sharing;
 use sui::{Grid, GridCell, GridTrack};
 mod grants;
 mod withdrawals;
@@ -239,6 +240,9 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
         return body.with_child(btn(s, r, "Close private view", |s| {
             change(s, CredentialForm::close)
         }));
+    }
+    if f.page == Page::ProviderSharing {
+        return body.with_child(sharing::panel(s, r, f));
     }
     if f.page == Page::Withdrawals {
         return body.with_child(withdrawals::directory(s, r, f));
@@ -679,7 +683,7 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
                         format!(
                             "{} · From {}",
                             operation_name(&g.operation),
-                            lib.node_name(&g.source_node)
+                            lib.source_name(&g.source)
                         ),
                     ))
                     .with_child(muted_label_with_token(s, &g.destination, TextSize::Sm));

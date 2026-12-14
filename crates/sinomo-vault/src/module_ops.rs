@@ -306,8 +306,10 @@ impl VaultService {
                             .map(|action| {
                                 Ok(UseGrant {
                                     lifetime: Default::default(),
-                                    source_node: node.clone(),
-                                    source_member_key: member_key.clone(),
+                                    source: sinomo_api::vault::GrantSource::node(
+                                        node.clone(),
+                                        member_key.clone(),
+                                    ),
                                     workload: format!("component/{}", permit.principal()),
                                     operation: action.operation().into(),
                                     destination: site.destination().ok_or(Error::Invalid)?,

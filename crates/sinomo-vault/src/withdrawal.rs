@@ -344,6 +344,27 @@ pub(super) async fn withdraw(
     member_key: &str,
     signer: &Ed25519KeyPair,
 ) -> Result<()> {
+    withdraw_many(
+        db,
+        r,
+        head,
+        std::slice::from_ref(permit),
+        who,
+        member_key,
+        signer,
+    )
+    .await
+}
+
+pub(super) async fn withdraw_many(
+    db: &dyn ClusterAccess,
+    r: &Revision,
+    head: &KvEntry,
+    selected: &[Id],
+    who: &Id,
+    member_key: &str,
+    signer: &Ed25519KeyPair,
+) -> Result<()> {
     let policy = r.withdrawal.as_ref().ok_or(Error::ReviewChanged)?;
     let key = public(signer)?;
     if key != r.placement.owner_key
@@ -353,31 +374,37 @@ pub(super) async fn withdraw(
     {
         return Err(Error::Denied);
     }
-    let (_, creation) = permits(head, r)?
-        .find(|(id, _)| *id == permit)
-        .ok_or(Error::ReviewChanged)?;
     let member = current_member(db, &r.placement.cluster, who, member_key).await?;
-    if policy.withdrawn.contains_key(permit) {
-        return Ok(());
-    }
-    let cell = control_key(&r.placement.item_ref(), permit);
-    let proof = Withdrawal {
-        node: who.clone(),
-        key,
-        signature: signer
-            .sign(&permit_message(r, permit, creation, who)?)
-            .as_ref()
-            .to_vec(),
-    };
-    let tx = KvTxn {
+    let mut tx = KvTxn {
         compares: vec![
             stamp(head.key.clone(), head.modify_revision.0),
-            stamp(cell.clone(), creation),
             stamp(member.key, member.modify_revision.0),
         ],
-        success: vec![KvOp::put_serde(cell, &proof, None).map_err(|_| Error::Invalid)?],
+        success: vec![],
         failure: vec![],
     };
+    let creations: BTreeMap<_, _> = permits(head, r)?.collect();
+    for permit in selected {
+        let &creation = creations.get(permit).ok_or(Error::ReviewChanged)?;
+        if policy.withdrawn.contains_key(permit) {
+            continue;
+        }
+        let cell = control_key(&r.placement.item_ref(), permit);
+        let proof = Withdrawal {
+            node: who.clone(),
+            key,
+            signature: signer
+                .sign(&permit_message(r, permit, creation, who)?)
+                .as_ref()
+                .to_vec(),
+        };
+        tx.compares.push(stamp(cell.clone(), creation));
+        tx.success
+            .push(KvOp::put_serde(cell, &proof, None).map_err(|_| Error::Invalid)?);
+    }
+    if tx.success.is_empty() {
+        return Ok(());
+    }
     commit(db, tx).await
 }
 async fn commit(db: &dyn ClusterAccess, tx: KvTxn) -> Result<()> {

@@ -11760,8 +11760,19 @@ fn provider_list_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
             summary(&forms)
         })
     };
+    let sharing = shared.clone();
     let overview = SectionCard::new("Overview")
         .header_action(add(false))
+        .row(
+            SettingRow::new("Provider sharing")
+                .help("Use selected accounts for chat on current and future cluster members.")
+                .control(
+                    sui::Button::new("Manage sharing")
+                        .theme_when(clone_reader(reader))
+                        .on_press(move || credentials::open_provider_sharing(&sharing)),
+                )
+                .build(shared),
+        )
         .row(
             SettingRow::new("Accounts")
                 .value_from(

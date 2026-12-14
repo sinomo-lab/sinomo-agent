@@ -304,12 +304,24 @@ accounts** section shows which accounts share it. Deleting that item keeps
 their configurations and requires each account to reconnect. See
 [cluster credential vault](cluster-operations.md#cluster-credential-vault).
 
-Shared provider accounts appear by name on every node. **Use this account**
-selects an authorized account for the current chat. If you see **This device
-needs access**, open **Settings → Credentials** on the credential’s owner
-device and grant the model service on the requesting device the **Chat**
-operation for the account’s endpoint. Unlock a holder or restore connectivity
-if access is unavailable. Personal credential labels remain private to holders.
+Shared provider accounts appear by name on every node. On the credential owner's
+device, open **Settings → Providers → Manage sharing**. Choose **Share all with
+cluster** to enable chat and model discovery for all eligible accounts owned
+there. For a subset, check the accounts you want and choose **Save selection**.
+Accounts linked to the same credential appear together. Expand **Show exact
+destinations** to review the provider endpoints. If an account's endpoint has
+changed, connect the new destination in Providers before sharing it.
+
+Use a version with provider sharing on the credential owner and its approved
+holders. Sharing covers current and future cluster members. Each request runs on an
+approved credential holder and the holder checks current membership. To stop
+cluster-wide access, clear the account and save. Grants approved separately
+for particular devices still apply. To grant just one device access, use
+**Settings → Credentials → Access → Grant use** on the credential owner.
+
+Choose **Use this account** to select an authorized account for the current
+chat. Unlock a holder or restore connectivity if access is unavailable.
+Personal credential labels remain private to holders.
 
 The graphical app's **Settings > Providers** page shows each account's API and
 tool capabilities, including Responses, realtime voice, hosted search/image

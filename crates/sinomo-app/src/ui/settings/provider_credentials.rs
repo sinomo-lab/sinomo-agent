@@ -648,7 +648,7 @@ pub(super) fn access_row(
                         ))
                         .build(&s);
                     let detail = format!(
-                        "On the owner device ({owner_id}), open Settings → Credentials, select {provider} · {account}, then Access → Grant use. Choose device {requester_id}, Model service, and Chat."
+                        "On the owner device ({owner_id}), open Settings → Providers → Manage sharing for whole-cluster access. To approve only device {requester_id}, open Settings → Credentials, select {provider} · {account}, then Access → Grant use. Choose Model service and Chat."
                     );
                     return WidgetPod::new(FieldGroup::new().gap(4.).with_child(title).with_child(
                         onboarding_disclosure(&r, "Grant details", muted_label(&s, detail)),

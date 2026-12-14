@@ -51,12 +51,43 @@ pub struct Revision {
     pub ciphertext_digest: [u8; 32],
 }
 
+/// Node grants retain their original wire fields and signed representation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GrantSource {
+    Node {
+        source_node: Id,
+        source_member_key: String,
+    },
+    Cluster {
+        source_cluster: Id,
+    },
+}
+
+impl GrantSource {
+    pub fn node(node: Id, member_key: String) -> Self {
+        Self::Node {
+            source_node: node,
+            source_member_key: member_key,
+        }
+    }
+    pub fn member(&self) -> Option<(&Id, &str)> {
+        match self {
+            Self::Node {
+                source_node,
+                source_member_key,
+            } => Some((source_node, source_member_key)),
+            Self::Cluster { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct UseGrant {
     #[serde(default, skip_serializing_if = "records::GrantLifetime::ongoing")]
     pub lifetime: records::GrantLifetime,
-    pub source_node: Id,
-    pub source_member_key: String,
+    #[serde(flatten)]
+    pub source: GrantSource,
     pub workload: String,
     pub operation: String,
     pub destination: String,
@@ -68,6 +99,13 @@ pub fn provider_use_grants(
     member_key: &str,
     scopes: impl IntoIterator<Item = (String, String)>,
 ) -> BTreeSet<UseGrant> {
+    provider_grants_for_source(GrantSource::node(node.clone(), member_key.into()), scopes)
+}
+
+pub fn provider_grants_for_source(
+    source: GrantSource,
+    scopes: impl IntoIterator<Item = (String, String)>,
+) -> BTreeSet<UseGrant> {
     let mut grants = BTreeSet::new();
     for (operation, destination) in scopes {
         for principal in [FOREGROUND_HOST, MODEL_HOST] {
@@ -76,8 +114,7 @@ pub fn provider_use_grants(
             }
             grants.insert(UseGrant {
                 lifetime: Default::default(),
-                source_node: node.clone(),
-                source_member_key: member_key.into(),
+                source: source.clone(),
                 workload: format!("component/{principal}"),
                 operation: operation.clone(),
                 destination: destination.clone(),
@@ -633,7 +670,15 @@ impl Placement {
 
 #[derive(Serialize, Deserialize)]
 pub enum ItemEdit {
-    SetField { name: String, value: SecretValue },
+    /// Replace the reviewed Chat and Models permissions for current and future members.
+    SetProviderSharing {
+        revision: u64,
+        scopes: BTreeSet<(String, String)>,
+    },
+    SetField {
+        name: String,
+        value: SecretValue,
+    },
     ReplaceLogin(records::LoginValue),
     Rename(String),
     Rotate(SecretValue),

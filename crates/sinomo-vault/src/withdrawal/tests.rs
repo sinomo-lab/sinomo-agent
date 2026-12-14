@@ -13,8 +13,7 @@ async fn independent_permits_fence_stale_publications_and_old_snapshots() {
     let manager = node(db.clone(), &cluster);
     let r = ItemRef::new(&a.store).unwrap();
     let grant = |op: &str| UseGrant {
-        source_node: b.node.clone(),
-        source_member_key: b.local.member_key.clone(),
+        source: sinomo_api::vault::GrantSource::node(b.node.clone(), b.local.member_key.clone()),
         workload: "component/billing".into(),
         lifetime: GrantLifetime::Ongoing,
         operation: "record.field.submit".into(),
@@ -169,8 +168,7 @@ async fn rotation_keeps_original_permit_anchors_and_stale_reviews_cannot_regrant
     let a = node(db.clone(), &cluster);
     let r = ItemRef::new(&a.store).unwrap();
     let grant = UseGrant {
-        source_node: a.node.clone(),
-        source_member_key: a.local.member_key.clone(),
+        source: sinomo_api::vault::GrantSource::node(a.node.clone(), a.local.member_key.clone()),
         workload: "component/fixture".into(),
         lifetime: GrantLifetime::Ongoing,
         operation: "provider.deepseek.chat".into(),

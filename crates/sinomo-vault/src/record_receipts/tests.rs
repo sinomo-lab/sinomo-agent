@@ -51,8 +51,7 @@ async fn lost_record_reply_keeps_one_receipt_across_replicas_restart_and_reconci
     let once = Id::generate();
     let op = Id::generate();
     let grant = |n: &crate::test_nodes::Node, lifetime: GrantLifetime| UseGrant {
-        source_node: n.node.clone(),
-        source_member_key: n.local.member_key.clone(),
+        source: sinomo_api::vault::GrantSource::node(n.node.clone(), n.local.member_key.clone()),
         workload: format!("component/{}", vault::FOREGROUND_HOST),
         operation: RecordOperation::Submit.name().into(),
         destination: "https://billing.example.test/post#field=account".into(),
