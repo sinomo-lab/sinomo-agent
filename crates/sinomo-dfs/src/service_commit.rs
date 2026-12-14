@@ -79,6 +79,14 @@ fn create_visible_path_is_available(
     }
 }
 
+struct BatchedWriteRows {
+    committed_object: DfsObjectMetadata,
+    visible_version: DfsObjectVersionRecord,
+    pending_intent_record: DfsWriteIntentRecord,
+    intent_record: DfsWriteIntentRecord,
+    receipts: Vec<DfsReplicaReceiptRecord>,
+}
+
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     fn content_durability_for_write(
         &mut self,
@@ -201,6 +209,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             self.clear_active_replica_stage(&pending.object_id, &pending.version);
         }
 
+        self.finish_current_write_transfer(&intent, &pending)
+    }
+
+    fn finish_current_write_transfer(
+        &mut self,
+        intent: &DistributedWriteIntent,
+        pending: &PendingNetworkedWrite,
+    ) -> Result<(), DfsError> {
+        let intent_id = &intent.intent_id;
         if let Some(base) = &intent.base_version {
             self.activate_file_history_repair_roots([(intent.object_id.clone(), base.clone())])?;
         }
@@ -1786,64 +1803,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
     }
 
-    fn commit_ready_intent_batched_once(
+    // Both the ordinary writer and a verified independent successor use
+    // these exact rows. Constructing them never inserts a coordinator intent
+    // or acknowledges a remote holder.
+    fn plan_batched_write_rows(
         &mut self,
         intent: &DistributedWriteIntent,
         base_object: &DfsObjectMetadata,
         content_hash: &str,
         content_size_bytes: u64,
-    ) -> Result<(), DfsError> {
-        let trace_started = Instant::now();
-        let trace_intent_id = intent.intent_id.clone();
-        let trace_object_id = intent.object_id.clone();
-        let trace_version = intent.target_version.clone();
-        let mut expectations_ms = 0;
-        let readiness_span = tracing::trace_span!(target: "sinomo.perf", "dfs.commit.phase",
-            stage = "dfs.commit.phase", phase = "readiness")
-        .entered();
-        // A single-round write prepares its change naming holders that have
-        // yet to answer; its commit round, not this readiness check, is what
-        // confirms them.
-        let named_holders = self
-            .writes
-            .pending_writes
-            .get(&intent.intent_id)
-            .and_then(|pending| pending.named_holders.clone());
-        if named_holders.is_none() && !self.coordinator.is_commit_ready(&intent.intent_id)? {
-            return Err(DfsError::Distributed {
-                message: format!("intent {} is not ready to commit", intent.intent_id),
-            });
-        }
-        drop(readiness_span);
-        if self.replay_recorded_write_commit(intent, content_hash, content_size_bytes)? {
-            self.coordinator
-                .restore_recorded_committed_intent(&intent.intent_id)?;
-            self.clear_active_replica_stage(&intent.object_id, &intent.target_version);
-            return Ok(());
-        }
-        let history_span = tracing::trace_span!(target: "sinomo.perf", "dfs.commit.phase",
-            stage = "dfs.commit.phase", phase = "history_refresh")
-        .entered();
-        let configured_file_system = self.refresh_file_history_for_publication(base_object)?;
-        drop(history_span);
-        let planning_span = tracing::trace_span!(target: "sinomo.perf", "dfs.commit.phase",
-            stage = "dfs.commit.phase", phase = "plan")
-        .entered();
-        let prepare_started = Instant::now();
-        let durable_nodes: BTreeSet<NodeId> = match named_holders.as_ref() {
-            Some(named) => named.clone(),
-            None => self
-                .coordinator
-                .receipts_for_intent(&intent.intent_id)
-                .into_iter()
-                .map(|receipt| receipt.replica_node_id.clone())
-                .collect(),
-        };
-        let durable_object_exists = match self.metadata_backend.as_ref() {
-            Some(backend) => backend.get_object(&intent.object_id)?.is_some(),
-            None => intent.base_version.is_some() && !intent.touch_parent_on_create,
-        };
-        let first_visible_create = intent.touch_parent_on_create || !durable_object_exists;
+        durable_nodes: &BTreeSet<NodeId>,
+        unconfirmed_holders: &BTreeSet<NodeId>,
+    ) -> Result<BatchedWriteRows, DfsError> {
         // The combined backend operation validates receipt identity and hash
         // under the same write lock as visible publication. A separate lookup
         // here would replay/clone a large externally advanced metadata table
@@ -1944,18 +1915,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // A holder named before it answered is sealed under the identity of
         // a planned receipt, so whoever later commits this body knows which
         // holders it must still hear from.
-        let unconfirmed_holders = match named_holders.as_ref() {
-            Some(named) => {
-                let confirmed = self
-                    .writes
-                    .pending_writes
-                    .get(&intent.intent_id)
-                    .map(|pending| pending.confirmed_holders.clone())
-                    .unwrap_or_default();
-                named.difference(&confirmed).cloned().collect()
-            }
-            None => BTreeSet::new(),
-        };
         let receipts = durable_nodes
             .iter()
             .map(|replica_node_id| {
@@ -1991,7 +1950,219 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 })
             })
             .collect::<Result<Vec<_>, DfsError>>()?;
-        let mut touched_parent = None;
+        Ok(BatchedWriteRows {
+            committed_object,
+            visible_version,
+            pending_intent_record,
+            intent_record,
+            receipts,
+        })
+    }
+
+    fn seal_batched_write(
+        &self,
+        intent: &DistributedWriteIntent,
+        rows: BatchedWriteRows,
+        create_transaction: Option<DfsNamespaceTransaction>,
+        selected_shard: Option<&DfsMetadataShardConfig>,
+        request: Option<&DfsNamespaceRequestRecord>,
+    ) -> Result<DfsPreparedOperationPayload, DfsError> {
+        let BatchedWriteRows {
+            committed_object,
+            visible_version,
+            pending_intent_record,
+            intent_record,
+            receipts,
+        } = rows;
+        let operation_id = format!("write:{}", intent.intent_id);
+        let existing = create_transaction.is_none();
+        let durable_nodes = &committed_object.current_locations;
+        let transaction = create_transaction.unwrap_or_else(|| DfsNamespaceTransaction {
+            content_reference_identity: None,
+            extension_expectations: Vec::new(),
+            contribution_digest: None,
+            file_version_pins: None,
+            transaction_id: namespace_transaction_id_for_object(
+                "write-visible",
+                &intent.object_id,
+                &intent.target_version,
+            ),
+            file_system_id: intent.file_system_id.clone(),
+            objects: vec![committed_object.clone()],
+            versions: vec![visible_version],
+            advisory_lock_states: Vec::new(),
+            created_at: pending_intent_record.created_at,
+        });
+        let shard_id = selected_shard
+            .map(|shard| DfsMetadataShardId::new(shard.shard_id.clone()))
+            .map(Ok)
+            .unwrap_or_else(|| self.local_prepared_operation_shard())?;
+        let (mut expected_object_versions, mut expected_path_occupants, _) =
+            crate::service_metadata::namespace_prepare_expectations(
+                self.metadata_backend
+                    .as_ref()
+                    .expect("durable backend")
+                    .as_ref(),
+                &shard_id,
+                &transaction,
+            )?;
+        if existing {
+            let expected = intent
+                .base_version
+                .as_ref()
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "existing-object write has no original base version".into(),
+                })?;
+            let target = expected_object_versions
+                .iter_mut()
+                .find(|row| row.object_id == intent.object_id)
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "write preparation omitted its original head expectation".into(),
+                })?;
+            target.expected_version = Some(expected.clone());
+        }
+        if let Some(condition) = intent.publication.current_precondition() {
+            crate::write_precondition::bind_guard(
+                condition,
+                &mut expected_object_versions,
+                &mut expected_path_occupants,
+            )
+            .map_err(|message| DfsError::Metadata { message })?;
+        }
+        let completion = crate::posix::owner_write::completion(
+            request,
+            &intent_record,
+            &committed_object,
+            &transaction,
+        );
+        let payload = DfsPreparedOperationPayload::for_namespace_transaction(
+            DfsPreparedOperationScope {
+                file_system_id: intent.file_system_id.clone(),
+                shard_id,
+                owner_epoch: selected_shard.map_or(0, |shard| shard.epoch),
+                operation_id,
+            },
+            expected_object_versions,
+            expected_path_occupants,
+            transaction,
+            receipts,
+            Some(pending_intent_record),
+            Some(intent_record),
+            durable_nodes.iter().cloned().collect(),
+            None,
+            completion,
+        )?;
+        Ok(payload)
+    }
+
+    pub(crate) fn inline_successor_payload(
+        &mut self,
+        ready: &crate::inline_preparation::ReadyOverwrite,
+        intent: &DistributedWriteIntent,
+        named: &BTreeSet<NodeId>,
+    ) -> Result<DfsPreparedOperationPayload, DfsError> {
+        // The caller has just verified the complete live local binding. All
+        // other holders are planned until this write gets its own replies.
+        let mut unconfirmed = named.clone();
+        unconfirmed.remove(&self.node_id);
+        let manifest = ready.binding.manifest();
+        let rows = self.plan_batched_write_rows(
+            intent,
+            &ready.plan.object,
+            &manifest.content_hash,
+            manifest.size_bytes,
+            named,
+            &unconfirmed,
+        )?;
+        self.seal_batched_write(
+            intent,
+            rows,
+            None,
+            Some(&ready.plan.shard),
+            Some(&ready.request),
+        )
+    }
+
+    fn commit_ready_intent_batched_once(
+        &mut self,
+        intent: &DistributedWriteIntent,
+        base_object: &DfsObjectMetadata,
+        content_hash: &str,
+        content_size_bytes: u64,
+    ) -> Result<(), DfsError> {
+        let trace_started = Instant::now();
+        let readiness_span = tracing::trace_span!(target: "sinomo.perf", "dfs.commit.phase",
+            stage = "dfs.commit.phase", phase = "readiness")
+        .entered();
+        // A single-round write prepares its change naming holders that have
+        // yet to answer; its commit round, not this readiness check, is what
+        // confirms them.
+        let named_holders = self
+            .writes
+            .pending_writes
+            .get(&intent.intent_id)
+            .and_then(|pending| pending.named_holders.clone());
+        if named_holders.is_none() && !self.coordinator.is_commit_ready(&intent.intent_id)? {
+            return Err(DfsError::Distributed {
+                message: format!("intent {} is not ready to commit", intent.intent_id),
+            });
+        }
+        drop(readiness_span);
+        if self.replay_recorded_write_commit(intent, content_hash, content_size_bytes)? {
+            self.coordinator
+                .restore_recorded_committed_intent(&intent.intent_id)?;
+            self.clear_active_replica_stage(&intent.object_id, &intent.target_version);
+            return Ok(());
+        }
+        let history_span = tracing::trace_span!(target: "sinomo.perf", "dfs.commit.phase",
+            stage = "dfs.commit.phase", phase = "history_refresh")
+        .entered();
+        let configured_file_system = self.refresh_file_history_for_publication(base_object)?;
+        drop(history_span);
+        let planning_span = tracing::trace_span!(target: "sinomo.perf", "dfs.commit.phase",
+            stage = "dfs.commit.phase", phase = "plan")
+        .entered();
+        let prepare_started = Instant::now();
+        let durable_nodes: BTreeSet<NodeId> = match named_holders.as_ref() {
+            Some(named) => named.clone(),
+            None => self
+                .coordinator
+                .receipts_for_intent(&intent.intent_id)
+                .into_iter()
+                .map(|receipt| receipt.replica_node_id.clone())
+                .collect(),
+        };
+        let durable_object_exists = match self.metadata_backend.as_ref() {
+            Some(backend) => backend.get_object(&intent.object_id)?.is_some(),
+            None => intent.base_version.is_some() && !intent.touch_parent_on_create,
+        };
+        let first_visible_create = intent.touch_parent_on_create || !durable_object_exists;
+        let unconfirmed_holders = match named_holders.as_ref() {
+            Some(named) => {
+                let confirmed = self
+                    .writes
+                    .pending_writes
+                    .get(&intent.intent_id)
+                    .map(|pending| pending.confirmed_holders.clone())
+                    .unwrap_or_default();
+                named.difference(&confirmed).cloned().collect()
+            }
+            None => BTreeSet::new(),
+        };
+        let BatchedWriteRows {
+            committed_object,
+            visible_version,
+            pending_intent_record,
+            mut intent_record,
+            receipts,
+        } = self.plan_batched_write_rows(
+            intent,
+            base_object,
+            content_hash,
+            content_size_bytes,
+            &durable_nodes,
+            &unconfirmed_holders,
+        )?;
         let create_transaction = if first_visible_create {
             if durable_object_exists {
                 self.abort_pending_write(&intent.intent_id)?;
@@ -2016,7 +2187,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     });
                 }
             }
-            touched_parent = if intent.touch_parent_on_create {
+            let touched_parent = if intent.touch_parent_on_create {
                 self.parent_directory_touch_metadata_for_create(&committed_object)?
             } else {
                 None
@@ -2074,178 +2245,159 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 message: "publication requires a durable prepared-operation backend".into(),
             });
         }
-        let _prepared =
-            {
-                let operation_id = format!("write:{}", intent.intent_id);
-                let existing = self
-                    .metadata_backend
-                    .as_ref()
-                    .expect("durable backend")
-                    .prepared_operation_digest(&operation_id)?;
-                let published = if let Some(digest) = existing {
-                    let payload = self
-                        .metadata_backend
-                        .as_ref()
-                        .expect("durable backend")
-                        .prepared_operation_payload(&operation_id)?
-                        .ok_or_else(|| DfsError::Metadata {
-                            message: "exact write retry lost its captured prepared body".into(),
-                        })?;
-                    let recorded =
-                        payload
-                            .prepared_intent
-                            .as_ref()
-                            .ok_or_else(|| DfsError::Metadata {
-                                message: "write retry names a namespace-only preparation".into(),
-                            })?;
-                    let target = payload
-                        .transaction
-                        .objects
-                        .iter()
-                        .find(|object| object.object_id == intent.object_id)
-                        .ok_or_else(|| DfsError::Metadata {
-                            message: "write preparation has no exact target".into(),
-                        })?;
-                    if crate::intent::DfsWriteIdentity::of_record(recorded)
-                        != crate::intent::DfsWriteIdentity::of_intent(intent)
-                        || recorded.content_hash.as_deref() != Some(content_hash)
-                        || target.path != base_object.path
-                        || target.kind != base_object.kind
-                        || target.mode != base_object.mode
-                        || target.uid != base_object.uid
-                        || target.gid != base_object.gid
-                        || target.content_hash.as_deref() != Some(content_hash)
-                        || target.content_size_bytes != Some(content_size_bytes)
-                        || payload
-                            .required_replica_node_ids
-                            .iter()
-                            .any(|node| !durable_nodes.contains(node))
-                    {
-                        return Err(DfsError::Metadata {
-                            message: "write retry differs from its immutable preparation".into(),
-                        });
-                    }
-                    drop(planning_span);
-                    self.commit_stored_prepared_operation(&digest)?
-                } else {
-                    let transaction =
-                        create_transaction
-                            .clone()
-                            .unwrap_or_else(|| DfsNamespaceTransaction {
-                                content_reference_identity: None,
-                                extension_expectations: Vec::new(),
-                                contribution_digest: None,
-                                file_version_pins: None,
-                                transaction_id: namespace_transaction_id_for_object(
-                                    "write-visible",
-                                    &intent.object_id,
-                                    &intent.target_version,
-                                ),
-                                file_system_id: intent.file_system_id.clone(),
-                                objects: vec![committed_object.clone()],
-                                versions: vec![visible_version.clone()],
-                                advisory_lock_states: Vec::new(),
-                                created_at: pending_intent_record.created_at,
-                            });
-                    let shard_id = selected_shard
-                        .as_ref()
-                        .map(|shard| DfsMetadataShardId::new(shard.shard_id.clone()))
-                        .map(Ok)
-                        .unwrap_or_else(|| self.local_prepared_operation_shard())?;
-                    let (mut expected_object_versions, mut expected_path_occupants, _) =
-                        crate::service_metadata::namespace_prepare_expectations(
-                            self.metadata_backend
-                                .as_ref()
-                                .expect("durable backend")
-                                .as_ref(),
-                            &shard_id,
-                            &transaction,
-                        )?;
-                    if durable_object_exists && !first_visible_create {
-                        let expected =
-                            intent
-                                .base_version
-                                .as_ref()
-                                .ok_or_else(|| DfsError::Metadata {
-                                    message: "existing-object write has no original base version"
-                                        .into(),
-                                })?;
-                        let target = expected_object_versions
-                            .iter_mut()
-                            .find(|row| row.object_id == intent.object_id)
-                            .ok_or_else(|| DfsError::Metadata {
-                                message: "write preparation omitted its original head expectation"
-                                    .into(),
-                            })?;
-                        target.expected_version = Some(expected.clone());
-                    }
-                    if let Some(condition) = intent.publication.current_precondition() {
-                        crate::write_precondition::bind_guard(condition, &mut expected_object_versions,
-                            &mut expected_path_occupants).map_err(|message| DfsError::Metadata { message })?;
-                    }
-                    let completion = crate::posix::owner_write::completion(
-                        self.namespace_execution.request(),
-                        &intent_record,
-                        &committed_object,
-                        &transaction,
-                    );
-                    let payload = DfsPreparedOperationPayload::for_namespace_transaction(
-                        DfsPreparedOperationScope {
-                            file_system_id: intent.file_system_id.clone(),
-                            shard_id,
-                            owner_epoch: selected_shard.as_ref().map_or(0, |shard| shard.epoch),
-                            operation_id,
-                        },
-                        expected_object_versions,
-                        expected_path_occupants,
-                        transaction,
-                        receipts.clone(),
-                        Some(pending_intent_record.clone()),
-                        Some(intent_record.clone()),
-                        durable_nodes.iter().cloned().collect(),
-                        None,
-                        completion,
-                    )?;
-                    drop(planning_span);
-                    self.publish_prepared_operation_with_file_system(
-                        payload,
-                        configured_file_system.as_ref(),
-                    )?
-                };
-                if !published.published {
-                    self.coordinator
-                        .restore_recorded_committed_intent(&intent.intent_id)?;
-                    self.clear_active_replica_stage(&intent.object_id, &intent.target_version);
-                    return Ok(());
-                }
-                committed_object = published
-                    .transaction
-                    .objects
-                    .iter()
-                    .find(|object| object.object_id == intent.object_id)
-                    .cloned()
-                    .ok_or_else(|| DfsError::Metadata {
-                        message: "committed preparation has no target".into(),
-                    })?;
-                intent_record = published.terminal_intent.as_ref().cloned().ok_or_else(|| {
-                    DfsError::Metadata {
-                        message: "committed write preparation has no terminal intent".into(),
-                    }
+        let operation_id = format!("write:{}", intent.intent_id);
+        let existing = self
+            .metadata_backend
+            .as_ref()
+            .expect("durable backend")
+            .prepared_operation_digest(&operation_id)?;
+        let published = if let Some(digest) = existing {
+            let payload = self
+                .metadata_backend
+                .as_ref()
+                .expect("durable backend")
+                .prepared_operation_payload(&operation_id)?
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "exact write retry lost its captured prepared body".into(),
                 })?;
-                touched_parent = published
-                    .transaction
-                    .objects
+            let recorded = payload
+                .prepared_intent
+                .as_ref()
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "write retry names a namespace-only preparation".into(),
+                })?;
+            let target = payload
+                .transaction
+                .objects
+                .iter()
+                .find(|object| object.object_id == intent.object_id)
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "write preparation has no exact target".into(),
+                })?;
+            if crate::intent::DfsWriteIdentity::of_record(recorded)
+                != crate::intent::DfsWriteIdentity::of_intent(intent)
+                || recorded.content_hash.as_deref() != Some(content_hash)
+                || target.path != base_object.path
+                || target.kind != base_object.kind
+                || target.mode != base_object.mode
+                || target.uid != base_object.uid
+                || target.gid != base_object.gid
+                || target.content_hash.as_deref() != Some(content_hash)
+                || target.content_size_bytes != Some(content_size_bytes)
+                || payload
+                    .required_replica_node_ids
                     .iter()
-                    .find(|object| object.object_id != intent.object_id)
-                    .cloned();
-                published
-            };
+                    .any(|node| !durable_nodes.contains(node))
+            {
+                return Err(DfsError::Metadata {
+                    message: "write retry differs from its immutable preparation".into(),
+                });
+            }
+            drop(planning_span);
+            self.commit_stored_prepared_operation(&digest)?
+        } else {
+            let payload = self.seal_batched_write(
+                intent,
+                BatchedWriteRows {
+                    committed_object,
+                    visible_version,
+                    pending_intent_record,
+                    intent_record,
+                    receipts,
+                },
+                create_transaction,
+                selected_shard.as_ref(),
+                self.namespace_execution.request(),
+            )?;
+            drop(planning_span);
+            self.publish_prepared_operation_with_file_system(
+                payload,
+                configured_file_system.as_ref(),
+            )?
+        };
+        self.finish_batched_write(
+            intent,
+            &published,
+            named_holders.as_ref(),
+            prepare_started,
+            trace_started,
+        )
+    }
+
+    /// This is a live caller's first publication, even when a prior write
+    /// shared the prepare flush. Run its own normal holder exchange, notify
+    /// the confirmed replicas and leave N-W repair with the repair index.
+    /// Background recovery of an abandoned prepare has its own wake policy.
+    pub(crate) fn publish_grouped_inline_write(
+        &mut self,
+        record: &DfsPreparedOperationRecord,
+        open: &DfsWriteIntentRecord,
+        holders: BTreeSet<NodeId>,
+    ) -> Result<(), DfsError> {
+        let started = Instant::now();
+        self.restore_pending_write_from_record(open.clone())?;
+        let (Some(intent), Some(pending)) = (
+            self.coordinator.intent(&open.intent_id).cloned(),
+            self.writes.pending_writes.get_mut(&open.intent_id),
+        ) else {
+            // A changed owner or missing local copy is for recovery to
+            // resolve through the durable record, never a new plan.
+            self.recover_one_prepared_operation(record.clone())?;
+            return Ok(());
+        };
+        pending.named_holders = Some(holders.clone());
+        let pending = pending.clone();
+        let published = self.commit_stored_prepared_operation(&record.digest)?;
+        let outcome = if published.published {
+            self.finish_batched_write(&intent, &published, Some(&holders), started, started)?;
+            self.finish_current_write_transfer(&intent, &pending)
+        } else {
+            self.refresh_committed_write_projection(&open.intent_id)
+        };
+        self.cleanup_committed_pending_write_if_repaired(&open.intent_id);
+        outcome
+    }
+
+    fn finish_batched_write(
+        &mut self,
+        intent: &DistributedWriteIntent,
+        published: &crate::publication_guard::DfsPreparedPublication,
+        named_holders: Option<&BTreeSet<NodeId>>,
+        prepare_started: Instant,
+        trace_started: Instant,
+    ) -> Result<(), DfsError> {
+        if !published.published {
+            self.coordinator
+                .restore_recorded_committed_intent(&intent.intent_id)?;
+            self.clear_active_replica_stage(&intent.object_id, &intent.target_version);
+            return Ok(());
+        }
+        let mut committed_object = published
+            .transaction
+            .objects
+            .iter()
+            .find(|object| object.object_id == intent.object_id)
+            .cloned()
+            .ok_or_else(|| DfsError::Metadata {
+                message: "committed preparation has no target".into(),
+            })?;
+        if published.terminal_intent.is_none() {
+            return Err(DfsError::Metadata {
+                message: "committed write preparation has no terminal intent".into(),
+            });
+        }
+        let touched_parent = published
+            .transaction
+            .objects
+            .iter()
+            .find(|object| object.object_id != intent.object_id)
+            .cloned();
         // The commit round confirmed W named holders. The commit recorded no
         // receipt for one it left unconfirmed, which is not a location of
         // this version.
         let mut confirmed_named_holders = Vec::new();
-        if named_holders.is_some() {
-            for holder in &durable_nodes {
+        if let Some(named) = named_holders {
+            for holder in named {
                 if self
                     .backend_receipt_for_replica(&intent.object_id, &intent.target_version, holder)?
                     .is_some()
@@ -2315,12 +2467,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let memory_ms = memory_started.elapsed().as_millis();
         dfs_perf_trace(format_args!(
             "ready-intent-commit-batched intent={} object={} version={} create={} receipts={} expectations_ms={} prepare_ms={} backend_ms={} coordinator_ms={} memory_ms={} total_ms={}",
-            trace_intent_id,
-            trace_object_id,
-            trace_version,
+            intent.intent_id,
+            intent.object_id,
+            intent.target_version,
             intent.touch_parent_on_create,
-            receipts.len(),
-            expectations_ms,
+            published.content_receipts.len(),
+            0,
             prepare_ms,
             backend_ms,
             coordinator_ms,

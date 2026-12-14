@@ -382,12 +382,13 @@ impl DfsNamespaceExecution {
         object: &DfsObjectMetadata,
         target: &DfsVersion,
         bytes: &[u8],
+        plan: impl FnOnce() -> crate::inline_preparation::OverwritePlan,
     ) -> crate::content_store::Result<Option<crate::content_store::ContentManifest>> {
         let Some(request) = self.request.as_ref() else {
             return Ok(None);
         };
         self.inline_write
-            .content(request, store, object, target, bytes)
+            .content(request, store, object, target, bytes, plan)
     }
 
     pub(crate) fn request(&self) -> Option<&DfsNamespaceRequestRecord> {

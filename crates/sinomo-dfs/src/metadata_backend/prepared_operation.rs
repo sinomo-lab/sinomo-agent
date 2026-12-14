@@ -9,6 +9,8 @@ use crate::publication_guard::{
     DfsPublicationGuard, DfsPublicationOwnerScope, DfsPublicationWriterSession,
 };
 
+mod inline_successor;
+
 /// Native held-view capture for the opt-in test-support exporter. This is
 /// actual storage data; absent freeze/incarnation evidence is unavailable.
 /// The exporter must losslessly encode u64 fields and certify the initial cut.
@@ -364,20 +366,8 @@ impl LocalSobjMetadataBackend {
             ));
         }
 
-        self.tables.validate_parent_count_writes(&payload)?;
-        crate::namespace_counts::validate_new_counted_publication(&self.tables, &payload)?;
-        let digest = DfsPreparedOperationDigest::at_sequence(&payload, self.next_sequence.max(1))?;
-        let source_family = source
-            .map(|source| source.validate_for(&payload, &digest))
-            .transpose()?
-            .flatten();
-        let record = DfsPreparedOperationRecord {
-            digest: digest.clone(),
-            payload: Arc::new(payload),
-            status: DfsPreparedOperationStatus::Prepared,
-            committed_entry: None,
-        };
-        validate_metadata_effect_content_bindings(&self.tables, &record, source_family)?;
+        let record = self.fresh_prepare_record(payload, self.next_sequence.max(1), source)?;
+        let digest = record.digest.clone();
         self.validate_prepared_operation_body(&record)?;
         #[cfg(any(test, feature = "test-support"))]
         let native_before = native_observation
@@ -394,7 +384,7 @@ impl LocalSobjMetadataBackend {
             },
         )?;
         frame.private_projection = projection.is_some();
-        let (entry, written) = self.write_journal_frame_unlocked(&frame, &mut None)?;
+        let (entry, written) = self.write_journal_frames_unlocked(&frame, None, &mut None)?;
         if entry.sequence != digest.prepare_sequence {
             return Err(MetadataBackendError::Serde(
                 "prepared operation journal slot changed under its writer".into(),
@@ -415,7 +405,7 @@ impl LocalSobjMetadataBackend {
         };
         if projection.is_some() {
             self.tables.apply_checked(op.clone())?;
-            self.finish_private_projection(entry.sequence, written, op)?;
+            self.finish_private_projection(entry.sequence, written, op, None)?;
         } else {
             self.append_and_apply_table_ops(entry.sequence, vec![op])?;
         }
@@ -434,6 +424,31 @@ impl LocalSobjMetadataBackend {
             observation.complete();
         }
         Ok(digest)
+    }
+
+    /// The caller holds the physical writer and has checked freshness and
+    /// admission. Both paths validate the body against its predecessor tables.
+    fn fresh_prepare_record(
+        &self,
+        payload: DfsPreparedOperationPayload,
+        sequence: u64,
+        source: Option<&crate::DfsSourceAdoptionWitness>,
+    ) -> Result<DfsPreparedOperationRecord> {
+        self.tables.validate_parent_count_writes(&payload)?;
+        crate::namespace_counts::validate_new_counted_publication(&self.tables, &payload)?;
+        let digest = DfsPreparedOperationDigest::at_sequence(&payload, sequence)?;
+        let source_family = source
+            .map(|source| source.validate_for(&payload, &digest))
+            .transpose()?
+            .flatten();
+        let record = DfsPreparedOperationRecord {
+            digest,
+            payload: Arc::new(payload),
+            status: DfsPreparedOperationStatus::Prepared,
+            committed_entry: None,
+        };
+        validate_metadata_effect_content_bindings(&self.tables, &record, source_family)?;
+        Ok(record)
     }
 
     /// Provisional hidden intent/receipt rows are undone before persistence.
@@ -620,7 +635,7 @@ impl LocalSobjMetadataBackend {
     pub(super) fn commit_prepared_operation_owned(
         &mut self,
         digest: &DfsPreparedOperationDigest,
-        guard: DfsPublicationGuard,
+        mut guard: DfsPublicationGuard,
     ) -> Result<crate::metadata_records::DfsPreparedOperationCommitResult> {
         if digest.shard_id != self.shard_id {
             return Err(MetadataBackendError::Serde(
@@ -637,6 +652,8 @@ impl LocalSobjMetadataBackend {
         {
             self.native_observed_exact_frame = None;
         }
+        let next =
+            guard.take_inline_successor(self.tables.file_systems.get(&digest.file_system_id));
         let commit_owner = guard.consume_for(&scope, digest)?;
         if let Some(outcome) = self
             .tables
@@ -829,19 +846,61 @@ impl LocalSobjMetadataBackend {
                 crate::DfsPreparedOperationCommitReference::from_journal_entry(frame.entry())?,
             ),
         };
-        let mut rollback = DfsMetadataTableRollback::default();
-        let prepared = (|| -> Result<()> {
-            self.tables
-                .apply_checked_with_rollback(commit_op.clone(), &mut rollback)?;
-            let owners = rollback.new_repair_owners(&self.tables);
-            validate_new_repair_owners(&self.tables, &owners, digest)
-        })();
-        if let Err(error) = prepared {
+        // The opt-in kernel exporter describes a single frame at each cut.
+        #[cfg(any(test, feature = "test-support"))]
+        let next = next.filter(|_| native_observation.is_none());
+        let next = next.filter(|payload| {
+            commit_owner.source_witness().is_none()
+                && !commit_owner.records_receipt_alone()
+                && self.can_pair_inline_successor(&scope, &record, payload)
+        });
+        let apply_commit = |tables: &mut DfsMetadataTables| -> Result<DfsMetadataTableRollback> {
+            let mut rollback = DfsMetadataTableRollback::default();
+            let applied = tables
+                .apply_checked_with_rollback(commit_op.clone(), &mut rollback)
+                .and_then(|()| {
+                    let owners = rollback.new_repair_owners(tables);
+                    validate_new_repair_owners(tables, &owners, digest)
+                });
+            if let Err(error) = applied {
+                rollback.rollback(tables);
+                return Err(error);
+            }
+            Ok(rollback)
+        };
+        let mut rollback = apply_commit(&mut self.tables)?;
+        let mut successor = next.and_then(|payload| {
+            self.plan_inline_successor(payload, frame.private_projection)
+                .ok()
+        });
+        // The normal table projector validates the full prepare against the
+        // post-commit rows, including version, path and receipt generations.
+        // A refused successor must leave the first caller free to commit.
+        if let Some((_, op)) = &successor
+            && (self
+                .tables
+                .apply_checked_with_rollback(op.clone(), &mut rollback)
+                .is_err()
+                || !commit_owner.accept_inline_successor())
+        {
             rollback.rollback(&mut self.tables);
-            return Err(error);
+            rollback = apply_commit(&mut self.tables)?;
+            successor = None;
         }
         let mut rollback = Some(rollback);
-        let (entry, written) = self.write_journal_frame_unlocked(&frame, &mut rollback)?;
+        let (entry, written) = self.write_journal_frames_unlocked(
+            &frame,
+            successor.as_ref().map(|(frame, _)| frame),
+            &mut rollback,
+        )?;
+        #[cfg(test)]
+        if successor.is_some() {
+            crate::inline_preparation::AFTER_GROUP_SYNC.with(|hook| {
+                if let Some(observe) = hook.borrow_mut().take() {
+                    observe();
+                }
+            });
+        }
         #[cfg(test)]
         if crate::native_boundary_diagnostics::selected_operation(&self.root, &digest.operation_id)
         {
@@ -867,18 +926,27 @@ impl LocalSobjMetadataBackend {
                 self.native_observed_exact_frame.take(),
             );
         }
-        if projection.is_some() {
-            self.finish_private_projection(entry.sequence, written, commit_op)?;
+        let last = successor
+            .as_ref()
+            .map_or(entry.sequence, |(frame, _)| frame.entry().sequence);
+        let successor_op = successor.map(|(_, op)| op);
+        let materialized = if projection.is_some() {
+            self.finish_private_projection(last, written, commit_op, successor_op)
         } else {
-            self.append_preapplied_table_ops(
-                entry.sequence,
-                vec![commit_op],
-                rollback.expect("owned preapplied commit"),
-            )?;
-        }
+            let mut ops = vec![commit_op];
+            ops.extend(successor_op);
+            self.append_preapplied_table_ops(last, ops, rollback.expect("owned preapplied commit"))
+        };
         drop(projection);
+        if let Err(error) = materialized {
+            return Err(if last == entry.sequence {
+                error
+            } else {
+                self.recover_authored_pair_error(error)
+            });
+        }
         self.validate_projection_subscription()?;
-        self.checkpoint_local_materialization_cursor_if_due(entry.sequence)?;
+        self.checkpoint_local_materialization_cursor_if_due(last)?;
         if commit_owner
             .source_witness()
             .is_some()

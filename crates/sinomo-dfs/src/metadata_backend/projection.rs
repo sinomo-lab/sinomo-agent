@@ -294,12 +294,14 @@ impl LocalSobjMetadataBackend {
         seq: u64,
         record_bytes: u64,
         op: DfsMetadataTableOp,
+        successor: Option<DfsMetadataTableOp>,
     ) -> Result<()> {
+        let count = 1 + u64::from(successor.is_some());
         if self
             .prefix_proof
             .as_ref()
             .is_none_or(|p| !p.is_well_formed() || p.journal_sequence != seq)
-            || self.materialized_through_sequence.checked_add(1) != Some(seq)
+            || self.materialized_through_sequence.checked_add(count) != Some(seq)
         {
             return Err(MetadataBackendError::Serde(
                 "authored projection lost its exact journal cut".into(),
@@ -311,6 +313,9 @@ impl LocalSobjMetadataBackend {
             record_bytes,
             self.prefix_proof.as_ref().expect("validated native cut"),
         );
+        // The subscription stays exclusive through the entire interval.
+        // Both the byte count and the certified proof already cover its end.
+        self.buffered_projection.ops.extend(successor);
         self.record_owned_metadata_materialization()?;
         self.announce_repair_index_change();
         Ok(())

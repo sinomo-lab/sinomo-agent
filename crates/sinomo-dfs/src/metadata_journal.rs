@@ -72,6 +72,19 @@ impl<'a> DfsMetadataJournalFrame<'a> {
         Arc::clone(&self.exact_bytes)
     }
 
+    /// The local read-view marker is outside the replicated document and
+    /// its exact prefix hash. Each record in an authored append owns its tag.
+    fn authored_record(&self) -> Cow<'_, [u8]> {
+        if !self.private_projection {
+            return Cow::Borrowed(self.exact_bytes());
+        }
+        let mut record =
+            Vec::with_capacity(PRIVATE_PROJECTION_TAG.len() + self.exact_bytes().len());
+        record.extend_from_slice(PRIVATE_PROJECTION_TAG);
+        record.extend_from_slice(self.exact_bytes());
+        Cow::Owned(record)
+    }
+
     #[cfg(test)]
     pub(crate) fn encoded_len(&self) -> usize {
         self.exact_bytes.len()
@@ -331,6 +344,11 @@ pub(crate) struct JournalAppendFault {
     pub(crate) skip_appends: usize,
     pub(crate) complete_frames: usize,
     pub(crate) partial_frame_bytes: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn fail_journal_append_for_test(fault: JournalAppendFault) {
+    METADATA_JOURNAL_APPEND_FAULT.set(Some(fault));
 }
 
 #[cfg(test)]
@@ -987,7 +1005,7 @@ fn cache_journal_segment_durable_append(
     after: Option<JournalSegmentFileSnapshot>,
     records: &[(&DfsMetadataJournalEntry, u64)],
     ack: Option<&ack::JournalAck>,
-    local_document: Option<Arc<[u8]>>,
+    local_documents: &[Arc<[u8]>],
 ) {
     // Metadata writers hold the shard's inter-process append lock across this
     // call. Under that invariant, exact pre/post snapshots distinguish our
@@ -1133,6 +1151,14 @@ fn cache_journal_segment_durable_append(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     for (expected, record_bytes, entry) in decoded {
+        // Only a bounded suffix may have been retained. Match each cached
+        // document to its own slot even when the first record was skipped.
+        let document = records
+            .iter()
+            .zip(local_documents)
+            .find_map(|((written, _), bytes)| {
+                (written.sequence == expected.sequence).then(|| Arc::clone(bytes))
+            });
         cache_journal_segment_decoded_entry_locked(
             &mut cache,
             path,
@@ -1140,7 +1166,7 @@ fn cache_journal_segment_durable_append(
             expected,
             record_bytes,
             entry,
-            local_document.clone(),
+            document,
         );
     }
 }
@@ -1623,21 +1649,12 @@ pub(crate) fn append_segmented_journal_frame_with_record_bytes(
     root: &Path,
     frame: &DfsMetadataJournalFrame<'_>,
 ) -> Result<u64> {
-    if frame.private_projection {
-        // The local read-view marker is outside the exact replicated/hash input.
-        let mut record =
-            Vec::with_capacity(PRIVATE_PROJECTION_TAG.len() + frame.exact_bytes().len());
-        record.extend_from_slice(PRIVATE_PROJECTION_TAG);
-        record.extend_from_slice(frame.exact_bytes());
-        append_journal_document(root, frame.entry(), &record, Some(frame.exact_bytes_arc()))
-    } else {
-        append_journal_document(
-            root,
-            frame.entry(),
-            frame.exact_bytes(),
-            Some(frame.exact_bytes_arc()),
-        )
-    }
+    append_journal_document(
+        root,
+        frame.entry(),
+        &frame.authored_record(),
+        Some(frame.exact_bytes_arc()),
+    )
 }
 
 pub(crate) fn append_segmented_journal_exact_frame_with_record_bytes(
@@ -1661,7 +1678,68 @@ fn append_journal_document(
     exact_bytes: &[u8],
     local_document: Option<Arc<[u8]>>,
 ) -> Result<u64> {
-    let segment_id = journal_segment_id(entry.sequence);
+    append_journal_documents(root, [entry], [exact_bytes], local_document.as_slice())
+}
+
+#[tracing::instrument(
+    target = "sinomo.perf",
+    level = "trace",
+    name = "dfs.journal.append_pair",
+    skip_all,
+    fields(
+        stage = "dfs.journal.append_pair",
+        commit_sequence = commit.entry().sequence,
+        prepare_sequence = prepare.entry().sequence,
+        commit_bytes = commit.exact_bytes().len(),
+        prepare_bytes = prepare.exact_bytes().len(),
+    )
+)]
+pub(crate) fn write_local_journal_pair_with_bytes(
+    root: &Path,
+    next_sequence: &mut u64,
+    commit: &DfsMetadataJournalFrame<'_>,
+    prepare: &DfsMetadataJournalFrame<'_>,
+) -> Result<u64> {
+    let first = commit.entry();
+    let last = prepare.entry();
+    if first.sequence != (*next_sequence).max(1)
+        || first.sequence.checked_add(1) != Some(last.sequence)
+        || last.sequence == u64::MAX
+        || first.shard_id != last.shard_id
+        || journal_segment_id(first.sequence) != journal_segment_id(last.sequence)
+        || commit.private_projection != prepare.private_projection
+        || commit.ack.is_some()
+        || prepare.ack.is_some()
+        || !matches!(
+            first.mutation,
+            DfsMetadataMutation::CommitPreparedOperationV7 { .. }
+        )
+        || !matches!(
+            last.mutation,
+            DfsMetadataMutation::PrepareOperationV7 { .. }
+        )
+    {
+        return Err(MetadataBackendError::Serde(
+            "local commit and prepare require adjacent writer slots in one segment".into(),
+        ));
+    }
+    let written = append_journal_documents(
+        root,
+        [first, last],
+        [&commit.authored_record(), &prepare.authored_record()],
+        &[commit.exact_bytes_arc(), prepare.exact_bytes_arc()],
+    )?;
+    *next_sequence = last.sequence + 1;
+    Ok(written)
+}
+
+fn append_journal_documents<const N: usize>(
+    root: &Path,
+    entries: [&DfsMetadataJournalEntry; N],
+    documents: [&[u8]; N],
+    local_documents: &[Arc<[u8]>],
+) -> Result<u64> {
+    let segment_id = journal_segment_id(entries[0].sequence);
     let path = root
         .join("journal")
         .join("segments")
@@ -1676,21 +1754,22 @@ fn append_journal_document(
     )
     .map_err(metadata_durable_file_error)?;
     let cache_before_append = JournalSegmentFileSnapshot::from_file(&append.file).ok();
-    let record_bytes = append_journal_records(&mut append.file, &path, &[exact_bytes])?;
+    let record_bytes = append_journal_records(&mut append.file, &path, &documents)?;
     if append.created
         && let Some(parent) = path.parent()
     {
         sync_dir(parent)?;
     }
     let cache_after_append = JournalSegmentFileSnapshot::from_file(&append.file).ok();
+    let records: [_; N] = std::array::from_fn(|i| (entries[i], 4 + documents[i].len() as u64));
     cache_journal_segment_durable_append(
         &path,
         append.created,
         cache_before_append,
         cache_after_append,
-        &[(entry, record_bytes)],
+        &records,
         None,
-        local_document,
+        local_documents,
     );
     Ok(record_bytes)
 }
@@ -1791,7 +1870,7 @@ fn append_segmented_journal_frames_with_ack(
             cache_after_append,
             &cache_records,
             ack.map(|w| &w.ack),
-            None,
+            &[],
         );
     }
     let traceparent = crate::current_dfs_traceparent().unwrap_or_default();
@@ -3083,6 +3162,93 @@ mod tests {
                     committed_entry: None,
                 }),
             },
+        }
+    }
+
+    #[test]
+    fn authored_pair_syncs_once_and_preserves_both_exact_documents() {
+        let _cache_guard = journal_cache_test_guard();
+        for private in [false, true] {
+            let root = sinomo_testdir::TestDir::new("dfs-authored-commit-prepare");
+            let [opening, commit, prepare] = commit_and_next_prepare(1);
+            append_segmented_journal_entry(root.path(), &opening).unwrap();
+            let mut first = DfsMetadataJournalFrame::encode(&commit).unwrap();
+            let mut second = DfsMetadataJournalFrame::encode(&prepare).unwrap();
+            first.private_projection = private;
+            second.private_projection = private;
+            let mut next = 2;
+            reset_journal_append_sync_calls_for_test();
+            let written =
+                write_local_journal_pair_with_bytes(root.path(), &mut next, &first, &second)
+                    .unwrap();
+            assert_eq!(next, 4);
+            assert_eq!(journal_append_sync_calls_for_test(), 1);
+            assert_eq!(
+                written,
+                (first.encoded_len()
+                    + second.encoded_len()
+                    + 8
+                    + if private {
+                        2 * PRIVATE_PROJECTION_TAG.len()
+                    } else {
+                        0
+                    }) as u64,
+            );
+            let batch = DfsMetadataJournalBatch {
+                shard_id: opening.shard_id.clone(),
+                entries: vec![commit.clone(), prepare.clone()],
+                next_after_sequence: 3,
+            };
+            let cached = appended_frames_for_batch(root.path(), &batch).unwrap();
+            let disk = read_segmented_journal_frames_at_sequences(root.path(), &[2, 3]).unwrap();
+            for ((cached, disk), frame) in cached.iter().zip(disk).zip([&first, &second]) {
+                let disk = disk.unwrap();
+                assert_eq!(disk.private_projection, private);
+                assert_eq!(disk.exact_bytes(), frame.exact_bytes());
+                assert_eq!(cached.exact_bytes.as_ptr(), frame.exact_bytes().as_ptr());
+                assert_eq!(
+                    decode_metadata_journal_frame_record(cached).unwrap(),
+                    *frame.entry()
+                );
+            }
+        }
+    }
+
+    fn commit_and_next_prepare(sequence: u64) -> [DfsMetadataJournalEntry; 3] {
+        let opening = test_journal_entry(sequence);
+        let DfsMetadataMutation::PrepareOperationV7 { record, .. } = &opening.mutation else {
+            unreachable!()
+        };
+        let commit = DfsMetadataJournalEntry {
+            shard_id: opening.shard_id.clone(),
+            sequence: sequence + 1,
+            created_at: opening.created_at,
+            mutation: DfsMetadataMutation::CommitPreparedOperationV7 {
+                file_system_id: record.digest.file_system_id.clone(),
+                operation_id: record.digest.operation_id.clone(),
+                digest: record.digest.clone(),
+                unconfirmed_holders: Vec::new(),
+            },
+        };
+        [opening, commit, test_journal_entry(sequence + 2)]
+    }
+
+    #[test]
+    fn authored_pair_cannot_cross_a_segment_or_skip_a_slot() {
+        let root = sinomo_testdir::TestDir::new("dfs-authored-pair-slots");
+        for opening in [1, JOURNAL_SEGMENT_ENTRY_LIMIT - 1] {
+            let [_, commit, prepare] = commit_and_next_prepare(opening);
+            let first = DfsMetadataJournalFrame::encode(&commit).unwrap();
+            let second = DfsMetadataJournalFrame::encode(&prepare).unwrap();
+            let mut next = JOURNAL_SEGMENT_ENTRY_LIMIT;
+            reset_journal_append_sync_calls_for_test();
+            assert!(
+                write_local_journal_pair_with_bytes(root.path(), &mut next, &first, &second,)
+                    .is_err()
+            );
+            assert_eq!(next, JOURNAL_SEGMENT_ENTRY_LIMIT);
+            assert_eq!(journal_append_sync_calls_for_test(), 0);
+            assert!(!root.join("journal").exists());
         }
     }
 

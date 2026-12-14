@@ -1401,7 +1401,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // All primary content reads for the initial send have ended.
             // An independent admitted overwrite may use the content owner
             // while this publication is waiting for its own peer evidence.
-            self.namespace_execution.inline_write.peer_round_started();
+            self.namespace_execution
+                .inline_write
+                .peer_round_started(&self.publication_execution);
             loop {
                 self.check_cancelled("metadata authority acknowledgement")?;
                 for target_node_id in std::mem::take(&mut needs_content_prepare) {

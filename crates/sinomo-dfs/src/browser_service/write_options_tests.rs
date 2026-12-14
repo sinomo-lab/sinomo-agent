@@ -452,26 +452,39 @@ fn browser_write_beneath_existing_parent_routes_one_owner_command() {
     write(FIRST, b"first original");
 
     let served = |action: &dyn Fn()| {
-        let captures = nodes
+        use crate::runtime_host::{
+            DaemonDfsPreDispatchTestPoint, install_daemon_dfs_pre_dispatch_test_hook,
+        };
+
+        // One command may yield to storage and execute on a second worker.
+        // Observe ingress so that even a resend with the same ID counts twice.
+        let seen = Arc::new(std::sync::Mutex::new((Vec::new(), 0usize)));
+        let _hooks = nodes
             .iter()
-            .map(|node| runtime.capture_served_work(node, 32).unwrap())
+            .map(|node| {
+                let seen = Arc::clone(&seen);
+                install_daemon_dfs_pre_dispatch_test_hook(
+                    runtime.data_dir(node),
+                    Arc::new(move |point, command, _| {
+                        if matches!(point, DaemonDfsPreDispatchTestPoint::ServedCommand) {
+                            let command = command.expect("authenticated command");
+                            let mut seen = seen.lock().unwrap();
+                            match &command.routed_message.message {
+                                DfsNetworkMessage::NamespaceRequest(request) => {
+                                    seen.0.push(request.operation.clone())
+                                }
+                                DfsNetworkMessage::DistributedWriteRequest(_)
+                                | DfsNetworkMessage::ExclusiveCreateRequest(_) => seen.1 += 1,
+                                _ => {}
+                            }
+                        }
+                        Ok(())
+                    }),
+                )
+            })
             .collect::<Vec<_>>();
         action();
-        let mut operations = Vec::new();
-        let mut writes = 0usize;
-        for capture in &captures {
-            for work in capture.records() {
-                match work.command.routed_message.message {
-                    DfsNetworkMessage::NamespaceRequest(command) => {
-                        operations.push(command.operation)
-                    }
-                    DfsNetworkMessage::DistributedWriteRequest(_)
-                    | DfsNetworkMessage::ExclusiveCreateRequest(_) => writes += 1,
-                    _ => {}
-                }
-            }
-        }
-        (operations, writes)
+        std::mem::take(&mut *seen.lock().unwrap())
     };
     for (label, path, bytes) in [
         ("overwrite", FIRST, b"first replacement".as_slice()),

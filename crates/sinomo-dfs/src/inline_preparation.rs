@@ -1,7 +1,8 @@
-//! Split an admitted overwrite at the local content store. Only the blocking
-//! owner of the original command can carry a binding back to a second pass.
-//! No namespace row or journal frame is published in the first pass.
+//! Keep the admitted plan with its caller. A predecessor can append one
+//! already durable, independent successor's hidden prepare with its commit.
+//! The successor alone drives its own peer round and visible publication.
 
+use crate::runtime_admission::SharedTopology;
 use crate::{
     DfsMessageCommand, DfsMutationLaneKey, DfsNamespaceCommand, DfsNamespaceOperation,
     DfsNamespaceRequestRecord, DfsNetworkMessage, DfsObjectId, DfsObjectMetadata, DfsVersion,
@@ -13,16 +14,22 @@ use sinomo_core::node::NodeId;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::watch;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_INLINE_FANOUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static AFTER_GROUP_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 // At most 128 KiB of primary inline content per shard. Once full,
 // an arriving request waits outside the shard instead of passing the
 // earlier writes that must re-enter it to publish.
 const MAX_PREPARATIONS_PER_SHARD: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum Progress {
     Planned,
     Storing,
-    AwaitingPeers,
+    AwaitingPeers(Option<SharedTopology>),
 }
 
 #[derive(Debug)]
@@ -37,6 +44,7 @@ pub(crate) struct Claim {
     // Its result, proof and authorization never pass to this request.
     predecessor: Option<watch::Receiver<Progress>>,
     progress: watch::Sender<Progress>,
+    ready: std::sync::OnceLock<Weak<ReadyOverwrite>>,
 }
 
 /// The mutation scheduler owns this bounded set. A worker (or the RPC
@@ -123,7 +131,7 @@ impl crate::DfsMutationScheduler {
         if count < 2
             && !predecessor
                 .as_ref()
-                .is_some_and(|prior| *prior.borrow() == Progress::Storing)
+                .is_some_and(|prior| matches!(*prior.borrow(), Progress::Storing))
             && !self.has_queued_shard_waiter(&lane)
         {
             return Ok(InlineWrite::Off);
@@ -136,6 +144,7 @@ impl crate::DfsMutationScheduler {
             path: path.clone(),
             predecessor,
             progress: watch::channel(Progress::Planned).0,
+            ready: Default::default(),
         });
         claims.push(Arc::downgrade(&claim));
         Ok(InlineWrite::Candidate(claim))
@@ -155,8 +164,53 @@ pub(crate) enum InlineWrite {
     Publishing(Arc<Claim>),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct OverwritePlan {
+    pub(crate) object: DfsObjectMetadata,
+    pub(crate) candidates: Vec<NodeId>,
+    pub(crate) options: crate::DfsWriteOptions,
+    pub(crate) shard: crate::DfsMetadataShardConfig,
+    pub(crate) configuration: Arc<crate::DfsWriteConfigurationProjection>,
+    pub(crate) placement: Option<Arc<crate::DfsPlacementSnapshot>>,
+    pub(crate) pins: std::collections::BTreeSet<NodeId>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ReadyOverwrite {
+    pub(crate) plan: OverwritePlan,
+    pub(crate) request: DfsNamespaceRequestRecord,
+    pub(crate) target: DfsVersion,
+    pub(crate) binding: PreparedBinding,
+    pub(crate) authority: Weak<crate::DfsMetadataAuthorityRuntime>,
+    pub(crate) generation: u64,
+    served: crate::DfsServedRequestScope,
+}
+
+impl ReadyOverwrite {
+    pub(crate) fn accept(&self) -> bool {
+        self.served.accept_grouped_prepare()
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !self.served.cancellation().is_cancelled()
+            && self
+                .served
+                .deadline()
+                .is_none_or(|d| std::time::Instant::now() < d)
+    }
+}
+
+/// Keep both the exact request and its claim alive through the physical
+/// append even if the connection drops after the writer accepts the work.
+pub(crate) struct Successor {
+    pub(crate) ready: Arc<ReadyOverwrite>,
+    _claim: Arc<Claim>,
+}
+
 #[derive(Debug)]
 pub(crate) struct ContentWork {
+    plan: OverwritePlan,
+    request: DfsNamespaceRequestRecord,
     claim: Arc<Claim>,
     store: LocalContentStore,
     object: DfsObjectId,
@@ -171,7 +225,7 @@ pub(crate) struct StoredContent {
     base: DfsVersion,
     object: DfsObjectId,
     target: DfsVersion,
-    result: crate::content_store::Result<Option<PreparedBinding>>,
+    result: crate::content_store::Result<Option<Arc<ReadyOverwrite>>>,
 }
 
 #[derive(Debug)]
@@ -187,11 +241,15 @@ impl Claim {
     /// No admission, metadata checkout, content lock or blocking thread is
     /// held here. A cancelled or failed predecessor closes its sender, so
     /// the next operation can proceed even if no peer round took place.
-    async fn wait_for_turn(&self) {
-        if let Some(mut prior) = self.predecessor.clone() {
-            let _ = prior
-                .wait_for(|stage| *stage == Progress::AwaitingPeers)
-                .await;
+    async fn wait_for_turn(&self) -> Option<SharedTopology> {
+        let mut prior = self.predecessor.clone()?;
+        let stage = prior
+            .wait_for(|stage| matches!(stage, Progress::AwaitingPeers(_)))
+            .await
+            .ok()?;
+        match &*stage {
+            Progress::AwaitingPeers(read) => read.clone(),
+            _ => None,
         }
     }
 
@@ -201,8 +259,8 @@ impl Claim {
 }
 
 impl ContentWork {
-    pub(crate) async fn wait_for_turn(&self) {
-        self.claim.wait_for_turn().await;
+    pub(crate) async fn wait_for_turn(&self) -> Option<SharedTopology> {
+        self.claim.wait_for_turn().await
     }
 
     pub(crate) fn replan(self) -> Box<StoredContent> {
@@ -211,7 +269,7 @@ impl ContentWork {
 
     fn finish(
         self,
-        result: crate::content_store::Result<Option<PreparedBinding>>,
+        result: crate::content_store::Result<Option<Arc<ReadyOverwrite>>>,
     ) -> Box<StoredContent> {
         Box::new(StoredContent {
             claim: self.claim,
@@ -229,21 +287,138 @@ impl ContentWork {
         skip_all,
         fields(stage = "dfs.write.prepare_content")
     )]
-    pub(crate) fn persist(self) -> Box<StoredContent> {
+    pub(crate) fn persist(
+        self,
+        served: crate::DfsServedRequestScope,
+        authority: &Arc<crate::DfsMetadataAuthorityRuntime>,
+        generation: u64,
+    ) -> Box<StoredContent> {
         self.claim.progress.send_replace(Progress::Storing);
         let manifest = self.store.put_owner_write_content(
             self.object.as_str(),
             self.target.as_str(),
             &self.bytes,
         );
-        self.finish(manifest.map(|m| Some(PreparedBinding(m))))
+        let result = manifest.map(|manifest| {
+            let ready = Arc::new(ReadyOverwrite {
+                plan: self.plan,
+                request: self.request,
+                target: self.target.clone(),
+                binding: PreparedBinding(manifest),
+                served,
+                authority: Arc::downgrade(authority),
+                generation,
+            });
+            self.claim
+                .ready
+                .set(Arc::downgrade(&ready))
+                .expect("one binding per claim");
+            Some(ready)
+        });
+        Box::new(StoredContent {
+            claim: self.claim,
+            base: self.base,
+            object: self.object,
+            target: self.target,
+            result,
+        })
     }
 }
 
 impl InlineWrite {
-    pub(crate) fn peer_round_started(&self) {
+    /// Only the immediate successor can use this opportunity. Never wait
+    /// for it: failure, cancellation, or a slow sync leaves the normal path.
+    pub(crate) fn ready_successor(
+        &self,
+        payload: &crate::DfsPreparedOperationPayload,
+    ) -> Option<Successor> {
+        let Self::Publishing(current) = self else {
+            return None;
+        };
+        let completion = payload.completed_request_completion.as_ref()?;
+        if current.requester != completion.requester_node_id || current.id != completion.request_id
+        {
+            return None;
+        }
+        let signal = current.progress.subscribe();
+        let claims = current._scheduler.preparations.0.try_lock().ok()?;
+        let claim = claims.iter().filter_map(Weak::upgrade).find(|next| {
+            next.lane == current.lane
+                && next
+                    .predecessor
+                    .as_ref()
+                    .is_some_and(|prior| prior.same_channel(&signal))
+        })?;
+        let ready = claim.ready.get()?.upgrade()?;
+        ready.active().then_some(Successor {
+            ready,
+            _claim: claim,
+        })
+    }
+
+    pub(crate) fn stored_plan(
+        &self,
+        requester: &NodeId,
+        id: &str,
+        path: &str,
+    ) -> Option<&OverwritePlan> {
+        let Self::Stored(stored) = self else {
+            return None;
+        };
+        if !stored.claim.matches(requester, id, path) {
+            return None;
+        }
+        Some(&stored.result.as_ref().ok()?.as_ref()?.plan)
+    }
+
+    /// A matching live prepare is authoritative even if the preceding
+    /// writer lost the result of the flush. Retain this caller's position
+    /// in the pipeline and let normal recovery authorize that exact body.
+    pub(crate) fn resume_grouped(&mut self, record: &crate::DfsPreparedOperationRecord) -> bool {
+        let Self::Stored(stored) = self else {
+            return false;
+        };
+        let Ok(Some(ready)) = &stored.result else {
+            return false;
+        };
+        let Some(completion) = &record.completed_request_completion else {
+            return false;
+        };
+        let plan = &ready.plan;
+        if record.shard_id != stored.claim.lane.shard_id
+            || record.file_system_id != plan.object.file_system_id
+            || record.owner_epoch != plan.shard.epoch
+            || completion.command_digest != ready.request.command_digest
+            || completion.request_key() != (stored.claim.requester.clone(), stored.claim.id.clone())
+            || !crate::posix::owner_write::proves_completion(&record.payload, completion)
+            || !record.prepared_intent.as_ref().is_some_and(|i| {
+                i.object_id == stored.object
+                    && i.base_version.as_ref() == Some(&stored.base)
+                    && i.target_version == stored.target
+                    && i.content_hash.as_ref() == Some(&ready.binding.manifest().content_hash)
+            })
+        {
+            return false;
+        }
+        *self = Self::Publishing(Arc::clone(&stored.claim));
+        true
+    }
+
+    pub(crate) fn peer_round_started(
+        &self,
+        execution: &crate::publication_guard::DfsPublicationContextSlot,
+    ) {
         if let Self::Publishing(claim) = self {
-            claim.progress.send_replace(Progress::AwaitingPeers);
+            let read = execution
+                .current()
+                .and_then(|owner| owner.inline_content_topology(&claim.lane));
+            claim.progress.send_replace(Progress::AwaitingPeers(read));
+            #[cfg(test)]
+            AFTER_INLINE_FANOUT.with(|slot| {
+                if let Some(observe) = slot.borrow_mut().take() {
+                    observe();
+                }
+            });
         }
     }
 
@@ -263,11 +438,12 @@ impl InlineWrite {
     }
 
     pub(crate) fn restrict_to_fresh(&mut self, ns: &DfsNamespaceCommand, fresh: bool) {
-        if let Self::Candidate(c) = self
-            && c.id == ns.request_id
-            && c.requester == ns.requesting_node_id
-            && !fresh
-        {
+        let c = match self {
+            Self::Candidate(c) => c,
+            Self::Stored(s) => &s.claim,
+            _ => return,
+        };
+        if c.id == ns.request_id && c.requester == ns.requesting_node_id && !fresh {
             *self = Self::Off;
         }
     }
@@ -282,6 +458,7 @@ impl InlineWrite {
         object: &DfsObjectMetadata,
         target: &DfsVersion,
         bytes: &[u8],
+        plan: impl FnOnce() -> OverwritePlan,
     ) -> crate::content_store::Result<Option<ContentManifest>> {
         let DfsNamespaceOperation::WriteFile {
             path,
@@ -308,6 +485,8 @@ impl InlineWrite {
         match std::mem::take(self) {
             Self::Candidate(claim) => {
                 *self = Self::Store(Box::new(ContentWork {
+                    plan: plan(),
+                    request: request.clone(),
                     claim,
                     store: store.clone(),
                     object: object.object_id.clone(),
@@ -323,13 +502,14 @@ impl InlineWrite {
             {
                 // Process I/O failures at the ordinary owner boundary as well.
                 *self = Self::Publishing(s.claim);
-                let Some(binding) = s.result? else {
+                let Some(ready) = s.result? else {
                     return Ok(None);
                 };
+                let binding = &ready.binding;
                 if binding.0.size_bytes == bytes.len() as u64
                     && binding.0.content_hash == crate::content_hash(bytes)
                 {
-                    return store.verify_prepared_inline_binding(&binding);
+                    return store.verify_prepared_inline_binding(binding);
                 }
             }
             _ => {}
@@ -420,7 +600,7 @@ mod tests {
         })
         .await;
         let publication = InlineWrite::Publishing(first);
-        publication.peer_round_started();
+        publication.peer_round_started(&Default::default());
         start.await;
         assert!(conflict.changed().await.is_ok());
         assert!(

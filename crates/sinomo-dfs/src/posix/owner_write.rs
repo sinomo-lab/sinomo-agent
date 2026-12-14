@@ -2,10 +2,12 @@
 //! write. The namespace receipt remains usable after rename, deletion, or a
 //! subsequent write. It contains the content digest rather than a second blob.
 use super::*;
+use crate::inline_preparation::OverwritePlan;
 use crate::{
     DaemonDfsBrowserWriteReceipt, DfsNamespaceObjectPrecondition, DfsNamespaceRequestCompletion,
     DfsNamespaceRequestRecord, DfsNamespaceResult, DfsPosixCoordinationResult,
 };
+use std::sync::Arc;
 
 pub(crate) fn command_digest(
     fs: &DfsFileSystemId,
@@ -261,6 +263,150 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
     }
 
+    /// A different writer may offer this plan for a grouped prepare. Its
+    /// namespace observations must neither justify the plan nor acquire the
+    /// offered path as a predicate of the writer's own commit.
+    pub(crate) fn validated_inline_overwrite_plan(&mut self, plan: &OverwritePlan) -> bool {
+        let _planning = self.namespace_execution.begin_independent_planning();
+        let context = self.namespace_execution.replace_context(None);
+        self.clear_metadata_lookup_cache();
+        let valid = self.with_metadata_lookup_cache_mut(|service| {
+            let fs = &plan.object.file_system_id;
+            let path = &plan.object.path;
+            service.inline_overwrite_matches(plan).unwrap_or(false)
+                && service
+                    .ensure_path_not_in_cross_shard_flight(fs, path)
+                    .is_ok()
+                && service
+                    .ensure_path_not_reserved_on_primary_shard(
+                        &crate::DfsMetadataShardId::new(plan.shard.shard_id.clone()),
+                        fs,
+                        path,
+                    )
+                    .is_ok()
+        });
+        self.clear_metadata_lookup_cache();
+        self.namespace_execution.replace_context(context);
+        valid
+    }
+
+    /// Recheck the precise inputs of the plain overwrite. Other commits on
+    /// this shard need not invalidate the selection. A changed path, base or
+    /// configuration returns to ordinary planning, including its conflict
+    /// checks. The caller still has to admit the ID and verify the binding.
+    fn inline_overwrite_matches(&mut self, plan: &OverwritePlan) -> Result<bool> {
+        let object = &plan.object;
+        let fs = &object.file_system_id;
+        let path = object.path.as_str();
+        if self.metadata_backend.is_none()
+            || *fs != sifs_file_system_id()
+            || plan.shard.primary_node_id != self.node_id
+            || !self.reads_shard_from_local_metadata(&plan.shard)
+            || self
+                .transient_metadata_object_ids
+                .contains(&object.object_id)
+            || object.kind != DfsObjectKind::File
+            || object.policy != DfsObjectPolicy::ReplicatedEventual
+            || object.content_hash.is_none()
+            || object.namespace_link_count.unwrap_or(1) != 1
+            || !plan.candidates.contains(&self.node_id)
+        {
+            return Ok(false);
+        }
+        let Some(control) = self.control_plane.as_deref() else {
+            return Ok(false);
+        };
+        let crate::DfsWriteConfigurationReadiness::Ready(Some(configuration)) = control
+            .write_configuration_readiness()
+            .map_err(DfsError::from)?
+        else {
+            return Ok(false);
+        };
+        // Without a projected filesystem the policy can also depend on an
+        // independently updated local fallback.
+        let key = crate::file_system_config_key(fs);
+        if !Arc::ptr_eq(&configuration, &plan.configuration)
+            || !configuration
+                .entries(&key)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.key == key))
+        {
+            return Ok(false);
+        }
+        let Some(shards) = self.refresh_sifs_metadata_shards()? else {
+            return Ok(false);
+        };
+        if self
+            .select_sifs_metadata_shard_for_path_from_snapshot(path, &shards)?
+            .as_ref()
+            != Some(&plan.shard)
+        {
+            return Ok(false);
+        }
+
+        // The original walk admitted a normalized path with no links. Check
+        // its components locally, without following a replacement link or
+        // asking a foreign owner while another write holds the lane.
+        let mut parents = path.match_indices('/').skip(1).map(|(end, _)| &path[..end]);
+        let first = parents.next().unwrap_or("/");
+        for (index, parent) in std::iter::once(first).chain(parents).enumerate() {
+            if self
+                .select_sifs_metadata_shard_for_path_from_snapshot(parent, &shards)?
+                .as_ref()
+                != Some(&plan.shard)
+                || !self
+                    .lookup_metadata_path_with_known_live_ancestors(fs, parent, index != 0)?
+                    .is_some_and(|row| {
+                        row.kind == DfsObjectKind::Directory
+                            && !self.transient_metadata_object_ids.contains(&row.object_id)
+                    })
+            {
+                return Ok(false);
+            }
+        }
+        let Some(mut current) =
+            self.lookup_metadata_path_with_known_live_ancestors(fs, path, true)?
+        else {
+            return Ok(false);
+        };
+        if current != *object {
+            return Ok(false);
+        }
+        self.apply_managed_policy_to_new_object(
+            &mut current,
+            plan.options.replica_candidates.len(),
+        )?;
+        if current != *object
+            || self
+                .content_pin_node_ids
+                .get(&object.object_id)
+                .map_or(!plan.pins.is_empty(), |pins| *pins != plan.pins)
+        {
+            return Ok(false);
+        }
+        // A retained observation can expire even when no new snapshot has
+        // been published. Traffic can also refresh a snapshot without changing
+        // the chosen nodes. In either case compare the live selection.
+        if let (Some(before), Some(now)) =
+            (&plan.placement, self.placement_snapshot_cache.snapshot())
+            && Arc::ptr_eq(before, &now)
+            && self.reads.transient_remote_read_pruned_locations.is_empty()
+        {
+            let at = time::OffsetDateTime::now_utc();
+            if now.nodes.iter().all(|node| node.expires_at >= at)
+                && now.paths.iter().all(|path| path.expires_at >= at)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(self.posix_replica_candidates_for_write_creation(
+            object,
+            &plan.options,
+            false,
+            DfsWriteCreation::Upsert,
+            None,
+        )? == plan.candidates)
+    }
+
     pub(crate) fn write_browser_file_at_owner(
         &mut self,
         requester: &NodeId,
@@ -305,58 +451,90 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 service.select_sifs_metadata_shard_for_path_from_snapshot(path, &cut.shards)?;
             let parent_shard =
                 service.select_sifs_metadata_shard_for_path_from_snapshot(&parent, &cut.shards)?;
-            if cut.file_system_id != fs
-                || target
-                    .as_ref()
-                    .is_none_or(|shard| shard.primary_node_id != service.node_id)
-                || target != parent_shard
-                || service.resolve_posix_path_distributed(path, true)? != path
-            {
-                return Ok(DfsPosixCoordinationResult::FileWriteNeedsPathResolution);
-            }
-            let Some(directory) = service.lookup_sifs_path(&parent)? else {
+            let Some(shard) = target.filter(|shard| {
+                cut.file_system_id == fs
+                    && shard.primary_node_id == service.node_id
+                    && Some(shard) == parent_shard.as_ref()
+            }) else {
                 return Ok(DfsPosixCoordinationResult::FileWriteNeedsPathResolution);
             };
-            if directory.kind != DfsObjectKind::Directory
-                || service.lookup_sifs_path(path)?.is_some_and(|object| {
-                    matches!(
-                        object.kind,
-                        DfsObjectKind::Hardlink | DfsObjectKind::Symlink
-                    )
+            let retained = service
+                .namespace_execution
+                .inline_write
+                .stored_plan(requester, operation_id, path)
+                .filter(|plan| {
+                    expected.is_none()
+                        && blob.is_none()
+                        && plan.shard == shard
+                        && plan.object.path == path
                 })
+                .cloned();
+            let (directory, configuration, options, verified) = if let Some(plan) = retained
+                && service.inline_overwrite_matches(&plan).unwrap_or(false)
             {
-                return Ok(DfsPosixCoordinationResult::FileWriteNeedsPathResolution);
-            }
-            let Some(control) = service.control_plane.as_deref() else {
-                return Ok(DfsPosixCoordinationResult::FileWriteNeedsPathResolution);
-            };
-            let configuration = match control
-                .write_configuration_readiness()
-                .map_err(DfsError::from)?
-            {
-                crate::DfsWriteConfigurationReadiness::Ready(Some(view)) => view,
-                crate::DfsWriteConfigurationReadiness::Ready(None) => {
+                let target = PosixWriteTarget {
+                    path: path.into(),
+                    target_version: stable_write_target_version(
+                        requester,
+                        &plan.object.object_id,
+                        operation_id,
+                    ),
+                    object: plan.object,
+                    candidates: plan.candidates,
+                    creation: DfsWriteCreation::Upsert,
+                    transient_create: false,
+                };
+                (None, plan.configuration, plan.options, Some(target))
+            } else {
+                if service.resolve_posix_path_distributed(path, true)? != path {
                     return Ok(DfsPosixCoordinationResult::FileWriteNeedsPathResolution);
                 }
-                crate::DfsWriteConfigurationReadiness::Pending => {
-                    return Err(DfsError::Metadata {
-                        message: "write configuration awaits authoritative projection".into(),
-                    }
-                    .into());
+                let Some(directory) = service.lookup_sifs_path(&parent)? else {
+                    return Ok(DfsPosixCoordinationResult::FileWriteNeedsPathResolution);
+                };
+                if directory.kind != DfsObjectKind::Directory
+                    || service.lookup_sifs_path(path)?.is_some_and(|object| {
+                        matches!(
+                            object.kind,
+                            DfsObjectKind::Hardlink | DfsObjectKind::Symlink
+                        )
+                    })
+                {
+                    return Ok(DfsPosixCoordinationResult::FileWriteNeedsPathResolution);
                 }
+                let Some(control) = service.control_plane.as_deref() else {
+                    return Ok(DfsPosixCoordinationResult::FileWriteNeedsPathResolution);
+                };
+                let configuration = match control
+                    .write_configuration_readiness()
+                    .map_err(DfsError::from)?
+                {
+                    crate::DfsWriteConfigurationReadiness::Ready(Some(view)) => view,
+                    crate::DfsWriteConfigurationReadiness::Ready(None) => {
+                        return Ok(DfsPosixCoordinationResult::FileWriteNeedsPathResolution);
+                    }
+                    crate::DfsWriteConfigurationReadiness::Pending => {
+                        return Err(DfsError::Metadata {
+                            message: "write configuration awaits authoritative projection".into(),
+                        }
+                        .into());
+                    }
+                };
+                let candidates = configuration
+                    .content_replica_candidates()
+                    .map_err(DfsError::from)?;
+                let options =
+                    crate::browser_service::sifs_browser_write_options_with_configuration(
+                        service,
+                        path,
+                        &candidates,
+                        Some(&configuration),
+                    )
+                    .map_err(|e| DfsError::Metadata {
+                        message: e.to_string(),
+                    })?;
+                (Some(directory), configuration, options, None)
             };
-            let candidates = configuration
-                .content_replica_candidates()
-                .map_err(DfsError::from)?;
-            let options = crate::browser_service::sifs_browser_write_options_with_configuration(
-                service,
-                path,
-                &candidates,
-                Some(&configuration),
-            )
-            .map_err(|e| DfsError::Metadata {
-                message: e.to_string(),
-            })?;
             let stat = service.posix_write_file_bytes_once_commit(
                 path,
                 bytes,
@@ -370,7 +548,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 expected.map(|p| (&p.object_id, &p.version)),
                 false,
                 Some(operation_id),
-                Some(&directory),
+                directory.as_ref(),
                 expected.map_or(crate::DfsWritePublication::Current, |expected| {
                     crate::DfsWritePublication::ConditionalCurrent {
                         precondition: Box::new(
@@ -381,7 +559,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         ),
                     }
                 }),
-                Some(requester),
+                Some(OwnerWrite {
+                    requester,
+                    configuration,
+                    shard,
+                    verified,
+                }),
                 blob,
             )?;
             Ok(DfsPosixCoordinationResult::FileWritten(

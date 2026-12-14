@@ -4,15 +4,27 @@ use std::sync::mpsc;
 
 #[test]
 fn inline_overwrite_releases_the_shard_during_content_io_but_keeps_its_request() {
-    exercise_handoff("inline-preparation", false);
+    exercise_handoff("inline-preparation", Handoff::Resume);
 }
 
 #[test]
 fn interrupted_binding_rejects_changed_bytes_without_stealing_the_original_id() {
-    exercise_handoff("inline-interruption", true);
+    exercise_handoff("inline-interruption", Handoff::Interrupt);
 }
 
-fn exercise_handoff(name: &str, interrupt: bool) {
+#[test]
+fn inline_overwrite_rejects_a_renamed_base_before_reusing_the_plan() {
+    exercise_handoff("inline-renamed-base", Handoff::Rename);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handoff {
+    Resume,
+    Interrupt,
+    Rename,
+}
+
+fn exercise_handoff(name: &str, handoff: Handoff) {
     const PATH: &str = "/services/inline-preparation";
     const OTHER: &str = "/services/inline-preparation-other";
     let (native, owner, shard) =
@@ -24,9 +36,22 @@ fn exercise_handoff(name: &str, interrupt: bool) {
         crate::DfsPlacementPolicy::new(sinomo_core::DfsObjectPolicy::ReplicatedEventual, 1, 2)
             .unwrap();
     placement.required_node_ids.push(primary.clone());
-    native
+    let job = native
         .apply_placement_policy(primary, PATH, crate::DfsPlacementScope::SelfOnly, placement)
         .unwrap();
+    // Complete the setup writer before pausing a real topology reader.
+    let finished = native
+        .wait_placement_job_finished(
+            &native.root_shard().unwrap().primary_node_id,
+            &job,
+            sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(
+        finished.state,
+        crate::DfsPlacementReconciliationState::Completed,
+        "{finished:?}"
+    );
     native.wait_published_configuration_current(caller).unwrap();
     let mut client = native.client(caller).unwrap();
     for path in [PATH, OTHER] {
@@ -90,6 +115,10 @@ fn exercise_handoff(name: &str, interrupt: bool) {
                 return Ok(());
             };
             let pause = match (command.request_id.as_str(), point) {
+                ("first", Point::ServedCommand) => {
+                    events.send("command").unwrap();
+                    false
+                }
                 ("first", Point::BeforeExecute { admission_held }) => {
                     assert!(admission_held);
                     let planning = first_pass.swap(false, Ordering::SeqCst);
@@ -98,18 +127,31 @@ fn exercise_handoff(name: &str, interrupt: bool) {
                         .unwrap();
                     planning
                 }
+                (
+                    "first",
+                    Point::AfterReport {
+                        committed_work,
+                        succeeded: false,
+                    },
+                ) => {
+                    assert_eq!(committed_work, Default::default());
+                    events.send("yielded").unwrap();
+                    false
+                }
                 ("first", Point::BeforeInlineContentPersistence) => {
                     events.send("store").unwrap();
-                    true
+                    // Only the overlap test needs to hold the topology read.
+                    // The other cases intervene after the store releases it.
+                    handoff == Handoff::Resume
                 }
                 ("first", Point::AfterInlineContentPersistence) => {
                     events.send("stored").unwrap();
-                    if interrupt {
+                    if handoff == Handoff::Interrupt {
                         return Err(crate::DfsError::Network {
                             message: "lost request between content sync and publication".into(),
                         });
                     }
-                    false
+                    handoff == Handoff::Rename
                 }
                 ("conflict", Point::InlineWriteClaimPending) => {
                     events.send("conflict waiting").unwrap();
@@ -165,6 +207,7 @@ fn exercise_handoff(name: &str, interrupt: bool) {
         runtime.block_on(decode(response)).unwrap()
     };
     let write = runtime.spawn(rpc(&original));
+    assert_eq!(observe(), "command");
     assert_eq!(observe(), "plan");
     // Poll a real competing admission while the first pass holds this lane.
     // Its turn is queued before execution checks for contention.
@@ -174,6 +217,7 @@ fn exercise_handoff(name: &str, interrupt: bool) {
         std::task::Poll::Ready(())
     }));
     resume.send(()).unwrap();
+    assert_eq!(observe(), "yielded");
     assert_eq!(observe(), "store");
     let lane = runtime.block_on(async {
         tokio::time::timeout_at(deadline.into(), waiter)
@@ -182,8 +226,7 @@ fn exercise_handoff(name: &str, interrupt: bool) {
             .unwrap()
     });
     drop(lane);
-    if interrupt {
-        resume.send(()).unwrap();
+    if handoff == Handoff::Interrupt {
         assert_eq!(observe(), "stored");
         assert!(runtime.block_on(write).unwrap().is_err());
         drop(hook);
@@ -239,6 +282,40 @@ fn exercise_handoff(name: &str, interrupt: bool) {
             client.posix_read_file_distributed(PATH).unwrap(),
             vec![1; 4096]
         );
+        drop((client, scheduler));
+        native.close().unwrap();
+        return;
+    }
+    if handoff == Handoff::Rename {
+        // The binding is durable but the worker no longer holds the lane.
+        // Move the original file before the write can reuse its plan.
+        assert_eq!(observe(), "stored");
+        const MOVED: &str = "/services/inline-preparation-moved";
+        client.posix_rename(PATH, MOVED).unwrap();
+        resume.send(()).unwrap();
+        let rejected = runtime
+            .block_on(decode(runtime.block_on(write).unwrap().unwrap()))
+            .unwrap();
+        assert_eq!(rejected.request_id, "overwrite");
+        assert!(
+            matches!(
+                rejected.result,
+                crate::DfsNamespaceResult::Rejected {
+                    posix_error: Some(crate::DfsNamespacePosixError::Conflict { .. }),
+                    ..
+                }
+            ),
+            "{rejected:?}"
+        );
+        drop(hook);
+        assert_eq!(
+            client.posix_read_file_distributed(MOVED).unwrap(),
+            b"original"
+        );
+        assert!(matches!(
+            client.posix_stat_distributed(PATH),
+            Err(crate::DfsPosixError::NotFound { .. })
+        ));
         drop((client, scheduler));
         native.close().unwrap();
         return;

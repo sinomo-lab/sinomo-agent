@@ -517,6 +517,133 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(object)
     }
 
+    /// Produce only a fresh single-round body's inputs. This is not a
+    /// recovery entry point: any prior identity or open intent stays with
+    /// the original request. No transfer or receipt is installed here.
+    pub(crate) fn plan_inline_successor(
+        &mut self,
+        ready: &crate::inline_preparation::ReadyOverwrite,
+    ) -> Result<Option<DfsPreparedOperationPayload>, DfsError> {
+        let plan = &ready.plan;
+        let object = &plan.object;
+        let owner = &ready.request.requester_node_id;
+        let id = &ready.request.request_id;
+        let intent_id = stable_write_intent_id(owner, &object.object_id, id);
+        let shard_id = &ready.request.authority_shard_id;
+        if !plan.options.wait_for_commit
+            || plan.options.foreground_replica_repair
+            || self.transport.delegates_local_namespace_authority()
+            || self.writes.pending_writes.contains_key(&intent_id)
+            || self.coordinator.intent(&intent_id).is_some()
+            || ready.target
+                != crate::intent::stable_write_target_version(owner, &object.object_id, id)
+        {
+            return Ok(None);
+        }
+        let backend = self
+            .metadata_backend
+            .as_mut()
+            .expect("admitted native write");
+        let admission = backend.namespace_request_admission_snapshot(shard_id, owner, id)?;
+        if admission.request.is_some()
+            || admission.receipt.is_some()
+            || !admission.prepared.is_empty()
+            || admission.history_expired
+        {
+            return Ok(None);
+        }
+        let write = backend.write_operation_admission_snapshot(
+            shard_id,
+            &object.file_system_id,
+            &object.object_id,
+            &intent_id,
+        )?;
+        let order = stable_operation_order_token(id);
+        if write.intent.is_some()
+            || !write.prepared.is_empty()
+            || write.retention.operation_history_expired(
+                &object.object_id,
+                owner,
+                &intent_id,
+                order.as_deref(),
+            )
+        {
+            return Ok(None);
+        }
+        let request = DfsWriteRequest {
+            file_system_id: object.file_system_id.clone(),
+            object_id: object.object_id.clone(),
+            target_version: ready.target.clone(),
+            requesting_node_id: owner.clone(),
+        };
+        let placement = self.plan_distributed_eventual_replicas(
+            &request,
+            plan.candidates.clone(),
+            plan.options.policy.clone(),
+        )?;
+        let prepared = self.prepare_distributed_write(
+            &request,
+            placement.desired_replica_nodes,
+            plan.options.policy.clone(),
+            false,
+            DfsWriteCreation::Upsert,
+            DfsWriteRepair::Background,
+        )?;
+        if prepared.object != *object
+            || prepared.touch_parent_on_create
+            || prepared.create_predecessor_object_id.is_some()
+            || !prepared.desired_replica_nodes.contains(&self.node_id)
+            || !matches!(prepared.policy.min_commit_replicas, 1 | 2)
+            || self
+                .local_metadata_owner_shard_hint_for_object(object)?
+                .as_ref()
+                != Some(&plan.shard)
+        {
+            return Ok(None);
+        }
+        self.validate_distributed_write_admission(
+            &request,
+            Some(&object.version),
+            object,
+            &prepared.desired_replica_nodes,
+            &prepared.policy,
+            &DfsWritePublication::Current,
+        )?;
+        let intent = self.coordinator.plan_intent_for_publication(
+            request.file_system_id,
+            request.object_id,
+            Some(object.version.clone()),
+            request.target_version,
+            request.requesting_node_id,
+            plan.shard.epoch,
+            prepared.desired_replica_nodes,
+            prepared.policy,
+            false,
+            None,
+            Some(intent_id),
+            Some(id.clone()),
+            order,
+            DfsWritePublication::Current,
+        )?;
+        let Some(manifest) = self
+            .content
+            .verify_prepared_inline_binding(&ready.binding)?
+        else {
+            return Ok(None);
+        };
+        let Some(holders) = self.single_round_named_holders(
+            &intent,
+            &plan.shard,
+            &manifest.content_hash,
+            manifest.size_bytes,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.inline_successor_payload(ready, &intent, &holders)
+            .map(Some)
+    }
+
     fn prepare_distributed_write(
         &mut self,
         request: &DfsWriteRequest,

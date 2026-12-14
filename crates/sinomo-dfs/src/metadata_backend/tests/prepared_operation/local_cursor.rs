@@ -29,6 +29,117 @@ fn copy_files(source: &Path, target: &Path) {
     }
 }
 
+#[test]
+fn authored_pair_append_error_materializes_only_the_complete_prefix() {
+    use crate::metadata_journal::{JournalAppendFault, fail_journal_append_for_test};
+
+    // Use ordinary native authors for both records. Only the storage test
+    // copies below experience a torn append or an uncertain final sync.
+    let (runtime, mut service, config) = native_case("dfs-authored-pair-cuts", 1);
+    let shard = DfsMetadataShardId::new(&config.shard_id);
+    let source =
+        crate::local_dfs_metadata_shard_path(runtime.data_dir(&config.primary_node_id), &shard);
+    let a = directory(&mut service, "/services/pair-a");
+    let b = directory(&mut service, "/services/pair-b");
+    let update = |object: &DfsObjectMetadata, id| {
+        let mut changed = object.clone();
+        changed.version = DfsVersion::generate();
+        changed.mode = 0o700;
+        namespace_payload(&config, object, changed, id)
+    };
+    let first = update(&a, "pair-a");
+    let second = update(&b, "pair-b");
+    let committed = first.transaction.objects[0].clone();
+    let digest = service
+        .metadata_backend_mut()
+        .unwrap()
+        .prepare_operation(first, None)
+        .unwrap();
+    let copy = sinomo_testdir::TestDir::new("dfs-authored-pair-cut");
+    let base = {
+        let mut view =
+            LocalSobjMetadataBackend::open_for_inspection(shard.clone(), &source).unwrap();
+        let _fence = view.metadata_write_lock().unwrap();
+        view.begin_inspection_snapshot().unwrap();
+        copy_files(&source, copy.path());
+        view.metadata_prefix_proof().unwrap()
+    };
+    let entry = commit_kernel(&mut service, &digest).unwrap().entry;
+    let successor = service
+        .metadata_backend_mut()
+        .unwrap()
+        .prepare_operation(second, None)
+        .unwrap();
+    assert_eq!(entry.sequence, base.journal_sequence + 1);
+    assert_eq!(successor.prepare_sequence, entry.sequence + 1);
+    let read = |seq| {
+        read_segmented_journal_frame_at_sequence(&source, seq)
+            .unwrap()
+            .unwrap()
+    };
+    let mut commit = read(entry.sequence);
+    let mut prepare = read(successor.prepare_sequence);
+    commit_kernel(&mut service, &successor).unwrap();
+    drop(service);
+    runtime.close().unwrap();
+
+    for complete_frames in 0..=2 {
+        let root = sinomo_testdir::TestDir::new("dfs-authored-pair-error");
+        copy_files(copy.path(), root.path());
+        let mut backend = LocalSobjMetadataBackend::new(shard.clone(), root.path()).unwrap();
+        let fence = backend.begin_metadata_write().unwrap();
+        let projection = backend.begin_authored_projection().unwrap();
+        commit.private_projection = projection.is_some();
+        prepare.private_projection = projection.is_some();
+        let mut rollback = DfsMetadataTableRollback::default();
+        backend
+            .plan_replayed_journal_entries_into_batch(
+                &[commit.entry().clone(), prepare.entry().clone()],
+                &mut Vec::new(),
+                &mut rollback,
+            )
+            .unwrap();
+        fail_journal_append_for_test(JournalAppendFault {
+            skip_appends: 0,
+            complete_frames,
+            partial_frame_bytes: 12,
+        });
+        let error = backend
+            .write_journal_frames_unlocked(&commit, Some(&prepare), &mut Some(rollback))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected authored journal append/sync failure")
+        );
+        drop(projection);
+        drop(fence);
+
+        let mut expected = base.clone();
+        for frame in [&commit, &prepare].into_iter().take(complete_frames) {
+            expected = frame.prefix_proof_after(&expected).unwrap();
+        }
+        let check = |backend: &LocalSobjMetadataBackend| {
+            assert_eq!(backend.metadata_prefix_proof().unwrap(), expected);
+            assert_eq!(backend.next_sequence, expected.journal_sequence + 1);
+            let visible = if complete_frames == 0 { &a } else { &committed };
+            assert_eq!(backend.tables.objects.get(&a.object_id), Some(visible));
+            assert_eq!(backend.tables.objects.get(&b.object_id), Some(&b));
+            let pending = backend
+                .tables
+                .prepared_operations_v7
+                .get(&successor.operation_id);
+            assert_eq!(
+                pending.map(|record| &record.digest),
+                (complete_frames == 2).then_some(&successor),
+            );
+        };
+        check(&backend);
+        drop(backend);
+        check(&LocalSobjMetadataBackend::new(shard.clone(), root.path()).unwrap());
+    }
+}
+
 fn native_cuts(name: &str) -> NativeCuts {
     let (runtime, mut service, config) = native_case(name, 1);
     directory(&mut service, "/services/cursor-base");

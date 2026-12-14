@@ -324,13 +324,26 @@ impl DfsMutationScheduler {
 
     /// A previously planned content operation needs the topology read
     /// side only during its synchronous store. This grants no shard writer.
-    pub(crate) async fn hold_topology_for_content(
-        self: &Arc<Self>,
-    ) -> (tokio::sync::OwnedRwLockReadGuard<()>, DfsAdmissionRelease) {
-        (
-            Arc::clone(&self.global).read_owned().await,
+    pub(crate) async fn hold_topology_for_content(self: &Arc<Self>) -> ContentTopology {
+        ContentTopology(
+            Arc::new(Arc::clone(&self.global).read_owned().await),
             DfsAdmissionRelease(Arc::clone(self)),
         )
+    }
+
+    /// Called inside the storage worker, never while queued in the pool.
+    /// An expired or foreign read conveys no exclusion. The caller then
+    /// uses ordinary admission before doing any storage work.
+    pub(crate) fn share_content_topology(
+        self: &Arc<Self>,
+        available: &SharedTopology,
+    ) -> Option<ContentTopology> {
+        let guard = available.0.upgrade()?;
+        Arc::ptr_eq(
+            tokio::sync::OwnedRwLockReadGuard::rwlock(&guard),
+            &self.global,
+        )
+        .then(|| ContentTopology(guard, DfsAdmissionRelease(Arc::clone(self))))
     }
 
     pub(crate) fn has_queued_shard_waiter(&self, key: &DfsMutationLaneKey) -> bool {
@@ -422,7 +435,7 @@ impl DfsMutationScheduler {
         };
         Ok(DfsMutationAdmission::ExactShard {
             _scheduler: DfsAdmissionRelease(Arc::clone(self)),
-            _global: DfsExactGlobalAdmission::Read(global),
+            _global: DfsExactGlobalAdmission::Read(Arc::new(global)),
             _shard: shard,
         })
     }
@@ -667,12 +680,25 @@ impl Drop for DfsAnswerWriterHold {
     }
 }
 
+/// The sole immediate successor may retain the topology read during
+/// content persistence. It cannot pass this on, admit a mutation, or
+/// hold it across readmission. Drop the lock before announcing release.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub(crate) struct ContentTopology(
+    Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
+    DfsAdmissionRelease,
+);
+
+#[derive(Clone, Debug)]
+pub(crate) struct SharedTopology(Weak<tokio::sync::OwnedRwLockReadGuard<()>>);
+
 /// The global side an exact admission holds: the read side of the global
 /// lock, or, for an answer to a peer, the answer gate.
 #[derive(Debug)]
 #[allow(dead_code)] // Each variant owns its guard solely for Drop.
 pub(crate) enum DfsExactGlobalAdmission {
-    Read(tokio::sync::OwnedRwLockReadGuard<()>),
+    Read(Arc<tokio::sync::OwnedRwLockReadGuard<()>>),
     Answer(DfsAnswerAdmission),
 }
 
@@ -729,6 +755,16 @@ pub(crate) enum DfsMutationAdmission {
 }
 
 impl DfsMutationAdmission {
+    pub(crate) fn shared_topology(&self) -> Option<SharedTopology> {
+        match self {
+            Self::ExactShard {
+                _global: DfsExactGlobalAdmission::Read(guard),
+                ..
+            } => Some(SharedTopology(Arc::downgrade(guard))),
+            _ => None,
+        }
+    }
+
     pub fn is_global(&self) -> bool {
         matches!(self, Self::Global { .. })
     }
@@ -1202,6 +1238,41 @@ mod tests {
                 .unwrap()
                 .is_exact()
         );
+    }
+
+    #[tokio::test]
+    async fn one_content_sync_can_share_the_topology_read_but_publication_waits_for_the_writer() {
+        let node = Arc::new(DfsMutationScheduler::new());
+        let lane = scope("grouped", "root");
+        let active = node.admit(&lane).await.unwrap();
+        let shared = active.shared_topology().unwrap();
+        let mut change = std::pin::pin!(node.admit_global());
+        let mut publish = std::pin::pin!(node.admit(&lane));
+        std::future::poll_fn(|cx| {
+            assert!(change.as_mut().poll(cx).is_pending());
+            assert!(publish.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let sync = node.share_content_topology(&shared).unwrap();
+        assert!(
+            Arc::new(DfsMutationScheduler::new())
+                .share_content_topology(&shared)
+                .is_none()
+        );
+        drop(active);
+        std::future::poll_fn(|cx| {
+            assert!(change.as_mut().poll(cx).is_pending());
+            assert!(publish.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(sync);
+        assert!(node.share_content_topology(&shared).is_none());
+        let writer = change.await;
+        assert!(node.global_writer_holds());
+        drop(writer);
+        assert!(publish.await.unwrap().is_exact());
     }
 
     #[tokio::test]

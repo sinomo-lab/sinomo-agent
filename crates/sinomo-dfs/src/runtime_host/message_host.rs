@@ -72,6 +72,8 @@ pub(crate) enum DaemonDfsPreDispatchTestPoint<'a> {
     },
     ExactLaneCacheAccess,
     #[cfg(test)]
+    ServedCommand,
+    #[cfg(test)]
     BeforeInlineGenesisCheck,
     #[cfg(test)]
     BeforeInlineContentPersistence,
@@ -4385,6 +4387,12 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
             crate::publication_guard::AFTER_PREPARED_AUTHORIZATION.with(|hook| {
                 hook.borrow_mut().take();
             });
+            crate::inline_preparation::AFTER_INLINE_FANOUT.with(|hook| {
+                hook.borrow_mut().take();
+            });
+            crate::inline_preparation::AFTER_GROUP_SYNC.with(|hook| {
+                hook.borrow_mut().take();
+            });
         }
     }
     // A fixture may arm the existing one-shot on this actual Main worker.
@@ -4432,7 +4440,11 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     {
         let scheduler = admission.scheduler();
         let lane = DaemonDfsMutationLaneKey::from_scope(execution_scope)
-            .filter(|_| try_inline_genesis && allow_exact_service_lane && admission.is_exact());
+            .filter(|lane| allow_exact_service_lane && admission.is_exact() && preingested_blob.is_none()
+                && matches!(&command.routed_message.message, crate::DfsNetworkMessage::NamespaceRequest(ns)
+                    if matches!(ns.authority_shards.as_slice(), [shard]
+                        if shard.file_system_id == lane.file_system_id && shard.shard_id == lane.shard_id.0
+                            && shard.primary_node_id == peer_snapshot.local_node_id)));
         match scheduler.begin_inline_preparation(&command, lane) {
             Ok(inline) => inline,
             Err(wait) => {
@@ -5465,12 +5477,29 @@ pub(crate) async fn handle_daemon_dfs_message_with_encoded_size_async(
         ))
         .await
         .unwrap_or_else(|sinomo_dfs::DfsRequestBudgetEnded| {
+            if served.grouped_prepare_started() {
+                return Err(sinomo_dfs::DfsError::NetworkDelivery {
+                    message: "DFS write budget ended during a grouped preparation".into(),
+                    delivery_state: sinomo_core::network::NetworkDeliveryState::PossiblyApplied,
+                }
+                .into());
+            }
             Err(sinomo_dfs::DfsError::Cancelled {
                 operation: "DFS request: its requester's budget ended before it ran",
             }
             .into())
         });
     match (result, refusal) {
+        (Err(error), Some(_))
+            if served.grouped_prepare_started()
+                && closed_shard_storage_cause_of(&error).is_some() =>
+        {
+            Err(crate::DfsError::NetworkDelivery {
+                message: format!("storage closed after accepting a grouped write: {error}"),
+                delivery_state: sinomo_core::network::NetworkDeliveryState::PossiblyApplied,
+            }
+            .into())
+        }
         (Err(error), Some(refusal)) => match closed_shard_storage_cause_of(&error) {
             Some(cause) => Ok(refusal.reply(cause, error.to_string())),
             None => Err(error),
@@ -5874,6 +5903,14 @@ async fn handle_served_daemon_dfs_message(
                 command.routed_message.target_node_id, peer_snapshot.local_node_id
             ),
         });
+    }
+    #[cfg(test)]
+    if let Some(hook) = daemon_dfs_pre_dispatch_test_hook(&data_dir) {
+        hook(
+            DaemonDfsPreDispatchTestPoint::ServedCommand,
+            Some(&command),
+            None,
+        )?;
     }
     // A served namespace request is driven by this call, across every phase
     // it hands to the host and its blocking execution: maintenance does not
@@ -6635,8 +6672,12 @@ async fn handle_served_daemon_dfs_message(
         let result = match result {
             DaemonDfsMessageDispatchAttempt::PrepareContent(prepared) => {
                 let (original, work, preflight) = *prepared;
-                work.wait_for_turn().await;
-                let topology = scheduler.hold_topology_for_content().await;
+                let share = work.wait_for_turn().await;
+                let topology = if share.is_some() {
+                    None
+                } else {
+                    Some(scheduler.hold_topology_for_content().await)
+                };
                 let owner = Arc::clone(&data_owner_lock);
                 let drive = request_drive.clone();
                 let current = preflight.clone();
@@ -6644,10 +6685,11 @@ async fn handle_served_daemon_dfs_message(
                 #[cfg(test)]
                 let hook = daemon_dfs_pre_dispatch_test_hook(&data_dir);
                 let _execution = served.enter_execution();
+                let content_request = served.clone();
                 let (original, content) = tokio::task::spawn_blocking(move || {
                     // A cancelled waiter can drop its JoinHandle. The actual
                     // worker keeps all ownership until the store ends.
-                    let _owners = (topology, owner, drive);
+                    let _owners = (owner, drive);
                     let _entered = span.enter();
                     #[cfg(test)]
                     if let Some(hook) = hook.as_ref() {
@@ -6657,16 +6699,20 @@ async fn handle_served_daemon_dfs_message(
                             current.as_ref(),
                         )?;
                     }
-                    let content = if let Some(cut) = current.as_ref()
+                    let topology =
+                        topology.or_else(|| scheduler.share_content_topology(share.as_ref()?));
+                    let content = if topology.is_some()
+                        && let Some(cut) = current.as_ref()
                         && daemon_dfs_require_retained_authority(&cut.authority, cut.generation)
                             .is_ok()
                     {
-                        work.persist()
+                        work.persist(content_request, &cut.authority, cut.generation)
                     } else {
                         // A scheduling wake cannot certify a stale generation.
                         // Re-enter normal admission with no reusable result.
                         work.replan()
                     };
+                    drop(topology);
                     #[cfg(test)]
                     if let Some(hook) = hook.as_ref() {
                         hook(
@@ -7284,6 +7330,8 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
 
 #[cfg(test)]
 mod genesis_cache_lookup_tests;
+#[cfg(test)]
+mod grouped_inline_tests;
 #[cfg(test)]
 mod inline_preparation_tests;
 

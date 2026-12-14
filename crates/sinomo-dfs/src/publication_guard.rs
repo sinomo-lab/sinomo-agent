@@ -788,6 +788,18 @@ impl DfsPublicationExecutionOwners {
                 DfsMessageExecutionScope::ReadOnly => false,
             }
     }
+    pub(crate) fn inline_content_topology(
+        &self,
+        lane: &crate::DfsMutationLaneKey,
+    ) -> Option<crate::runtime_admission::SharedTopology> {
+        if !matches!(&self.scope, DfsMessageExecutionScope::ExactShard {file_system_id, shard_id}
+            if *file_system_id == lane.file_system_id && *shard_id == lane.shard_id)
+        {
+            return None;
+        }
+        self.admission.lock().ok()?.as_ref()?.shared_topology()
+    }
+
     pub(crate) fn take_admission(self: &Arc<Self>) -> Result<DfsMutationAdmission> {
         if Arc::strong_count(self) != 1 {
             return Err(MetadataBackendError::Serde(
@@ -1037,6 +1049,9 @@ impl DfsPublicationAuthority {
 }
 
 pub struct DfsPublicationGuard {
+    // One fresh prepare may share this commit's physical flush. This
+    // capability never authorizes the successor's visible publication.
+    inline_successor: Option<Box<InlineSuccessor>>,
     source_witness: Option<Arc<crate::DfsSourceAdoptionWitness>>,
     digest: DfsPreparedOperationDigest,
     writer: DfsPublicationWriterSession,
@@ -1052,10 +1067,27 @@ pub struct DfsPublicationGuard {
     #[cfg(any(test, feature = "test-support"))]
     _native_trace: Option<crate::native_shard_trace::NativeGuardTrace>,
 }
+struct InlineSuccessor {
+    owner: crate::inline_preparation::Successor,
+    file_system: crate::DfsFileSystem,
+    payload: Option<crate::DfsPreparedOperationPayload>,
+}
+
 pub(crate) struct DfsPublicationCommitGuard {
     _guard: DfsPublicationGuard,
 }
 impl DfsPublicationCommitGuard {
+    pub(crate) fn accept_inline_successor(&self) -> bool {
+        self._guard.inline_successor.as_ref().is_some_and(|offer| {
+            let ready = &offer.owner.ready;
+            ready.authority.upgrade().is_some_and(|authority| {
+                authority
+                    .retained_complete_prefix_revision_for_generation(ready.generation)
+                    .is_some()
+            }) && ready.accept()
+        })
+    }
+
     pub(crate) fn source_witness(&self) -> Option<&crate::DfsSourceAdoptionWitness> {
         self._guard.source_witness.as_deref()
     }
@@ -1861,6 +1893,71 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         })
     }
 
+    /// Check the next authenticated request under this exact admission,
+    /// before taking the journal writer. Failure to join never blocks or
+    /// rejects the current commit. The next caller still owns its result.
+    fn inline_successor_for_commit(
+        &mut self,
+        current: &crate::DfsPreparedOperationPayload,
+    ) -> std::result::Result<Option<Box<InlineSuccessor>>, crate::DfsError> {
+        let Some(owner) = self
+            .namespace_execution
+            .inline_write
+            .ready_successor(current)
+        else {
+            return Ok(None);
+        };
+        let ready = &owner.ready;
+        let next = &ready.plan;
+        let Some(provider) = self.publication_provider.current() else {
+            return Ok(None);
+        };
+        if next.shard.file_system_id != current.file_system_id
+            || next.shard.shard_id != current.shard_id.0
+            || next.shard.epoch != current.owner_epoch
+            || !std::sync::Weak::ptr_eq(&ready.authority, &Arc::downgrade(&provider.authority))
+            || provider
+                .authority
+                .retained_complete_prefix_revision_for_generation(ready.generation)
+                .is_none()
+            || self.source_adoption.offer().is_some()
+            || self.source_adoption.witness().is_some()
+            || !self.validated_inline_overwrite_plan(next)
+        {
+            return Ok(None);
+        }
+        let _planning = self.namespace_execution.begin_independent_planning();
+        let Some(fs) = self.refresh_file_history_for_publication(&next.object)? else {
+            return Ok(None);
+        };
+        // History grants can require their own durable work. Leave them
+        // and every filesystem definition change to the original caller.
+        if !fs.retention_policies.is_empty() {
+            return Ok(None);
+        }
+        let Some(mut payload) = self.plan_inline_successor(ready)? else {
+            return Ok(None);
+        };
+        let (stored, existing) = self
+            .metadata_backend
+            .as_ref()
+            .expect("admitted writer")
+            .prepared_operation_read_context(
+                &payload.shard_id,
+                &payload.file_system_id,
+                &payload.operation_id,
+            )?;
+        if existing.is_some() || stored.as_ref() != Some(&fs) {
+            return Ok(None);
+        }
+        self.bind_admitted_file_system(&mut payload, &fs, stored.as_ref())?;
+        Ok(Some(Box::new(InlineSuccessor {
+            owner,
+            file_system: fs,
+            payload: Some(payload),
+        })))
+    }
+
     /// The sole V7 author mint. It reads the actual prepared record and
     /// obtains actual operation-bound evidence; callers supply no ACK claims.
     #[cfg(test)]
@@ -2049,6 +2146,20 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             (None, Vec::new())
         };
         phase.mark("round");
+        let inline_successor = if payload.completed_request_completion.is_some()
+            && payload.terminal_intent.is_some()
+            && authorization.is_some()
+        {
+            match self.inline_successor_for_commit(&payload) {
+                Ok(next) => next,
+                Err(error) => {
+                    tracing::debug!(target: "sinomo.dfs.metadata", %error, "inline successor requires ordinary admission");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let source_witness = self.source_adoption.witness();
         let custody = source_witness
             .as_deref()
@@ -2302,6 +2413,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         )
         .map_err(crate::DfsError::from)?;
         guard.leave_holders_unconfirmed(unrecorded_holders);
+        guard.inline_successor = inline_successor;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(trace) = native_trace.as_mut() {
             use crate::native_shard_trace::{
@@ -2398,6 +2510,23 @@ impl std::fmt::Debug for DfsPublicationGuard {
     }
 }
 impl DfsPublicationGuard {
+    /// Accept the successor only while its caller and authority cut are
+    /// current. After this point the writer owns the outcome even if that
+    /// caller disappears. A complete prepare is recovered under its own ID.
+    pub(crate) fn take_inline_successor(
+        &mut self,
+        stored_fs: Option<&crate::DfsFileSystem>,
+    ) -> Option<crate::DfsPreparedOperationPayload> {
+        let next = self.inline_successor.as_mut()?;
+        let ready = &next.owner.ready;
+        let authority = ready.authority.upgrade()?;
+        authority.retained_complete_prefix_revision_for_generation(ready.generation)?;
+        if !ready.active() || stored_fs != Some(&next.file_system) {
+            return None;
+        }
+        next.payload.take()
+    }
+
     fn from_authorized(
         digest: DfsPreparedOperationDigest,
         writer: DfsPublicationWriterSession,
@@ -2478,6 +2607,7 @@ impl DfsPublicationGuard {
             authority,
             execution,
             unconfirmed_holders: Vec::new(),
+            inline_successor: None,
             #[cfg(any(test, feature = "test-support"))]
             _native_trace: None,
         })

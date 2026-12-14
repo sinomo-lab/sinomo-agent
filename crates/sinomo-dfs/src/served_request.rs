@@ -11,13 +11,19 @@ use std::time::{Duration, Instant};
 
 use crate::DfsCancellationFlag;
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ExecutionState {
+    running: bool,
+    grouped: bool,
+}
+
 /// What bounds one served request: its requester's budget, if it set one, and
 /// its requester's departure.
 #[derive(Clone, Debug, Default)]
 pub struct DfsServedRequestScope {
     deadline: Option<Instant>,
     cancellation: DfsCancellationFlag,
-    executing: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    executing: std::sync::Arc<tokio::sync::watch::Sender<ExecutionState>>,
 }
 
 impl DfsServedRequestScope {
@@ -53,8 +59,28 @@ impl DfsServedRequestScope {
     /// guard drops. While it runs, the execution itself observes the budget
     /// and answers with the outcome it reached.
     pub fn enter_execution(&self) -> DfsServedRequestExecution {
-        self.executing.send_replace(true);
+        self.executing.send_modify(|state| state.running = true);
         DfsServedRequestExecution(std::sync::Arc::clone(&self.executing))
+    }
+
+    /// The owning caller may still be queued for its publication when
+    /// another worker starts its hidden prepare. Serialize the last budget
+    /// check with the observer so timeout cannot report non-execution.
+    pub(crate) fn accept_grouped_prepare(&self) -> bool {
+        self.executing.send_if_modified(|state| {
+            if self.cancellation.is_cancelled()
+                || self.deadline.is_some_and(|d| d <= Instant::now())
+                || state.grouped
+            {
+                return false;
+            }
+            state.grouped = true;
+            true
+        })
+    }
+
+    pub(crate) fn grouped_prepare_started(&self) -> bool {
+        self.executing.borrow().grouped
     }
 
     /// Drive `request`, the served handler's work, to its answer or to the end
@@ -79,7 +105,7 @@ impl DfsServedRequestScope {
         }
         let mut executing = self.executing.subscribe();
         loop {
-            if !*executing.borrow_and_update() {
+            if !executing.borrow_and_update().running {
                 self.cancellation.cancel();
                 return Err(DfsRequestBudgetEnded);
             }
@@ -110,11 +136,11 @@ pub struct DfsRequestBudgetEnded;
 
 /// Held while a served request's blocking execution runs.
 #[derive(Debug)]
-pub struct DfsServedRequestExecution(std::sync::Arc<tokio::sync::watch::Sender<bool>>);
+pub struct DfsServedRequestExecution(std::sync::Arc<tokio::sync::watch::Sender<ExecutionState>>);
 
 impl Drop for DfsServedRequestExecution {
     fn drop(&mut self) {
-        self.0.send_replace(false);
+        self.0.send_modify(|state| state.running = false);
     }
 }
 
@@ -178,6 +204,22 @@ mod tests {
             .await;
         assert_eq!(answered, Ok(7));
         assert!(!scope.cancellation().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_grouped_prepare_survives_the_waiters_budget_and_cannot_start_after_it() {
+        let (scope, _departure) =
+            DfsServedRequestScope::at_arrival(Some(Duration::from_millis(30)));
+        assert!(scope.accept_grouped_prepare());
+        drop(scope.enter_execution());
+        assert_eq!(
+            scope.until_budget(std::future::pending::<()>()).await,
+            Err(DfsRequestBudgetEnded)
+        );
+        assert!(scope.grouped_prepare_started());
+        let (expired, _departure) = DfsServedRequestScope::at_arrival(Some(Duration::ZERO));
+        assert!(!expired.accept_grouped_prepare());
+        assert!(!expired.grouped_prepare_started());
     }
 
     #[test]

@@ -2169,6 +2169,31 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 });
             }
             if !recovering {
+                // A predecessor may already have persisted this exact body's
+                // prepare. Rebuild only the live transfer state so the first
+                // peer exchange carries bytes as it does for a solo write.
+                // The durable record supplies every predicate and receipt.
+                if let [record] = live.as_slice()
+                    && self.namespace_execution.inline_write.resume_grouped(record)
+                    && let Some(open) = record.prepared_intent.as_ref()
+                    && let Some(named) =
+                        crate::single_round::prepared_write_holders(&record.payload)
+                {
+                    // Preserve the first round's exact failure so the host can
+                    // keep the caller's deadline and write-set continuation.
+                    self.publish_grouped_inline_write(
+                        record,
+                        open,
+                        named.holders.into_iter().collect(),
+                    )?;
+                    return self.admit_durable_namespace_request(
+                        requester_node_id,
+                        command,
+                        shard_id,
+                        true,
+                        continuation,
+                    );
+                }
                 // Decide from what those prepares record: recover them,
                 // row prepares first, then admit again.
                 // Each on the shard that holds it.

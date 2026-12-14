@@ -576,6 +576,47 @@ impl DistributedEventualCoordinator {
         operation_order_token: Option<String>,
         publication: crate::DfsWritePublication,
     ) -> Result<DistributedWriteIntent, DfsDistributedError> {
+        let intent = self.plan_intent_for_publication(
+            file_system_id,
+            object_id,
+            base_version,
+            target_version,
+            requesting_node_id,
+            owner_epoch,
+            desired_replica_nodes,
+            policy,
+            touch_parent_on_create,
+            create_predecessor_object_id,
+            explicit_intent_id,
+            operation_id,
+            operation_order_token,
+            publication,
+        )?;
+        self.replace_indexed_intent(intent.clone());
+        Ok(intent)
+    }
+
+    /// Check and construct the intent without publishing it in the live
+    /// coordinator. A grouped prepare uses an explicit stable ID and leaves
+    /// the transfer state to the request that owns the durable body.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_intent_for_publication(
+        &mut self,
+        file_system_id: DfsFileSystemId,
+        object_id: DfsObjectId,
+        base_version: Option<DfsVersion>,
+        target_version: DfsVersion,
+        requesting_node_id: NodeId,
+        owner_epoch: u64,
+        desired_replica_nodes: Vec<NodeId>,
+        policy: DfsReplicationPolicy,
+        touch_parent_on_create: bool,
+        create_predecessor_object_id: Option<DfsObjectId>,
+        explicit_intent_id: Option<String>,
+        operation_id: Option<String>,
+        operation_order_token: Option<String>,
+        publication: crate::DfsWritePublication,
+    ) -> Result<DistributedWriteIntent, DfsDistributedError> {
         if !publication.is_current()
             && (touch_parent_on_create || create_predecessor_object_id.is_some())
         {
@@ -622,7 +663,6 @@ impl DistributedEventualCoordinator {
             create_predecessor_object_id,
             state: DfsWriteIntentState::AwaitingReceipts,
         };
-        self.replace_indexed_intent(intent.clone());
         Ok(intent)
     }
 

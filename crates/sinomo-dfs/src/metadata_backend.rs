@@ -1804,9 +1804,10 @@ impl LocalSobjMetadataBackend {
         Ok(proof)
     }
 
-    fn write_journal_frame_unlocked(
+    fn write_journal_frames_unlocked(
         &mut self,
         frame: &crate::metadata_journal::DfsMetadataJournalFrame<'_>,
+        successor: Option<&crate::metadata_journal::DfsMetadataJournalFrame<'_>>,
         rollback: &mut Option<DfsMetadataTableRollback>,
     ) -> Result<(DfsMetadataJournalEntry, u64)> {
         if let Err(error) = crate::metadata_journal::admission::mark_uncertain(&self.root) {
@@ -1815,58 +1816,76 @@ impl LocalSobjMetadataBackend {
             }
             return Err(error);
         }
-        let record_bytes = match write_local_journal_frame_with_bytes(
-            &self.root,
-            &mut self.next_sequence,
-            frame,
-        ) {
-            Ok(written) => written,
-            Err(error) => {
-                // Restore the actual pre-plan view BEFORE recovery can replay
-                // a complete or uncertain commit frame from durable storage.
-                if let Some(rollback) = rollback.take() {
-                    rollback.rollback(&mut self.tables);
-                }
-                return Err(self.recover_after_replayed_journal_persistence_error(error));
-            }
-        };
-        let entry = frame.entry().clone();
-        let exact_bytes = frame.exact_bytes_arc();
-        #[cfg(test)]
-        METADATA_JOURNAL_WRITE_COUNT.set(METADATA_JOURNAL_WRITE_COUNT.get().saturating_add(1));
-        let certified = (|| -> Result<()> {
-            let previous = self.prefix_proof.clone().ok_or_else(|| {
+        let certified = (|| {
+            let written = match successor {
+                Some(next) => crate::metadata_journal::write_local_journal_pair_with_bytes(
+                    &self.root,
+                    &mut self.next_sequence,
+                    frame,
+                    next,
+                )?,
+                None => write_local_journal_frame_with_bytes(
+                    &self.root,
+                    &mut self.next_sequence,
+                    frame,
+                )?,
+            };
+            #[cfg(test)]
+            METADATA_JOURNAL_WRITE_COUNT.set(
+                METADATA_JOURNAL_WRITE_COUNT
+                    .get()
+                    .saturating_add(1 + usize::from(successor.is_some())),
+            );
+            let mut prefix = self.prefix_proof.clone().ok_or_else(|| {
                 MetadataBackendError::Serde(format!(
                     "metadata shard {} has no exact prefix checkpoint",
                     self.shard_id.0
                 ))
             })?;
-            self.prefix_proof = Some(metadata_prefix_proof_after_exact_frame(
-                &previous,
-                &entry,
-                &self.shard_id,
-                exact_bytes.as_ref(),
-            )?);
+            for written_frame in std::iter::once(frame).chain(successor) {
+                prefix = metadata_prefix_proof_after_exact_frame(
+                    &prefix,
+                    written_frame.entry(),
+                    &self.shard_id,
+                    written_frame.exact_bytes(),
+                )?;
+            }
             crate::metadata_journal::admission::record_certified(
                 &self.root,
                 &self.shard_id,
                 self.next_sequence,
-                self.prefix_proof.clone(),
+                Some(prefix.clone()),
             )?;
+            self.prefix_proof = Some(prefix);
             #[cfg(any(test, feature = "test-support"))]
             if crate::native_shard_trace::has_interest(&self.root, &self.shard_id) {
                 self.native_observed_exact_frame =
-                    Some((entry.clone(), exact_bytes.as_ref().to_vec()));
+                    Some((frame.entry().clone(), frame.exact_bytes().to_vec()));
             }
-            Ok(())
+            Ok((frame.entry().clone(), written))
         })();
-        if let Err(error) = certified {
+        certified.map_err(|error| {
+            // Restore the pre-append tables before deciding which complete
+            // records survived. A failed sync can leave either or both frames.
             if let Some(rollback) = rollback.take() {
                 rollback.rollback(&mut self.tables);
             }
-            return Err(self.recover_after_replayed_journal_persistence_error(error));
+            if successor.is_none() {
+                return self.recover_after_replayed_journal_persistence_error(error);
+            }
+            // Admission is still uncertain. Recertify and materialize the
+            // actual tail under the same writer before either caller retries.
+            self.recover_authored_pair_error(error)
+        })
+    }
+
+    fn recover_authored_pair_error(&mut self, error: MetadataBackendError) -> MetadataBackendError {
+        match self.refresh_after_metadata_write_lock() {
+            Ok(()) => error,
+            Err(recovery) => MetadataBackendError::Serde(format!(
+                "journal commit and prepare failed: {error}; exact recovery failed: {recovery}"
+            )),
         }
-        Ok((entry, record_bytes))
     }
 
     fn ensure_local_materialization_cursor(&self) -> Result<()> {

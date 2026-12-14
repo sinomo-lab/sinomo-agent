@@ -112,6 +112,22 @@ use std::io::{Cursor, Read};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+struct PosixWriteTarget {
+    path: String,
+    object: DfsObjectMetadata,
+    target_version: DfsVersion,
+    candidates: Vec<NodeId>,
+    creation: DfsWriteCreation,
+    transient_create: bool,
+}
+
+struct OwnerWrite<'a> {
+    requester: &'a NodeId,
+    configuration: std::sync::Arc<crate::DfsWriteConfigurationProjection>,
+    shard: DfsMetadataShardConfig,
+    verified: Option<PosixWriteTarget>,
+}
+
 /// Counts the bytes a write sends: the size of the content its commit names.
 struct SentBytes<R> {
     inner: R,
@@ -3722,14 +3738,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn posix_write_file_bytes_once_commit(
+    fn plan_posix_write_target(
         &mut self,
         path: &str,
-        bytes: &[u8],
-        options: DfsWriteOptions,
+        options: &DfsWriteOptions,
         check_parent: bool,
-        touch_parent_on_create: bool,
-        replay_response_journal: bool,
         create_attrs: Option<DfsPosixCreateAttrs>,
         exclusive_create: bool,
         follow_final_for_exclusive_create: bool,
@@ -3737,13 +3750,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         resolve_links: bool,
         operation_id: Option<&str>,
         opened_parent: Option<&DfsObjectMetadata>,
-        publication: crate::DfsWritePublication,
-        requester: Option<&NodeId>,
-        staged: Option<crate::ContentStoreQuarantinedBlob>,
-    ) -> Result<DfsStat> {
-        let write_requester = requester.unwrap_or(&self.node_id).clone();
-        let _namespace_plan = self.namespace_execution.begin_planning();
-        let mut write_phase = crate::service_trace::DfsPhaseTimer::new("posix-write");
+        write_requester: &NodeId,
+        write_phase: &mut crate::service_trace::DfsPhaseTimer,
+    ) -> Result<PosixWriteTarget> {
         let (path, requires_directory) = normalize_posix_path_with_trailing_directory(path)?;
         let path = if resolve_links {
             self.resolve_posix_path_distributed(
@@ -3789,12 +3798,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
         }
         write_phase.mark("parent");
-        let trace_started = Instant::now();
-        let trace_path = path.clone();
-        let content_size_bytes = staged
-            .as_ref()
-            .map_or(bytes.len() as u64, |blob| blob.size_bytes);
-        let trace_bytes = content_size_bytes;
         let mut transient_create = false;
         let current_object = if plans_from_authority {
             self.lookup_sifs_path_direct_distributed_synced(&path)?
@@ -3803,7 +3806,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         };
         if let Some(id) = operation_id
             && self.namespace_execution.inline_write.base_changed(
-                &write_requester,
+                write_requester,
                 id,
                 &path,
                 current_object.as_ref(),
@@ -3867,7 +3870,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             Some(object) if object.kind == DfsObjectKind::Tombstone => {
                 let mut object =
-                    recreated_posix_metadata_object(&write_requester, &path, DfsObjectKind::File);
+                    recreated_posix_metadata_object(write_requester, &path, DfsObjectKind::File);
                 let attrs = create_attrs.unwrap_or_else(DfsPosixCreateAttrs::file_default);
                 let attrs = match opened_parent {
                     Some(parent) => inherit_posix_create_attrs(attrs, false, parent.mode, parent.gid),
@@ -3876,7 +3879,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 apply_posix_create_attrs(&mut object, attrs);
                 if let Some(operation_id) = operation_id {
                     object.object_id =
-                        stable_create_object_id(&write_requester, &path, operation_id);
+                        stable_create_object_id(write_requester, &path, operation_id);
                 }
                 self.add_transient_object_metadata(object.clone())?;
                 transient_create = true;
@@ -3888,7 +3891,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             None => {
                 let mut object =
-                    new_posix_metadata_object(&write_requester, &path, DfsObjectKind::File);
+                    new_posix_metadata_object(write_requester, &path, DfsObjectKind::File);
                 let attrs = create_attrs.unwrap_or_else(DfsPosixCreateAttrs::file_default);
                 let attrs = match opened_parent {
                     Some(parent) => inherit_posix_create_attrs(attrs, false, parent.mode, parent.gid),
@@ -3897,7 +3900,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 apply_posix_create_attrs(&mut object, attrs);
                 if let Some(operation_id) = operation_id {
                     object.object_id =
-                        stable_create_object_id(&write_requester, &path, operation_id);
+                        stable_create_object_id(write_requester, &path, operation_id);
                 }
                 self.add_transient_object_metadata(object.clone())?;
                 transient_create = true;
@@ -3914,7 +3917,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let target_version = operation_id
             .map(|operation_id| {
-                stable_write_target_version(&write_requester, &object.object_id, operation_id)
+                stable_write_target_version(write_requester, &object.object_id, operation_id)
             })
             .unwrap_or_else(|| next_version(&object.version));
         if let Some((expected_object_id, expected_version)) = expected_existing {
@@ -3946,7 +3949,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         write_phase.mark("object");
         let candidates = match self.posix_replica_candidates_for_write_creation(
             &object,
-            &options,
+            options,
             false,
             creation,
             creation.is_fresh_namespace().then_some(&target_version),
@@ -3960,6 +3963,82 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
         };
         write_phase.mark("candidates");
+        Ok(PosixWriteTarget {
+            path,
+            object,
+            target_version,
+            candidates,
+            creation,
+            transient_create,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn posix_write_file_bytes_once_commit(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        options: DfsWriteOptions,
+        check_parent: bool,
+        touch_parent_on_create: bool,
+        replay_response_journal: bool,
+        create_attrs: Option<DfsPosixCreateAttrs>,
+        exclusive_create: bool,
+        follow_final_for_exclusive_create: bool,
+        expected_existing: Option<(&DfsObjectId, &DfsVersion)>,
+        resolve_links: bool,
+        operation_id: Option<&str>,
+        opened_parent: Option<&DfsObjectMetadata>,
+        publication: crate::DfsWritePublication,
+        mut owner: Option<OwnerWrite<'_>>,
+        staged: Option<crate::ContentStoreQuarantinedBlob>,
+    ) -> Result<DfsStat> {
+        let requester = owner.as_ref().map(|owner| owner.requester);
+        let write_requester = requester.unwrap_or(&self.node_id).clone();
+        let _namespace_plan = self.namespace_execution.begin_planning();
+        let mut write_phase = crate::service_trace::DfsPhaseTimer::new("posix-write");
+        let trace_started = Instant::now();
+        let placement = if matches!(
+            self.namespace_execution.inline_write,
+            crate::inline_preparation::InlineWrite::Candidate(_)
+        ) && self.reads.transient_remote_read_pruned_locations.is_empty()
+        {
+            self.placement_snapshot_cache.snapshot()
+        } else {
+            None
+        };
+        let PosixWriteTarget {
+            path,
+            object,
+            target_version,
+            candidates,
+            creation,
+            transient_create,
+        } = match owner.as_mut().and_then(|owner| owner.verified.take()) {
+            Some(verified) => {
+                write_phase.mark("reuse");
+                verified
+            }
+            None => self.plan_posix_write_target(
+                path,
+                &options,
+                check_parent,
+                create_attrs,
+                exclusive_create,
+                follow_final_for_exclusive_create,
+                expected_existing,
+                resolve_links,
+                operation_id,
+                opened_parent,
+                &write_requester,
+                &mut write_phase,
+            )?,
+        };
+        let trace_path = path.clone();
+        let content_size_bytes = staged
+            .as_ref()
+            .map_or(bytes.len() as u64, |blob| blob.size_bytes);
+        let trace_bytes = content_size_bytes;
         let committed_locations = candidates.clone();
         #[cfg(any(test, feature = "test-support"))]
         let mut observed_content_shard = None;
@@ -4003,7 +4082,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Ok(None)
         } else {
             let owner_copy = requester.is_some() && candidates.contains(&self.node_id);
-            let binding = if owner_copy
+            let binding = if let Some(owner) = owner.as_ref()
+                && owner_copy
                 && !transient_create
                 && object.kind == DfsObjectKind::File
                 && object.policy == DfsObjectPolicy::ReplicatedEventual
@@ -4016,6 +4096,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     &object,
                     &target_version,
                     bytes,
+                    || crate::inline_preparation::OverwritePlan {
+                        object: object.clone(),
+                        options: options.clone(),
+                        candidates: candidates.clone(),
+                        configuration: owner.configuration.clone(),
+                        shard: owner.shard.clone(),
+                        placement,
+                        pins: self
+                            .content_pin_node_ids
+                            .get(&object.object_id)
+                            .cloned()
+                            .unwrap_or_default(),
+                    },
                 )
             } else {
                 Ok(None)
