@@ -403,12 +403,13 @@ impl DfsMutationScheduler {
             ),
         };
         let gate_started = crate::dfs_perf_trace_enabled().then(Instant::now);
-        let _turn = shard_gate.turn.lock().await;
+        let _turn = tracing::Instrument::instrument(shard_gate.turn.lock(),
+            tracing::trace_span!(target: "sinomo.perf", "dfs.write.queue_turn", stage = "dfs.write.queue_turn")).await;
         trace_dfs_admission_gate(self, scope, "shard-turn", gate_started);
         let (shard, global) = loop {
             let gate_started = crate::dfs_perf_trace_enabled().then(Instant::now);
-            let shard = Arc::clone(&shard_gate.permit)
-                .acquire_owned()
+            let shard = tracing::Instrument::instrument(Arc::clone(&shard_gate.permit)
+                .acquire_owned(), tracing::trace_span!(target: "sinomo.perf", "dfs.write.permit", stage = "dfs.write.permit"))
                 .await
                 .map_err(|_| closed())?;
             trace_dfs_admission_gate(self, scope, "shard-semaphore", gate_started);

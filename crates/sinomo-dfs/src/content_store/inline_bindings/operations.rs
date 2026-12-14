@@ -427,11 +427,6 @@ impl LocalContentStore {
         if bytes.len() as u64 > INLINE_BLOB_SMALL_LIMIT_BYTES {
             return Ok(None);
         }
-        let owner = self.content_mutation_guard()?;
-        let Some(_) = self.inline_sentinel_unlocked()? else {
-            return Ok(None);
-        };
-        let reservation_guard = self.lock_content_reservations_for_write()?;
         let manifest = ContentManifest {
             object_id: object_id.to_owned(),
             version: version.to_owned(),
@@ -439,6 +434,15 @@ impl LocalContentStore {
             size_bytes: bytes.len() as u64,
             extents: Vec::new(),
         };
+        let encoded_manifest_bytes = encode_manifest(&manifest)?.len() as u64;
+        let owner = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.root_wait", stage = "dfs.inline.root_wait")
+            .in_scope(|| self.content_mutation_guard())?;
+        let _root = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.root_held", stage = "dfs.inline.root_held").entered();
+        let Some(_) = self.inline_sentinel_unlocked()? else {
+            return Ok(None);
+        };
+        let reservation_guard = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.reservation_wait", stage = "dfs.inline.reservation_wait")
+            .in_scope(|| self.lock_content_reservations_for_write())?;
         let existing = self.checked_inline_version(&manifest)?;
         if preserve_extents
             && existing
@@ -451,7 +455,6 @@ impl LocalContentStore {
             || system_time_nanos_since_epoch_saturating(SystemTime::now()),
             |entry| entry.published_at_unix_nanos,
         );
-        let encoded_manifest_bytes = encode_manifest(&manifest)?.len() as u64;
         // Quota admission rebuilds a coherent union under the mutation owner.
         // A durable append followed by a stats error is rebuilt, never counted
         // twice by replaying an old delta on a newly reconstructed snapshot.
@@ -512,13 +515,10 @@ impl LocalContentStore {
             }
         };
         {
-            let mut state = self
-                .inline_store
-                .owner
-                .state
-                .lock()
+            let mut state = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.state_wait", stage = "dfs.inline.state_wait")
+                .in_scope(|| self.inline_store.owner.state.lock())
                 .map_err(|_| inline_error("resident binding mutex poisoned"))?;
-
+            let _append = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.append", stage = "dfs.inline.append").entered();
             append_operation(
                 &self.inline_store.owner.root,
                 &reservation_guard.sentinel,

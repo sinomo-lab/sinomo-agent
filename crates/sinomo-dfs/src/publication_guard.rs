@@ -1872,6 +1872,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             after_authorization(digest, &payload);
         }
         phase.mark("authorize");
+        let _commit_span = tracing::trace_span!(target: "sinomo.perf", "dfs.write.commit", stage = "dfs.write.commit").entered();
         let source_witness = guard.source_witness.clone();
         let committed = self
             .metadata_backend

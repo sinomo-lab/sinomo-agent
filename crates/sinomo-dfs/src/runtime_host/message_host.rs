@@ -6261,7 +6261,11 @@ async fn handle_served_daemon_dfs_message(
         } else {
             tracing::Instrument::instrument(
                 admit_daemon_dfs_message(&scheduler, &admission_scope, preempt_maintenance),
-                admission_trace.span("initial-scheduler"),
+                if stored_content.is_some() {
+                    tracing::trace_span!(target: "sinomo.perf", "dfs.write.reentry", stage = "dfs.write.reentry")
+                } else {
+                    admission_trace.span("initial-scheduler")
+                },
             )
             .await
         };
@@ -6672,7 +6676,8 @@ async fn handle_served_daemon_dfs_message(
         let result = match result {
             DaemonDfsMessageDispatchAttempt::PrepareContent(prepared) => {
                 let (original, work, preflight) = *prepared;
-                let share = work.wait_for_turn().await;
+                let share = tracing::Instrument::instrument(work.wait_for_turn(),
+                    tracing::trace_span!(target:"sinomo.perf", "dfs.write.pre_storage", stage="dfs.write.pre_storage")).await;
                 let topology = if share.is_some() {
                     None
                 } else {

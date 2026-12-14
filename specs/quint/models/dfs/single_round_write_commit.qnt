@@ -161,6 +161,19 @@ module dfs_single_round_write_commit {
   ))
   pure def reachesW(x: State, confirmed: Nodes): bool =
     confirmed.count() >= x.w or x.mode == CommitWithoutHolder
+  /// Evidence recovered for one particular two-holder prepare. The
+  /// member's metadata acknowledgement alone contributes no content.
+  pure def memberRoundAtW(w: int, successor: bool, prepared: bool,
+                          acknowledged: bool, stored: bool): bool = {
+    val body = initial(Sound, w, primaryAndMember)
+      .with("primaryContent", prepared)
+      .with("memberContent", stored)
+      .with("memberAcknowledged", acknowledged)
+      .with("memberStated", stored)
+    prepared and acknowledged and reachesW(body,
+      if (successor) confirmedAtSuccessor(body) else confirmedAtPrimary(body))
+  }
+
   /// The receipts a commit records: one for each named holder it confirmed.
   pure def recordedBy(x: State, confirmed: Nodes): Nodes =
     if (x.mode == RecordUnconfirmedReceipt) x.holders else confirmed
