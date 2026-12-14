@@ -788,6 +788,14 @@ impl DfsPublicationExecutionOwners {
                 DfsMessageExecutionScope::ReadOnly => false,
             }
     }
+    pub(crate) fn concurrent_inline_enabled(&self) -> bool {
+        self.admission.lock().is_ok_and(|admission| {
+            admission
+                .as_ref()
+                .is_some_and(|a| a.scheduler().concurrent_inline_enabled())
+        })
+    }
+
     pub(crate) fn inline_content_topology(
         &self,
         lane: &crate::DfsMutationLaneKey,
@@ -1671,6 +1679,16 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         digest: &DfsPreparedOperationDigest,
         error: crate::DfsError,
     ) -> std::result::Result<DfsPreparedPublication, crate::DfsError> {
+        // The served request or recovery pass still owns this exact
+        // exchange. It has not attempted the commit yet.
+        if self
+            .namespace_execution
+            .inline_write
+            .exchange()
+            .is_some_and(|e| e.waiting())
+        {
+            return Err(error);
+        }
         // The kernel's typed predicate rejections are deterministic for the
         // body; overlapping prepares are recovered before a new one is made.
         if matches!(
@@ -2121,6 +2139,21 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 .ok_or_else(|| crate::DfsError::Metadata {
                     message: "publication prepare frame is unavailable".into(),
                 })?;
+            // Only yield the caller's own plain overwrite. Recovery of a
+            // different intent reached during this request cannot take its
+            // continuation, even if both use this shard and write set.
+            if let crate::inline_preparation::InlineWrite::Exchanging(stored) =
+                &self.namespace_execution.inline_write
+                && (!stored.matches_prepare(&record)
+                    || payload.expected_journal_sequence.is_some()
+                    || payload.transaction.objects.len() != 1
+                    || payload.transaction.file_version_pins.is_some()
+                    || !payload.transaction.extension_expectations.is_empty()
+                    || self.source_adoption.offer().is_some()
+                    || self.source_adoption.witness().is_some())
+            {
+                self.namespace_execution.inline_write = Default::default();
+            }
             let authorization = self.authorize_metadata_shard_operation(
                 &shard,
                 &requirement,

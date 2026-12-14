@@ -161,6 +161,35 @@ pub enum DfsMetadataAuthorityFanoutEvent {
 /// One fan-out channel item: a call completion, or `None` to wake the owner.
 pub(crate) type DfsMetadataAuthorityFanoutSignal = Option<DfsMetadataAuthorityFanoutEvent>;
 
+/// The direct transport also supports an async consumer after the lane
+/// returns to the scheduler. One fanout has exactly one consumer. Install
+/// its notification before checking the queue, so an early send is never lost.
+#[derive(Clone)]
+pub(crate) struct AuthorityEventSender {
+    queue: Sender<DfsMetadataAuthorityFanoutSignal>,
+    waiter: std::sync::Arc<std::sync::OnceLock<tokio::sync::Notify>>,
+}
+
+impl AuthorityEventSender {
+    pub(crate) fn new(queue: Sender<DfsMetadataAuthorityFanoutSignal>) -> Self {
+        Self {
+            queue,
+            waiter: Default::default(),
+        }
+    }
+
+    pub(crate) fn send(
+        &self,
+        event: DfsMetadataAuthorityFanoutSignal,
+    ) -> Result<(), std::sync::mpsc::SendError<DfsMetadataAuthorityFanoutSignal>> {
+        self.queue.send(event)?;
+        if let Some(waiter) = self.waiter.get() {
+            waiter.notify_one();
+        }
+        Ok(())
+    }
+}
+
 /// Transport-owned workers behind one [`DfsMetadataAuthorityFanout`].
 pub(crate) trait DfsMetadataAuthorityFanoutWorkers: Send {
     /// Start one routed call bounded by `deadline` that reports exactly one
@@ -169,7 +198,7 @@ pub(crate) trait DfsMetadataAuthorityFanoutWorkers: Send {
         &mut self,
         message: DfsRoutedMessage,
         deadline: Option<Instant>,
-        events: &Sender<DfsMetadataAuthorityFanoutSignal>,
+        events: &AuthorityEventSender,
     ) -> Result<(), DfsRoutedMessage>;
 
     /// Stop every call still in flight.
@@ -186,7 +215,7 @@ pub struct DfsMetadataAuthorityFanout {
     deadline: Option<Instant>,
     direct_calls: BTreeMap<NodeId, ObjectRpcBodyProgress>,
     in_flight: usize,
-    events_tx: Sender<DfsMetadataAuthorityFanoutSignal>,
+    events_tx: AuthorityEventSender,
     events: Receiver<DfsMetadataAuthorityFanoutSignal>,
     workers: Box<dyn DfsMetadataAuthorityFanoutWorkers>,
 }
@@ -197,7 +226,7 @@ impl DfsMetadataAuthorityFanout {
     pub(crate) fn new(
         deadline: Option<Instant>,
         direct_calls: BTreeMap<NodeId, ObjectRpcBodyProgress>,
-        events_tx: Sender<DfsMetadataAuthorityFanoutSignal>,
+        events_tx: AuthorityEventSender,
         events: Receiver<DfsMetadataAuthorityFanoutSignal>,
         workers: Box<dyn DfsMetadataAuthorityFanoutWorkers>,
     ) -> Self {
@@ -250,6 +279,21 @@ impl DfsMetadataAuthorityFanout {
             .start_routed(message, self.deadline, &self.events_tx)?;
         self.in_flight += 1;
         Ok(())
+    }
+
+    pub(crate) async fn next_event_async(&mut self) -> Option<DfsMetadataAuthorityFanoutEvent> {
+        let notify = self.events_tx.waiter.get_or_init(tokio::sync::Notify::new);
+        while self.in_flight != 0 {
+            match self.events.try_recv() {
+                Ok(Some(event)) => {
+                    self.in_flight -= 1;
+                    return Some(event);
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => notify.notified().await,
+            }
+        }
+        None
     }
 
     /// Wait for the next completion. Returns `None` at `until`, when no call

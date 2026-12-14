@@ -40,6 +40,7 @@ pub(crate) struct Claim {
     requester: NodeId,
     id: String,
     path: String,
+    concurrent: bool,
     // A predecessor only advises when the content disk is likely free.
     // Its result, proof and authorization never pass to this request.
     predecessor: Option<watch::Receiver<Progress>>,
@@ -54,6 +55,18 @@ pub(crate) struct Claim {
 pub(crate) struct Preparations(Mutex<Vec<Weak<Claim>>>);
 
 impl crate::DfsMutationScheduler {
+    pub(crate) fn concurrent_inline_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.concurrent_inline
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     /// Called under mutation admission. Conflicting operations and status
     /// queries wait outside admission until the claim is dropped. Independent
     /// requests can plan immediately, then wait only for the peer send.
@@ -122,13 +135,20 @@ impl crate::DfsMutationScheduler {
         {
             return Ok(InlineWrite::Off);
         }
-        if count >= MAX_PREPARATIONS_PER_SHARD {
+        let concurrent = self.concurrent_inline_enabled();
+        let limit = if concurrent {
+            2
+        } else {
+            MAX_PREPARATIONS_PER_SHARD
+        };
+        if count >= limit {
             return Err(oldest.expect("a full shard has a first preparation"));
         }
         // Keep an uncontended write on the direct path. A preceding sync
         // counts as contention even if nobody else is waiting for the lane.
         // Once several writes are lined up, include the tail of that burst.
-        if count < 2
+        if !concurrent
+            && count < 2
             && !predecessor
                 .as_ref()
                 .is_some_and(|prior| matches!(*prior.borrow(), Progress::Storing))
@@ -142,6 +162,7 @@ impl crate::DfsMutationScheduler {
             requester: ns.requesting_node_id.clone(),
             id: ns.request_id.clone(),
             path: path.clone(),
+            concurrent,
             predecessor,
             progress: watch::channel(Progress::Planned).0,
             ready: Default::default(),
@@ -162,6 +183,10 @@ pub(crate) enum InlineWrite {
     Store(Box<ContentWork>),
     Stored(Box<StoredContent>),
     Publishing(Arc<Claim>),
+    // Retain the verified binding and claim through the exchange and
+    // readmission. The durable record remains the only source of effects.
+    Exchanging(Box<StoredContent>),
+    Recovering(crate::service_replica::InlineExchange),
 }
 
 #[derive(Clone, Debug)]
@@ -221,6 +246,7 @@ pub(crate) struct ContentWork {
 
 #[derive(Debug)]
 pub(crate) struct StoredContent {
+    pub(crate) exchange: crate::service_replica::InlineExchange,
     claim: Arc<Claim>,
     base: DfsVersion,
     object: DfsObjectId,
@@ -230,6 +256,38 @@ pub(crate) struct StoredContent {
 
 #[derive(Debug)]
 pub(crate) struct PreparedBinding(ContentManifest);
+
+impl StoredContent {
+    pub(crate) fn matches_prepare(&self, record: &crate::DfsPreparedOperationRecord) -> bool {
+        let Ok(Some(ready)) = &self.result else {
+            return false;
+        };
+        let Some(completion) = &record.completed_request_completion else {
+            return false;
+        };
+        let plan = &ready.plan;
+        if record.shard_id != self.claim.lane.shard_id
+            || record.file_system_id != plan.object.file_system_id
+            || record.owner_epoch != plan.shard.epoch
+            || completion.command_digest != ready.request.command_digest
+            || completion.request_key() != (self.claim.requester.clone(), self.claim.id.clone())
+            || !crate::posix::owner_write::proves_completion(&record.payload, completion)
+            || !record.prepared_intent.as_ref().is_some_and(|i| {
+                i.object_id == self.object
+                    && i.base_version.as_ref() == Some(&self.base)
+                    && i.target_version == self.target
+                    && i.content_hash.as_ref() == Some(&ready.binding.manifest().content_hash)
+            })
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn concurrent(&self) -> bool {
+        self.claim.concurrent
+    }
+}
 
 impl PreparedBinding {
     pub(crate) fn manifest(&self) -> &ContentManifest {
@@ -242,6 +300,9 @@ impl Claim {
     /// held here. A cancelled or failed predecessor closes its sender, so
     /// the next operation can proceed even if no peer round took place.
     async fn wait_for_turn(&self) -> Option<SharedTopology> {
+        if self.concurrent {
+            return None;
+        }
         let mut prior = self.predecessor.clone()?;
         let stage = prior
             .wait_for(|stage| matches!(stage, Progress::AwaitingPeers(_)))
@@ -272,6 +333,7 @@ impl ContentWork {
         result: crate::content_store::Result<Option<Arc<ReadyOverwrite>>>,
     ) -> Box<StoredContent> {
         Box::new(StoredContent {
+            exchange: Default::default(),
             claim: self.claim,
             base: self.base,
             object: self.object,
@@ -316,6 +378,7 @@ impl ContentWork {
             Some(ready)
         });
         Box::new(StoredContent {
+            exchange: Default::default(),
             claim: self.claim,
             base: self.base,
             object: self.object,
@@ -326,6 +389,14 @@ impl ContentWork {
 }
 
 impl InlineWrite {
+    pub(crate) fn exchange(&mut self) -> Option<&mut crate::service_replica::InlineExchange> {
+        match self {
+            Self::Exchanging(stored) => Some(&mut stored.exchange),
+            Self::Recovering(exchange) => Some(exchange),
+            _ => None,
+        }
+    }
+
     /// Only the immediate successor can use this opportunity. Never wait
     /// for it: failure, cancellation, or a slow sync leaves the normal path.
     pub(crate) fn ready_successor(
@@ -378,29 +449,17 @@ impl InlineWrite {
         let Self::Stored(stored) = self else {
             return false;
         };
-        let Ok(Some(ready)) = &stored.result else {
-            return false;
-        };
-        let Some(completion) = &record.completed_request_completion else {
-            return false;
-        };
-        let plan = &ready.plan;
-        if record.shard_id != stored.claim.lane.shard_id
-            || record.file_system_id != plan.object.file_system_id
-            || record.owner_epoch != plan.shard.epoch
-            || completion.command_digest != ready.request.command_digest
-            || completion.request_key() != (stored.claim.requester.clone(), stored.claim.id.clone())
-            || !crate::posix::owner_write::proves_completion(&record.payload, completion)
-            || !record.prepared_intent.as_ref().is_some_and(|i| {
-                i.object_id == stored.object
-                    && i.base_version.as_ref() == Some(&stored.base)
-                    && i.target_version == stored.target
-                    && i.content_hash.as_ref() == Some(&ready.binding.manifest().content_hash)
-            })
-        {
+        if !stored.matches_prepare(record) {
             return false;
         }
-        *self = Self::Publishing(Arc::clone(&stored.claim));
+        if stored.claim.concurrent {
+            let Self::Stored(stored) = std::mem::take(self) else {
+                unreachable!()
+            };
+            *self = Self::Exchanging(stored);
+        } else {
+            *self = Self::Publishing(Arc::clone(&stored.claim));
+        }
         true
     }
 
@@ -501,16 +560,27 @@ impl InlineWrite {
                     && s.target == *target =>
             {
                 // Process I/O failures at the ordinary owner boundary as well.
-                *self = Self::Publishing(s.claim);
-                let Some(ready) = s.result? else {
-                    return Ok(None);
+                let ready = match &s.result {
+                    Ok(Some(ready)) => ready,
+                    _ => {
+                        *self = Self::Publishing(s.claim);
+                        return s.result.map(|_| None);
+                    }
                 };
                 let binding = &ready.binding;
-                if binding.0.size_bytes == bytes.len() as u64
+                let manifest = if binding.0.size_bytes == bytes.len() as u64
                     && binding.0.content_hash == crate::content_hash(bytes)
                 {
-                    return store.verify_prepared_inline_binding(binding);
-                }
+                    store.verify_prepared_inline_binding(binding)?
+                } else {
+                    None
+                };
+                *self = if manifest.is_some() && s.claim.concurrent {
+                    Self::Exchanging(s)
+                } else {
+                    Self::Publishing(s.claim)
+                };
+                return Ok(manifest);
             }
             _ => {}
         }

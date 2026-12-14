@@ -156,6 +156,10 @@ pub(crate) struct DfsMutationScheduler {
     answers: Arc<DfsAnswerGate>,
     shard_gates: Mutex<BTreeMap<DfsMutationLaneKey, Arc<ShardGate>>>,
     shard_gate_limit: usize,
+    // The experimental continuation stays opt-in per native fixture until
+    // crash, takeover and performance qualification are complete.
+    #[cfg(test)]
+    pub(crate) concurrent_inline: std::sync::atomic::AtomicBool,
     pub(crate) preparations: crate::inline_preparation::Preparations,
     maintenance_interest_count: AtomicUsize,
     foreground_generation: Arc<crate::service_state::DfsCancellationGeneration>,
@@ -212,6 +216,8 @@ impl DfsMutationScheduler {
             answers: Arc::default(),
             shard_gates: Mutex::new(BTreeMap::new()),
             shard_gate_limit,
+            #[cfg(test)]
+            concurrent_inline: Default::default(),
             preparations: Default::default(),
             maintenance_interest_count: AtomicUsize::new(0),
             foreground_generation: Arc::default(),

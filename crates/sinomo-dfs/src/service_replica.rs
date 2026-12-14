@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::*;
+mod inline_exchange;
+pub(crate) use inline_exchange::InlineExchange;
 
 /// A replica whose direct prepare has not answered by this point gets an empty
 /// confirmation over the routed path, and again after each further interval.
@@ -528,6 +530,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let acknowledged_node_ids = self.fresh_metadata_shard_authority_acknowledgements(
             shard,
             &required_node_ids,
+            requirement,
             operation,
             prepared_batch,
             hedge_after,
@@ -738,6 +741,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         shard: &DfsMetadataShardConfig,
         required_node_ids: &BTreeSet<NodeId>,
+        requirement: &DfsMetadataCommitRequirement,
         operation: &DfsMetadataAuthorityOperation,
         prepared_batch: &DfsMetadataJournalBatch,
         hedge_after: Duration,
@@ -772,6 +776,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             operation,
             prepared_batch,
             targets.clone(),
+            requirement,
             deadline,
             hedge_after,
             &mut rejected_node_ids,
@@ -867,6 +872,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             operation,
             prepared_batch,
             targets,
+            requirement,
             deadline,
             hedge_after,
             &mut rejected_again,
@@ -1111,6 +1117,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         operation: &DfsMetadataAuthorityOperation,
         prepared_batch: &DfsMetadataJournalBatch,
         targets: BTreeSet<NodeId>,
+        requirement: &DfsMetadataCommitRequirement,
         operation_deadline: Option<Instant>,
         hedge_after: Duration,
         rejected_node_ids: &mut BTreeSet<NodeId>,
@@ -1168,6 +1175,38 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // cannot authorize publication.
             return Ok(acknowledged_node_ids);
         };
+        if let Some(answers) = self
+            .namespace_execution
+            .inline_write
+            .exchange()
+            .and_then(InlineExchange::take_answers)
+            && let Some(round) = holders.as_deref_mut()
+            && let Some(prefix) = answers.validate(shard, operation, requirement, &targets, round)
+            && (prefix == &prepared_prefix
+                || (prefix.journal_sequence < prepared_prefix.journal_sequence
+                    && self
+                        .metadata_backend
+                        .as_ref()
+                        .expect("verified backend")
+                        .historical_metadata_prefix_proof(
+                            &prepared_batch.shard_id,
+                            prefix.journal_sequence,
+                        )?
+                        .as_ref()
+                        == Some(prefix)))
+            && answers.confirm_outside(self, round)
+        {
+            answers.record(&self.node_id, &prepared_batch.shard_id, round);
+            self.record_metadata_authority_replication_cursors(
+                &prepared_batch.shard_id,
+                &targets
+                    .iter()
+                    .map(|t| (t.clone(), prefix.journal_sequence))
+                    .collect::<Vec<_>>(),
+            );
+            acknowledged_node_ids.extend(targets);
+            return Ok(acknowledged_node_ids);
+        }
         let result = (|| {
             let mut targets_by_replicated_through_sequence = BTreeMap::<u64, Vec<NodeId>>::new();
             for target_node_id in targets {
@@ -1331,6 +1370,51 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 // The direct route is an accelerator. Without it every target
                 // receives its prepare over the ordinary routed path below.
                 .unwrap_or(None);
+            if matches!(
+                self.namespace_execution.inline_write.exchange(),
+                Some(InlineExchange::Ready)
+            ) && matches!(
+                requirement,
+                DfsMetadataCommitRequirement::WriteSet {
+                    intent_w: 1 | 2,
+                    ..
+                }
+            ) && let Some(round) = holders.as_deref_mut()
+                && lagging_node_ids.is_empty()
+                && fanout.as_ref().is_some_and(|f| {
+                    f.in_flight() > 0
+                        && authority_groups
+                            .iter()
+                            .flat_map(|g| &g.target_node_ids)
+                            .all(|t| f.has_direct_call(t))
+                })
+                && let Some(outside) = if round.outside.is_empty() {
+                    Some(None)
+                } else {
+                    self.start_outside_holder(round, fanout.as_mut().unwrap())?
+                        .map(Some)
+                }
+                && let Some(exchange) = self.namespace_execution.inline_write.exchange()
+            {
+                exchange.capture(
+                    requirement,
+                    authority_groups,
+                    fanout.take().unwrap(),
+                    outside,
+                );
+                let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
+                    operation;
+                return Err(DfsError::MetadataCommitOutcomeUnknown {
+                    file_system_id: shard.file_system_id.clone(),
+                    shard_id: shard.shard_id.clone(),
+                    epoch: shard.epoch,
+                    operation_id: operation_id.clone(),
+                    cause: crate::DfsCommitOutcomeUnknownCause::Interrupted {
+                        detail: "inline authority exchange pending".into(),
+                    },
+                    current_primary_node_id: None,
+                });
+            }
             // Hedges and routed re-sends back off to the network's own
             // liveness interval; neither ends a call.
             let mut hedge_interval = hedge_after;

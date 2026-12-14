@@ -4040,6 +4040,13 @@ pub(super) enum DaemonDfsMessageDispatchAttempt {
             Option<DaemonDfsMetadataAuthorityPreflight>,
         )>,
     ),
+    ExchangeInline(
+        Box<(
+            DfsMessageCommand,
+            Box<StoredContent>,
+            Option<DaemonDfsMetadataAuthorityPreflight>,
+        )>,
+    ),
     PrepareContent(
         Box<(
             DfsMessageCommand,
@@ -4516,7 +4523,9 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
                 .map(|write_set| (command.clone(), write_set))
         })
         .flatten();
-    let original = matches!(inline, InlineWrite::Candidate(_)).then(|| command.clone());
+    let original = (matches!(inline, InlineWrite::Candidate(_))
+        || matches!(&inline, InlineWrite::Stored(s) if s.concurrent()))
+    .then(|| command.clone());
     let execution = crate::runtime_message::execute_runtime_message_command_with_verified_fetch(
         &service_lane_handle,
         peer_node_ids,
@@ -4679,6 +4688,25 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
         Ok(None) => None,
         Err(error) => Some(error),
     };
+    if matches!(&inline, InlineWrite::Exchanging(work) if work.exchange.waiting()) {
+        let InlineWrite::Exchanging(work) = inline else {
+            unreachable!()
+        };
+        if let Some(error) = deferred_work_error
+            .or(resident_backend_release_error)
+            .or(exact_projection_release_error)
+        {
+            return Err(error);
+        }
+        served
+            .expect("served inline exchange")
+            .mark_durable_prepare();
+        return Ok(DaemonDfsMessageDispatchAttempt::ExchangeInline(Box::new((
+            original.expect("inline exchange retains its command"),
+            work,
+            metadata_authority_preflight,
+        ))));
+    }
     if let InlineWrite::Store(work) = inline {
         if let Some(error) = deferred_work_error
             .or(resident_backend_release_error)
@@ -6738,6 +6766,17 @@ async fn handle_served_daemon_dfs_message(
                 stored_content = Some(content);
                 continue;
             }
+            DaemonDfsMessageDispatchAttempt::ExchangeInline(exchange) => {
+                let (original, mut work, preflight) = *exchange;
+                // The served future retains the data owner and request drive.
+                // Dropping this future cancels the transport fanout. Its
+                // durable preparation remains discoverable by recovery.
+                work.exchange.wait(served).await;
+                command = original;
+                stored_content = Some(work);
+                metadata_authority_preflight = preflight;
+                continue;
+            }
             DaemonDfsMessageDispatchAttempt::WaitForContent(waiting) => {
                 let (original, blob, mut released) = *waiting;
                 // Both a conflict and an overflow waiter need a released
@@ -7299,6 +7338,7 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
     }
     let result = match attempt {
         DaemonDfsMessageDispatchAttempt::PrepareContent(_)
+        | DaemonDfsMessageDispatchAttempt::ExchangeInline(_)
         | DaemonDfsMessageDispatchAttempt::WaitForContent(_)
         | DaemonDfsMessageDispatchAttempt::PrepareInlineWrite(_) => {
             unreachable!("only served inline writes may defer genesis preparation")

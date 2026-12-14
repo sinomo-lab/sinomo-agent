@@ -31,11 +31,10 @@ use crate::{
     DfsDirectReadClientResponse, DfsDirectReadRequest, DfsError, DfsMessageCommand,
     DfsMessageProcessReport, DfsMessageProcessResult, DfsMessageResponse, DfsMessageTransport,
     DfsMessageTransportFuture, DfsMetadataAuthorityFanout, DfsMetadataAuthorityFanoutEvent,
-    DfsMetadataAuthorityFanoutSignal, DfsMetadataAuthorityFanoutWorkers,
-    DfsMetadataJournalBatchCommand, DfsMetadataJournalBatchDirectGroup,
-    DfsMetadataJournalBatchResponse, DfsNetworkMessage, DfsOutboundAttachment, DfsReadResponse,
-    DfsRoutedCall, DfsRoutedMessage, DfsRoutedSend, DfsRoutedSendOutcome, DfsTransportIdentity,
-    NetworkedDfsService, NetworkedDfsServiceEvent,
+    DfsMetadataAuthorityFanoutWorkers, DfsMetadataJournalBatchCommand,
+    DfsMetadataJournalBatchDirectGroup, DfsMetadataJournalBatchResponse, DfsNetworkMessage,
+    DfsOutboundAttachment, DfsReadResponse, DfsRoutedCall, DfsRoutedMessage, DfsRoutedSend,
+    DfsRoutedSendOutcome, DfsTransportIdentity, NetworkedDfsService, NetworkedDfsServiceEvent,
     decode_dfs_message_rpc_response, decode_dfs_metadata_journal_batch_rpc_response,
     dfs_direct_read_request_from_read_request, dfs_direct_read_response_from_rpc_result,
     dfs_direct_read_rpc_call, dfs_message_is_read_only_request, dfs_message_rpc_call,
@@ -4990,14 +4989,14 @@ enum DfsNodeMetadataAuthorityFanoutMode {
 /// Reports exactly one fan-out event per started call, including a call whose
 /// worker ends without producing a result.
 struct DfsMetadataAuthorityFanoutCompletion {
-    events: Option<std::sync::mpsc::Sender<DfsMetadataAuthorityFanoutSignal>>,
+    events: Option<crate::message_transport::AuthorityEventSender>,
     target_node_id: NodeId,
     routed: bool,
 }
 
 impl DfsMetadataAuthorityFanoutCompletion {
     fn new(
-        events: &std::sync::mpsc::Sender<DfsMetadataAuthorityFanoutSignal>,
+        events: &crate::message_transport::AuthorityEventSender,
         target_node_id: NodeId,
         routed: bool,
     ) -> Self {
@@ -5076,7 +5075,7 @@ impl DfsNodeMetadataAuthorityFanoutWorkers {
         &mut self,
         mut prepared: DfsPreparedMetadataJournalBatchRpc,
         deadline: Option<Instant>,
-        events: &std::sync::mpsc::Sender<DfsMetadataAuthorityFanoutSignal>,
+        events: &crate::message_transport::AuthorityEventSender,
     ) -> bool {
         let target_node_id = prepared.target_node_id.clone();
         match &mut self.mode {
@@ -5180,7 +5179,7 @@ impl DfsMetadataAuthorityFanoutWorkers for DfsNodeMetadataAuthorityFanoutWorkers
         &mut self,
         message: DfsRoutedMessage,
         deadline: Option<Instant>,
-        events: &std::sync::mpsc::Sender<DfsMetadataAuthorityFanoutSignal>,
+        events: &crate::message_transport::AuthorityEventSender,
     ) -> Result<(), DfsRoutedMessage> {
         let target_node_id = message.target_node_id.clone();
         let operation = format!("send DFS message to {target_node_id}");
@@ -5812,6 +5811,7 @@ impl DfsNodeTransport {
             .collect::<Vec<_>>();
         let prepared = self.prepare_metadata_journal_batch_rpcs(&groups, deadline)?;
         let (events_tx, events) = std::sync::mpsc::channel();
+        let events_tx = crate::message_transport::AuthorityEventSender::new(events_tx);
         let mut workers = DfsNodeMetadataAuthorityFanoutWorkers {
             connect_timeout: self.connect_timeout,
             mode,
