@@ -406,6 +406,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let key = self.remote_reservation_key(phase_id);
         let view: DfsReservationView = match self.take_source_adoption_answer(&key) {
             Some(Ok(Response::ReservationView(view))) => view,
+            Some(Ok(Response::ReservationStepRefused)) => {
+                return Err(reservation_error(
+                    "the source refused a step that is no claim given back",
+                ));
+            }
             Some(Ok(_)) => {
                 return Err(reservation_error(
                     "reservation call returned another response kind",
@@ -499,12 +504,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 // nothing.
                 self.finish_reserved_adoption(moved, old_path, job, Some(&reservation.transfer_id))
             }
+            // Only the job's own bodies give a family back, on its own
+            // shard: a remote source takes no such step.
             State::Released {
                 outcome: Outcome::Cancelled,
-            } => Err(DfsPosixError::Conflict {
+            } if matches!(site, Site::Local(_)) => Err(DfsPosixError::Conflict {
                 path: old_path.to_owned(),
                 reason: "the move gave its source family back".into(),
             }),
+            State::Released {
+                outcome: Outcome::Cancelled,
+            } => Err(reservation_error(
+                "a remote reservation was given back, which no coordinator does",
+            )),
             State::Claimed { target } => {
                 match self.inspect_claimed_adoption(&reservation, target, moved)? {
                     crate::source_adoption::DfsSourceAdoptionOutcome::Committed {
@@ -711,7 +723,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         match site {
             Site::Local(source) => {
                 let source = source.clone();
-                self.step_source_family_reservation(&source, &next.phase_id, next)?;
+                self.step_source_family_reservation(&source, &next.phase_id, next)?
+                    .ok_or_else(|| {
+                        reservation_error("the reservation takes no such claim given back")
+                    })?;
                 Ok(())
             }
             Site::Remote(source) => Err(self.call_remote_reservation(

@@ -1,6 +1,6 @@
 use super::*;
+use crate::DfsPreparedOperationStatus;
 use crate::inline_preparation::{AFTER_GROUP_SYNC, AFTER_INLINE_FANOUT};
-use crate::{DfsMetadataBackend as _, DfsPreparedOperationStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
@@ -287,7 +287,7 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 let view = service
                     .capture_source_family_reservation(&shard, &capture)
                     .unwrap();
-                view.reservation().unwrap().unwrap().clone()
+                view.row.expect("B has a bound source reservation")
             },
         )
         .unwrap()
@@ -406,10 +406,18 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
         } else {
             assert!(before.is_none(), "ineligible B acquired a durable prepare");
         }
-        if let Some(mut row) = reservation {
-            row.state = crate::DfsSourceFamilyReservationState::Released {
+        if let Some(row) = reservation {
+            // The local coordinator cancels and settles its reservation in
+            // one publication. A remote step can only give back a claim.
+            let mut cancelled = row.source_family_reservation().unwrap().clone();
+            assert_eq!(
+                cancelled.state,
+                crate::DfsSourceFamilyReservationState::Bound
+            );
+            cancelled.state = crate::DfsSourceFamilyReservationState::Released {
                 outcome: crate::DfsSourceFamilyReservationOutcome::Cancelled,
             };
+            let released = row.with_source_family_reservation(cancelled);
             crate::runtime_host::with_daemon_dfs_exact_shard_service(
                 data,
                 &runtime,
@@ -417,10 +425,20 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 "release-b",
                 |service| {
                     service
-                        .step_source_family_reservation(&shard, &row.phase_id, &row)
-                        .unwrap();
-                    service
-                        .settle_source_family_reservation(&shard, &row.phase_id)
+                        .publish_metadata_effects_on_shard(
+                            crate::DfsPreparedOperationScope {
+                                file_system_id: shard.file_system_id.clone(),
+                                shard_id: crate::DfsMetadataShardId::new(&shard.shard_id),
+                                owner_epoch: shard.epoch,
+                                operation_id: "cancel-move-b".into(),
+                            },
+                            Vec::new(),
+                            Vec::new(),
+                            vec![
+                                released.source_family_reservation_settlement().unwrap(),
+                                crate::DfsPreparedMetadataEffect::PutNamespaceJob { job: released },
+                            ],
+                        )
                         .unwrap();
                 },
             )

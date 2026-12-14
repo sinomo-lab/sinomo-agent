@@ -182,7 +182,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 message: "closed write intent cannot be aborted".into(),
             });
         }
-        if let Some(committed) = self.resolve_prepared_write_before_abort(&original)? {
+        if let Some(committed) =
+            self.resolve_prepared_write_before_abort(&original.object_id, intent_id)?
+        {
             return Ok(committed);
         }
         let content_hash = self
@@ -222,14 +224,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// unknown outcome. `None` when the write has no prepared change.
     fn resolve_prepared_write_before_abort(
         &mut self,
-        original: &DistributedWriteIntent,
+        object_id: &DfsObjectId,
+        intent_id: &str,
     ) -> Result<Option<DistributedWriteIntent>, DfsError> {
         let Some(record) = self
             .metadata_backend
             .as_ref()
-            .map(|backend| {
-                backend.prepared_operation_record(&format!("write:{}", original.intent_id))
-            })
+            .map(|backend| backend.prepared_operation_record(&format!("write:{intent_id}")))
             .transpose()?
             .flatten()
             .filter(|record| record.status == DfsPreparedOperationStatus::Prepared)
@@ -242,7 +243,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .metadata_backend
             .as_ref()
             .expect("prepared record came from this backend")
-            .get_intent(&original.object_id, &original.intent_id)?
+            .get_intent(object_id, intent_id)?
             .filter(|row| row.status == DfsWriteIntentStatus::Committed)
             .map(|row| crate::intent::distributed_intent_from_record(&row));
         match committed {
@@ -567,9 +568,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         // Reuse normal per-intent hydration on the actual admitted owner.
         // It restores only real durable bodies, receipts and content sources,
-        // adopts the write at this node's epoch, and can recover its final
-        // prepare: the row as it then stands decides the abort.
+        // and adopts the write at this node's epoch.
         self.restore_pending_write_for_intent_if_missing(intent_id, object_id)?;
+        // The write's final prepare decides before its row does. Adoption
+        // recovers it only when it raises the write to this node's epoch; a
+        // write this node already holds at its epoch can have a final prepare
+        // that this node made from a live copy and has not committed. The
+        // abort commits it, and that commit answers the abort.
+        if let Some(committed) = self.resolve_prepared_write_before_abort(object_id, intent_id)? {
+            return Ok(committed);
+        }
+        // The row as it now stands decides the abort.
         let record = self
             .metadata_backend
             .as_ref()
