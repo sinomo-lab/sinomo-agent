@@ -4262,7 +4262,6 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
         peer_snapshot,
         &command,
         metadata_authority_preflight.as_ref(),
-        completed_phase.as_ref(),
         try_inline_genesis,
     ) {
         Ok(true) => {}
@@ -4566,7 +4565,6 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     }
     if let Some((command, phase)) = remote_namespace_phase {
         if let Some(error) = resident_backend_release_error {
-            phase.cancel_before_dispatch()?;
             return Err(error);
         }
         return Ok(DaemonDfsMessageDispatchAttempt::RemoteNamespacePhase(
@@ -5134,7 +5132,6 @@ fn check_daemon_dfs_genesis_before_effects(
     peer_snapshot: &DaemonDfsMessagePeerSnapshot,
     command: &DfsMessageCommand,
     preflight: Option<&DaemonDfsMetadataAuthorityPreflight>,
-    completed_phase: Option<&crate::source_adoption::CompletedRemoteNamespacePhase>,
     try_inline_genesis: bool,
 ) -> Result<bool, DaemonDfsAuthorityPreExecutionError> {
     let affected = daemon_dfs_genesis_ingress_scopes(peer_snapshot, command, preflight)?;
@@ -5207,16 +5204,8 @@ fn check_daemon_dfs_genesis_before_effects(
             reject_known_native_genesis_record(&current, record)?;
             continue;
         }
-        let custody = match (completed_phase, &command.routed_message.message) {
-            (Some(crate::source_adoption::CompletedRemoteNamespacePhase::SourcePrepared { prepared, .. }),
-             sinomo_dfs::DfsNetworkMessage::NamespaceRequest(namespace)) => {
-                crate::source_adoption::actor_for_root(&data_dir.root())?
-                    .ingress_job_writer_custody(&prepared.offer, namespace, &current)?
-            }
-            _ => None,
-        };
         let record = handle
-            .read_prepared_operation_record_with_custody_without_open(&id, custody.as_ref())?
+            .read_prepared_operation_record_without_open(&id)?
             .ok_or_else(|| unavailable("affected resident shard is busy or unopened"))?;
         reject_known_native_genesis_record(&current, record)?;
     }
@@ -5879,6 +5868,34 @@ async fn handle_served_daemon_dfs_message(
             request,
             runtime,
         );
+        return Ok(DfsDataPlaneResponse::value(crate::DfsMessageResponse {
+            request_id: command.request_id,
+            outbound_messages: Vec::new(),
+        }));
+    }
+    // A primary reports that the guard that refused one of this node's job
+    // requests as busy ended. The step waiting on that refusal becomes due;
+    // the notice takes no admission and reads nothing durable.
+    if attachment.is_none()
+        && let sinomo_dfs::DfsNetworkMessage::JobGuardReleased(notice) =
+            &command.routed_message.message
+    {
+        let local =
+            sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(&cluster_paths)?;
+        if command.routed_message.target_node_id != local.local_node_id {
+            return Err(DaemonError::Network {
+                address: "DFS message".into(),
+                detail: "DFS notice target differs from the actual local identity".into(),
+            });
+        }
+        let root = data_dir.root();
+        if let Some(owner) = crate::maintenance::phase_resends::hear_guard_released(
+            &root,
+            &command.routed_message.source_node_id,
+            &notice.request_id,
+        ) {
+            crate::maintenance::phase_resends::wake_owner(&root, &owner);
+        }
         return Ok(DfsDataPlaneResponse::value(crate::DfsMessageResponse {
             request_id: command.request_id,
             outbound_messages: Vec::new(),
@@ -7309,8 +7326,7 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
         DaemonDfsMessageDispatchAttempt::AuthorityPreflightStale(retry) => {
             return Err(retry.stale.into_dfs_error().into());
         }
-        DaemonDfsMessageDispatchAttempt::RemoteNamespacePhase(_, phase) => {
-            phase.cancel_before_dispatch()?;
+        DaemonDfsMessageDispatchAttempt::RemoteNamespacePhase(_, _phase) => {
             return Err(crate::DfsError::Metadata {
                 message: "Repair callback cannot own a remote namespace phase".into(),
             }

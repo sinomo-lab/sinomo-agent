@@ -3043,11 +3043,13 @@ fn native_replica_rejects_wrong_signer_filesystem_and_epoch_without_mutating_its
     runtime.close().unwrap();
 }
 
+/// A file move whose adoption committed while its coordinator lost the
+/// reply, the source node then stopped and reopened: the same operation
+/// finishes the move from the source family reservation, once.
 #[test]
-fn native_unknown_adoption_retains_source_owner_until_exact_reopen_reconciliation() {
+fn native_unknown_adoption_completes_from_its_reservation_after_source_reopen() {
     use sinomo_dfs::test_support::{
         DfsTestFaultAction as Action, DfsTestFaultRule as Rule, DfsTestRpcOrigin as Origin,
-        DfsTestSourceAdoptionFaultPhase as SourcePhase,
     };
     let (mut runtime, nodes) = native_three_shards("native-unknown-adoption-source-owner");
     let assignments = runtime.metadata_shards().unwrap();
@@ -3079,14 +3081,6 @@ fn native_unknown_adoption_retains_source_owner_until_exact_reopen_reconciliatio
         .unwrap();
     let pause = runtime.pause_remote_namespace_phase(&source).unwrap();
     let operation = sinomo_core::Id::generate().to_string();
-    let context = sinomo_module::ComponentContext::new(std::sync::Arc::new(
-        runtime.data_dir(&source).clone(),
-    ))
-    .with_host_role(sinomo_module::ComponentHostRole::Embedded);
-    let actual_owner = sinomo_dfs::runtime_host::retain_component_data_owner(&context).unwrap();
-    let old_owner = std::sync::Arc::downgrade(&actual_owner);
-    drop(actual_owner);
-    drop(context);
     // Inspect the unresolved first response before the fixture reopens the
     // source. An unbounded caller would keep following this same operation.
     requester.single_attempt_for_test(true);
@@ -3102,28 +3096,15 @@ fn native_unknown_adoption_retains_source_owner_until_exact_reopen_reconciliatio
         else {
             panic!("native adoption phase");
         };
-        let sinomo_dfs::DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } =
-            &command.operation
+        let sinomo_dfs::DfsNamespaceOperation::AdoptObjectAtPath {
+            source: Some(reserved),
+            ..
+        } = &command.operation
         else {
-            panic!("actual source offer");
+            panic!("a file move adopts from its reservation");
         };
-        assert_eq!(source_offer.source_node_id, source);
-        assert_eq!(source_offer.object_id, original.object_id);
+        assert_eq!(reserved.expected_source.object_id, original.object_id);
         assert_eq!(captured.routed_message.target_node_id, target);
-        for (sender, receiver, phase) in [
-            (&target, &source, SourcePhase::Release),
-            (&source, &target, SourcePhase::InspectOutcome),
-        ] {
-            runtime.install_fault(Rule {
-                source: Some(sender.clone()),
-                target: Some(receiver.clone()),
-                route: Some("/dfs/source-adoption-v7".into()),
-                call_id: None,
-                origin: Some(Origin::RegisteredHost),
-                remaining_hits: 1,
-                action: Action::BudgetExhaustedForSourcePhase(phase),
-            });
-        }
         runtime.install_fault(Rule {
             source: Some(source.clone()),
             target: Some(target.clone()),
@@ -3152,18 +3133,6 @@ fn native_unknown_adoption_retains_source_owner_until_exact_reopen_reconciliatio
     );
     drop(target_reader);
     runtime.stop_node(&source).unwrap();
-    assert!(
-        old_owner.upgrade().is_some(),
-        "native actor retains its original actual owner after source scope stop"
-    );
-    let paths = sinomo_dfs::runtime_host::DfsRuntimePaths::new(runtime.data_dir(&source));
-    assert!(
-        matches!(
-            sinomo_dfs::runtime_host::DfsDataOwnerLock::acquire(&paths),
-            Err(sinomo_dfs::runtime_host::DfsRuntimeError::AlreadyRunning { .. })
-        ),
-        "old native custody must still fence its physical volume"
-    );
     runtime.clear_faults();
     runtime.reopen_node(source.clone()).unwrap_or_else(|error| {
         panic!(

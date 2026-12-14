@@ -210,8 +210,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 None => self.recover_durable_namespace_prepares_pass(&cancelled)?,
             };
             // A sealed move that has not committed must not be planned over;
-            // the job stays running and resumes once it commits.
-            if let Some(unknown) = pass.first_unknown {
+            // the job stays running and resumes once it commits. One that
+            // recovery refused outright is held back: its rows stay reserved,
+            // so a later step over them meets it rather than replanning them.
+            if let Some(unknown) = pass.first_unsettled {
                 return Err(unknown.into());
             }
             if !pass.completed {
@@ -250,7 +252,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // durable. Background maintenance must not expose it early.
             DfsNamespaceJobKind::HardlinkTargetFenceAcrossShardPrimary
             | DfsNamespaceJobKind::ParentCountParticipant
-            | DfsNamespaceJobKind::DirectoryMoveDestinationReservation => Ok(job),
+            | DfsNamespaceJobKind::DirectoryMoveDestinationReservation
+            | DfsNamespaceJobKind::SourceFamilyReservation => Ok(job),
         }
     }
 
@@ -373,13 +376,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     // A job that waits for its handed-off read runs again when
                     // the answer, or the event its parked read waits for, comes.
                     // A job parked on a shard's storage runs again when that
-                    // storage activates, whose event drops the park.
+                    // storage activates, whose event drops the park. A job
+                    // whose request another node refused as busy, or whose
+                    // phase decided nothing, runs again on that node's notice
+                    // or its re-send timer (see `maintenance/phase_resends.rs`).
                     if report.resumed_job_count >= max_jobs
                         || reads.as_deref().is_some_and(|root| {
-                            crate::read_handoff::waiting(
-                                root,
-                                &crate::read_handoff::DfsReadOwner::Job(job.job_id.clone()),
-                            )
+                            let owner =
+                                crate::read_handoff::DfsReadOwner::Job(job.job_id.clone());
+                            crate::read_handoff::waiting(root, &owner)
+                                || crate::maintenance::phase_resends::parked(root, &owner)
                         })
                         || !crate::maintenance::storage_waits::job_storage_waits(
                             &self.node_id,
@@ -471,6 +477,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<()> {
         report.resumed_job_count = report.resumed_job_count.saturating_add(1);
         self.read_handoff.rerun = false;
+        self.remote_busy_refusal = None;
+        if let Some(root) = reads {
+            // Whatever the job's step was parked on, it runs now.
+            crate::maintenance::phase_resends::running(
+                root,
+                &crate::read_handoff::DfsReadOwner::Job(job.job_id.clone()),
+            );
+        }
         let outcome = match reads {
             Some(root) => {
                 let owner = crate::read_handoff::DfsReadOwner::Job(job.job_id.clone());
@@ -529,7 +543,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Err(error) => {
                 if self.remote_namespace_phase.is_some() {
                     // Stop at this actual phase; a later job must not
-                    // replace its owned source custody. The phase continues
+                    // replace it. The phase continues
                     // through the job's origin request when that request is
                     // pending here, and through the job itself otherwise.
                     let request = match job.origin.as_ref() {
@@ -584,15 +598,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     }
                     // A step another move's guard or a fence refused as busy,
                     // and that does not wait for a shard's activation, runs
-                    // again on the end that clears it.
+                    // again on the end that clears it: a guard of another
+                    // node reports its end to this node, and one of this
+                    // node ends here. Another node's refusal counts however
+                    // the step's error carries it.
                     if !cancelled
-                        && matches!(&error, DfsPosixError::Dfs(DfsError::Busy { .. }))
+                        && (matches!(&error, DfsPosixError::Dfs(DfsError::Busy { .. }))
+                            || self.remote_busy_refusal.is_some())
                         && crate::maintenance::storage_waits::job_storage_waits(
                             &self.node_id,
                             &latest,
                         )
                         .is_empty()
                         && let Some(root) = reads
+                        && !self.park_remote_busy_refusal(root, &latest)
                     {
                         crate::maintenance::job_claims::rerun_on_busy_release(
                             &self.node_id,
@@ -885,6 +904,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     }
 
     pub(crate) fn persist_namespace_job(&mut self, job: &DfsNamespaceJobRecord) -> Result<()> {
+        self.persist_namespace_job_with(job, |_| Ok(DfsJobBodyExtras::default()))
+    }
+
+    /// [`Self::persist_namespace_job`], with `extras` in the same body:
+    /// further effects and the preconditions they need, read by `extras`
+    /// under the same hold of the job shard's admission as the body's
+    /// prepare, so nothing lands on the shard in between.
+    pub(crate) fn persist_namespace_job_with(
+        &mut self,
+        job: &DfsNamespaceJobRecord,
+        extras: impl FnOnce(&mut Self) -> Result<DfsJobBodyExtras>,
+    ) -> Result<()> {
         let existing = self
             .metadata_backend
             .as_ref()
@@ -914,11 +945,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 ),
             )?;
             let _execution = self.acquire_prepared_execution(&scope)?;
+            let extras = extras(self)?;
+            let mut effects =
+                vec![crate::DfsPreparedMetadataEffect::PutNamespaceJob { job: job.clone() }];
+            effects.extend(extras.effects);
             self.publish_metadata_effects_on_shard(
                 scope,
-                Vec::new(),
-                Vec::new(),
-                vec![crate::DfsPreparedMetadataEffect::PutNamespaceJob { job: job.clone() }],
+                extras.expected_objects,
+                extras.expected_paths,
+                effects,
             )?;
         }
         let persisted = true;
@@ -966,6 +1001,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .map_err(DfsPosixError::from)?;
         }
         if ended {
+            // Its requests' records on this node end with it.
+            if let Some(owners) = self.publication_execution.current() {
+                crate::maintenance::phase_resends::job_ended(owners.data_root(), &job.job_id);
+            }
             // A conversion of a shard the job touched may wait on it.
             self.note_namespace_job_ended(job);
             // So may a job step another job's move refused as busy.
@@ -1272,6 +1311,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 | DfsNamespaceJobFrame::HardlinkTargetFenceReservation { .. }
                 | DfsNamespaceJobFrame::ParentCountParticipant { .. }
                 | DfsNamespaceJobFrame::DirectoryMoveDestinationReservation { .. }
+                | DfsNamespaceJobFrame::SourceFamilyReservation { .. }
                 | DfsNamespaceJobFrame::CrossShardDirAbort { .. }
                 | DfsNamespaceJobFrame::CrossShardDirStart { .. }
                 | DfsNamespaceJobFrame::CrossShardDirScan { .. }
@@ -1596,6 +1636,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 | DfsNamespaceJobFrame::HardlinkTargetFenceReservation { .. }
                 | DfsNamespaceJobFrame::ParentCountParticipant { .. }
                 | DfsNamespaceJobFrame::DirectoryMoveDestinationReservation { .. }
+                | DfsNamespaceJobFrame::SourceFamilyReservation { .. }
                 | DfsNamespaceJobFrame::CrossShardDirAbort { .. }
                 | DfsNamespaceJobFrame::CrossShardDirStart { .. }
                 | DfsNamespaceJobFrame::CrossShardDirScan { .. }
@@ -1856,4 +1897,13 @@ mod tests {
         );
         assert_eq!(rename_directory_job_move_batch_len([oversized.as_str()]), 1);
     }
+}
+
+/// What a namespace job's checkpoint body carries besides the job row (see
+/// [`NetworkedDfsService::persist_namespace_job_with`]).
+#[derive(Debug, Default)]
+pub(crate) struct DfsJobBodyExtras {
+    pub(crate) effects: Vec<crate::DfsPreparedMetadataEffect>,
+    pub(crate) expected_objects: Vec<crate::DfsNamespaceObjectVersionExpectation>,
+    pub(crate) expected_paths: Vec<crate::DfsNamespacePathOccupantExpectation>,
 }

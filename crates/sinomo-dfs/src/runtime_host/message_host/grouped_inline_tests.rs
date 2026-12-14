@@ -19,11 +19,17 @@ fn grouped_inline_drops_a_departed_successor_before_accepting_the_pair() {
     grouped_overwrites("grouped-inline-dropped", Interrupt::BeforeSync);
 }
 
+#[test]
+fn grouped_inline_skips_a_successor_reserved_after_planning() {
+    grouped_overwrites("grouped-inline-reserved", Interrupt::SourceReserved);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interrupt {
     None,
     BeforeSync,
     AfterSync,
+    SourceReserved,
 }
 
 fn grouped_overwrites(name: &str, interrupt: Interrupt) {
@@ -244,6 +250,48 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     let write_b = runtime.spawn(rpc(&second));
     expect("plan B");
     yield_to_waiter(&resume_b);
+    // Reserve B after it yielded its lane. The file's version, path and
+    // placement still match its plan. Only the source row fences the write.
+    let reservation = (interrupt == Interrupt::SourceReserved).then(|| {
+        use crate::source_adoption::{DfsReservationAddress, DfsSourceFamilyCapture};
+        let object = crate::DfsObjectId::new(&base_b.object_id).unwrap();
+        let mut destination = native
+            .node_metadata(primary)
+            .unwrap()
+            .get_object(&object)
+            .unwrap()
+            .unwrap();
+        destination.path = "/users/grouped-inline-b".into();
+        destination.version = crate::DfsVersion::generate();
+        let capture = DfsSourceFamilyCapture {
+            address: DfsReservationAddress {
+                file_system_id: shard.file_system_id.clone(),
+                source_shard_id: crate::DfsMetadataShardId::new(&shard.shard_id),
+                phase_id: "grouped-inline-move".into(),
+            },
+            coordinator_shard_id: crate::DfsMetadataShardId::new(&shard.shard_id),
+            coordinator_job_id: "move-b".into(),
+            binding_digest: "move-b-binding".into(),
+            object_id: object,
+            source_path: B.into(),
+            target_shard_id: crate::DfsMetadataShardId::new("users"),
+            transfer_id: crate::protocol::cross_shard_pin_transfer_id(&destination, B).unwrap(),
+            destination,
+        };
+        crate::runtime_host::with_daemon_dfs_exact_shard_service(
+            data,
+            &runtime,
+            &shard,
+            "reserve-b",
+            |service| {
+                let view = service
+                    .capture_source_family_reservation(&shard, &capture)
+                    .unwrap();
+                view.reservation().unwrap().unwrap().clone()
+            },
+        )
+        .unwrap()
+    });
     // Allow A to reach its real peer round. Only after B's storage is
     // durable can A have a second frame to consider for its commit.
     resume_a.send(()).unwrap();
@@ -302,7 +350,7 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     let expected: &[&str] = match interrupt {
         Interrupt::None => &["commit A and prepare B synced", "publish B"],
         Interrupt::AfterSync => &["commit A and prepare B synced"],
-        Interrupt::BeforeSync => &[],
+        Interrupt::BeforeSync | Interrupt::SourceReserved => &[],
     };
     assert_eq!(
         phases.as_slice(),
@@ -356,7 +404,27 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
             assert!(record.committed_entry.is_none());
         } else {
-            assert!(before.is_none(), "departed B acquired a durable prepare");
+            assert!(before.is_none(), "ineligible B acquired a durable prepare");
+        }
+        if let Some(mut row) = reservation {
+            row.state = crate::DfsSourceFamilyReservationState::Released {
+                outcome: crate::DfsSourceFamilyReservationOutcome::Cancelled,
+            };
+            crate::runtime_host::with_daemon_dfs_exact_shard_service(
+                data,
+                &runtime,
+                &shard,
+                "release-b",
+                |service| {
+                    service
+                        .step_source_family_reservation(&shard, &row.phase_id, &row)
+                        .unwrap();
+                    service
+                        .settle_source_family_reservation(&shard, &row.phase_id)
+                        .unwrap();
+                },
+            )
+            .unwrap();
         }
         drop(hold);
         let recovered = receipt(runtime.block_on(rpc(&recover_b)), "write-b");

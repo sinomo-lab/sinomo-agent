@@ -7,8 +7,8 @@
 //! While the row is Running, namespace mutations and content writes at or
 //! under the target root on that shard return `Busy`; reads are never
 //! checked. The move's own child adoptions are admitted by the coordinator
-//! job their source offer names, which the destination's prepare then claims
-//! from the live source custody.
+//! job their source reservation names, which the destination claims at the
+//! source before it prepares them.
 //!
 //! The row lives on the destination shard itself, so its primary enforces it
 //! whether or not it replicates the source shard, and the check reads only
@@ -169,7 +169,7 @@ pub(super) fn directory_move_scan_test_failure(source_path: &str) -> Result<()> 
 enum ReservationAdmission<'a> {
     /// An ordinary mutation: every Running reservation refuses it.
     None,
-    /// An adoption whose source offer names this coordinator job.
+    /// An adoption whose source reservation names this coordinator job.
     Job(&'a str),
     /// A rename naming exactly a move's source and target roots, which only
     /// resumes or replays that move.
@@ -202,13 +202,16 @@ impl ReservationAdmission<'_> {
 
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// Admit an adoption at `path` on its destination shard: the move whose
-    /// job the installed source offer names passes its own reservation.
+    /// job the adopted source reservation names passes its own reservation.
     pub(super) fn admit_directory_move_adoption(
         &mut self,
         file_system_id: &DfsFileSystemId,
         path: &str,
     ) -> Result<()> {
-        let admitted_job = self.source_adoption.offer().map(|offer| offer.job_id);
+        let admitted_job = self
+            .source_adoption
+            .reservation()
+            .map(|source| source.binding.job_id);
         let admission = admitted_job
             .as_deref()
             .map_or(ReservationAdmission::None, ReservationAdmission::Job);
@@ -335,15 +338,25 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let covering =
             backend.directory_move_destination_reservations(shard_id, file_system_id, path)?;
-        if covering
+        let refusing = covering
             .iter()
-            .any(|reservation| !admission.admits(reservation))
-        {
-            return Err(DfsError::Busy {
-                path: path.to_owned(),
-            });
+            .filter(|reservation| !admission.admits(reservation))
+            .collect::<Vec<_>>();
+        if refusing.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        for reservation in refusing {
+            crate::maintenance::guard_waits::report_refusing_guard(
+                crate::maintenance::guard_waits::DfsRefusingGuard::Reservation {
+                    job_id: reservation.job_id.clone(),
+                    shard_id: shard_id.clone(),
+                    path: path.to_owned(),
+                },
+            );
+        }
+        Err(DfsError::Busy {
+            path: path.to_owned(),
+        })
     }
 
     /// Complete the exact Running reservation on this node, the primary of
@@ -376,7 +389,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let released = current
             .released_directory_move_destination_reservation(time::OffsetDateTime::now_utc());
         let _release = self.namespace_execution.begin_independent_planning();
-        self.persist_namespace_job(&released).map_err(dfs_error)
+        self.persist_namespace_job(&released).map_err(dfs_error)?;
+        // The requests the reservation refused that wait on other nodes run
+        // again on this release.
+        crate::maintenance::guard_waits::reservation_ended(&self.node_id, &released.job_id);
+        Ok(())
     }
 
     /// The reservation a root adoption installs with the moved root, when
@@ -407,15 +424,35 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         failed: DfsNamespaceJobFrame,
         failure: &DfsPosixError,
     ) -> Result<()> {
-        job.pending_frames.push(failed);
-        job.pending_frames
+        let mut aborting = job.clone();
+        aborting.pending_frames.push(failed);
+        // The objects the move no longer moves give their reservations back
+        // in the body that drops their frames.
+        let dropped = aborting
+            .pending_frames
+            .iter()
+            .filter(|frame| !matches!(frame, DfsNamespaceJobFrame::CrossShardDirFinish { .. }))
+            .cloned()
+            .collect::<Vec<_>>();
+        let (effects, ended) = self.dropped_reservation_effects(&aborting, &dropped)?;
+        aborting
+            .pending_frames
             .retain(|frame| matches!(frame, DfsNamespaceJobFrame::CrossShardDirFinish { .. }));
-        job.pending_frames
+        aborting
+            .pending_frames
             .push(DfsNamespaceJobFrame::CrossShardDirAbort {
                 failure_reason: failure.to_string(),
             });
-        job.updated_at = time::OffsetDateTime::now_utc();
-        self.persist_namespace_job(job)
+        aborting.updated_at = time::OffsetDateTime::now_utc();
+        self.persist_namespace_job_with(&aborting, |_| {
+            Ok(super::super::jobs::DfsJobBodyExtras {
+                effects,
+                ..Default::default()
+            })
+        })?;
+        self.note_reservations_ended(&ended);
+        *job = aborting;
+        Ok(())
     }
 
     /// Run the abort frame popped from `job`: release the destination, then

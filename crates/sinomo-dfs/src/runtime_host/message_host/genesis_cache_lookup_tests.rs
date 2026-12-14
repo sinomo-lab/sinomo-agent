@@ -59,15 +59,8 @@ fn required_genesis_lookup_waits_for_cache_ownership(contention: u8) {
     });
     let preflight = preflight.for_admission(&admission);
     assert!(
-        check_daemon_dfs_genesis_before_effects(
-            &data,
-            &peer,
-            &command,
-            Some(&preflight),
-            None,
-            false
-        )
-        .unwrap()
+        check_daemon_dfs_genesis_before_effects(&data, &peer, &command, Some(&preflight), false)
+            .unwrap()
     );
     // Setup borrows the resident through normal ownership below. An
     // opportunistic status peek may legitimately be unavailable while another
@@ -130,7 +123,6 @@ fn required_genesis_lookup_waits_for_cache_ownership(contention: u8) {
             &worker_peer,
             &worker_command,
             Some(&worker_preflight),
-            None,
             false,
         )
         .map_err(|error| error.into_dfs_error().to_string());
@@ -285,18 +277,11 @@ fn genesis_preparation_and_final_fence_preserve_typed_stale_authority() {
         Err(DaemonDfsAuthorityPreExecutionError::AuthorityPreflightStale(_))
     ));
     assert!(matches!(
-        check_daemon_dfs_genesis_before_effects(
-            &data,
-            &peer,
-            &command,
-            Some(&preflight),
-            None,
-            false,
-        ),
+        check_daemon_dfs_genesis_before_effects(&data, &peer, &command, Some(&preflight), false),
         Err(DaemonDfsAuthorityPreExecutionError::AuthorityPreflightStale(_))
     ));
     assert!(matches!(
-        check_daemon_dfs_genesis_before_effects(&data, &peer, &command, None, None, false),
+        check_daemon_dfs_genesis_before_effects(&data, &peer, &command, None, false),
         Err(DaemonDfsAuthorityPreExecutionError::Failed(_))
     ));
     drop(owner);

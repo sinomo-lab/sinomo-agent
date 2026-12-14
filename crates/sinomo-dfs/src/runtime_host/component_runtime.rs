@@ -184,9 +184,6 @@ async fn run_component_host_events(
                 };
                 match event.envelope.kind.as_str() {
                     sinomo_module::COMPONENT_HOST_CLUSTER_CONTROL_CHANGED_EVENT_KIND => {
-                        if let Ok(data_dir)=paths.data_dir() {
-                            if let Ok(actor)=crate::source_adoption::actor_for_root(&data_dir.root()) {actor.wake_reconciliation();}
-                        }
                         if let Err(error) = request_daemon_dfs_maintenance_reconciliation(&paths) {
                             tracing::warn!(%error, "DFS could not observe host cluster-control change");
                         }
@@ -198,9 +195,6 @@ async fn run_component_host_events(
                         );
                     }
                     sinomo_module::COMPONENT_HOST_CONNECTIVITY_CHANGED_EVENT_KIND => {
-                        if let Ok(data_dir)=paths.data_dir() {
-                            if let Ok(actor)=crate::source_adoption::actor_for_root(&data_dir.root()) {actor.wake_reconciliation();}
-                        }
                         notify_daemon_dfs_maintenance_work_for_paths(&paths);
                         let _ = notify_daemon_dfs_metadata_publish_route_generation_on_runtime(
                             &paths,
@@ -606,6 +600,15 @@ pub(super) async fn run_component_maintenance(
         crate::maintenance::job_triggers::register_jobs_turn_wake(&data_root, move || {
             jobs_wake.notify_one();
         });
+    // A parked job step's re-send timer: a fallback, never a network
+    // deadline (see `maintenance/phase_resends.rs`). A park that moves the
+    // timer earlier wakes the loop to take it.
+    let resends_notify = Arc::new(tokio::sync::Notify::new());
+    let resends_wake = Arc::clone(&resends_notify);
+    let _phase_resend_wake =
+        crate::maintenance::phase_resends::register_timer_wake(&data_root, move || {
+            resends_wake.notify_one();
+        });
     let writes_notify = Arc::new(tokio::sync::Notify::new());
     let writes_wake = Arc::clone(&writes_notify);
     let _writes_turn_wake =
@@ -690,6 +693,12 @@ pub(super) async fn run_component_maintenance(
             Some(wait) => Some(due.map_or(wait, |due| due.min(wait))),
             None => due,
         };
+        let due = match crate::maintenance::phase_resends::next_due(&data_root)
+            .map(|at| at.saturating_duration_since(now))
+        {
+            Some(wait) => Some(due.map_or(wait, |due| due.min(wait))),
+            None => due,
+        };
         // Biased: a maintenance request is taken before an executor wake or
         // timer that is ready at the same time. Its full tick serves executor
         // work too, and executor work it leaves runs as the executor's turn
@@ -723,6 +732,7 @@ pub(super) async fn run_component_maintenance(
                 writes_requested = true;
                 writes_retry_at = None;
             }
+            _ = resends_notify.notified() => {}
             updated = node_resources.changed() => {
                 resources = updated;
                 if !daemon_dfs_background_network_work_deferred(resources) {
@@ -749,6 +759,15 @@ pub(super) async fn run_component_maintenance(
             } else {
                 next_probe = Some(Instant::now());
             }
+        }
+        // Parked job steps whose re-send timer fired run again first in the
+        // next pass, which sends their requests again.
+        let resent = crate::maintenance::phase_resends::take_due(&data_root, Instant::now());
+        if !resent.is_empty() {
+            for owner in &resent {
+                crate::read_handoff::resume(&data_root, owner);
+            }
+            pass_requested = true;
         }
         if let Some(at) = placement_retry_at
             && Instant::now() >= at

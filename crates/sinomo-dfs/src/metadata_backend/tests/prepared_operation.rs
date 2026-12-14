@@ -2476,7 +2476,6 @@ fn prepared_v7_initial_epoch_requires_the_real_host_provider() {
                 &digest,
                 None,
                 None,
-                None,
                 Some(&config)
             )
             .is_err()

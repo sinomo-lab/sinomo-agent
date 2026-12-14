@@ -291,6 +291,29 @@ impl<T> crate::NetworkedDfsService<T> {
                 .remote_namespace_phase
                 .take()
                 .expect("handed-off read checked above");
+            // A job step's read the primary refuses as busy waits for that
+            // primary's notice, which names it. The step is its job's
+            // whichever owner runs it: the job, or the request it runs under,
+            // whose read carries the job's step claim.
+            if let crate::source_adoption::RemoteNamespacePhase::ReadAtPrimary(read) =
+                phase.as_ref()
+                && let Some(step) = match &owner {
+                    DfsReadOwner::Job(_) => Some(owner.clone()),
+                    DfsReadOwner::Request { .. } => read
+                        .read
+                        .job_claim
+                        .as_ref()
+                        .map(|claim| DfsReadOwner::Job(claim.job_id().to_owned())),
+                }
+            {
+                crate::maintenance::phase_resends::sent(
+                    root,
+                    &read.read.command.request_id,
+                    step,
+                    owner.clone(),
+                    &read.read.pending.primary_node_id,
+                );
+            }
             // A read maintenance hands off leaves the job to any driver: its
             // owner runs again with the answer.
             phase.release_job_claim();

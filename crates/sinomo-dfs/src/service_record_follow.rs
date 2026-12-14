@@ -88,6 +88,20 @@ impl DfsRecordChangeEvidence {
     }
 }
 
+/// Whether `current`, the record a configuration publication holds for a
+/// shard, has moved past `held`, the record a requester sent under or a wait
+/// compares with. Every change of primary advances the epoch, so only a
+/// higher epoch is a move. A publication can lag a record its requester read
+/// through its own client: an older epoch there says nothing about the
+/// shard, and neither does a change that keeps the epoch, such as a new
+/// replica list.
+pub(crate) fn record_moved_past(
+    held: &DfsMetadataShardConfig,
+    current: &DfsMetadataShardConfig,
+) -> bool {
+    current.epoch > held.epoch
+}
+
 /// How one wait for a record change ended.
 #[derive(Clone, Debug)]
 pub(crate) enum DfsRecordFollowed {

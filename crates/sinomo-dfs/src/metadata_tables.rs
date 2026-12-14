@@ -6,6 +6,7 @@
 
 mod move_destination_reservations;
 mod parent_counts;
+mod source_family_reservations;
 mod running_jobs;
 
 use std::borrow::Cow;
@@ -111,6 +112,10 @@ pub(crate) struct DfsMetadataTables {
     /// Nonserialized running directory-move destination reservations by
     /// reserved subtree root, derived only from durable jobs.
     move_destination_reservations: BTreeMap<(DfsFileSystemId, String), BTreeSet<String>>,
+    /// Nonserialized fencing source family reservations by moved object and
+    /// by source entry, derived only from durable jobs.
+    source_reservation_objects: BTreeMap<(DfsFileSystemId, DfsObjectId), BTreeSet<String>>,
+    source_reservation_paths: BTreeMap<(DfsFileSystemId, String), BTreeSet<String>>,
     /// Nonserialized ids of the Running namespace jobs, derived only from
     /// durable jobs.
     running_namespace_jobs: BTreeSet<String>,
@@ -1314,6 +1319,16 @@ impl DfsMetadataTables {
                 if job.kind == crate::DfsNamespaceJobKind::DirectoryMoveDestinationReservation =>
             {
                 Self::validate_move_destination_reservation(job)
+            }
+            DfsMetadataTableOp::PutNamespaceJob { job }
+                if job.kind == crate::DfsNamespaceJobKind::SourceFamilyReservation =>
+            {
+                Self::validate_source_family_reservation(job)
+            }
+            DfsMetadataTableOp::PutNamespaceJobReceipt { receipt }
+                if receipt.kind == crate::DfsNamespaceJobKind::SourceFamilyReservation =>
+            {
+                Self::validate_source_family_reservation_receipt(receipt)
             }
             DfsMetadataTableOp::PutNamespaceJobReceipt { receipt } if receipt.kind == crate::DfsNamespaceJobKind::ParentCountParticipant => {
                 if receipt.status != DfsNamespaceJobStatus::Completed || !receipt.parent_count.as_ref().is_some_and(|terminal| terminal.participant_id == receipt.job_id && terminal.state != crate::DfsParentCountState::Reserved) {
@@ -2711,16 +2726,19 @@ impl DfsMetadataTables {
             DfsMetadataTableOp::PutNamespaceJob { job } => {
                 self.remove_parent_count_index(&job.job_id);
                 self.remove_move_destination_reservation_index(&job.job_id);
+                self.remove_source_family_reservation_index(&job.job_id);
                 self.namespace_job_receipts.remove(&job.job_id);
                 let job_id = job.job_id.clone();
                 self.namespace_jobs.insert(job_id.clone(), job);
                 self.insert_parent_count_index(&job_id);
                 self.insert_move_destination_reservation_index(&job_id);
+                self.insert_source_family_reservation_index(&job_id);
                 self.index_running_namespace_job(&job_id);
             }
             DfsMetadataTableOp::PutNamespaceJobReceipt { receipt } => {
                 self.remove_parent_count_index(&receipt.job_id);
                 self.remove_move_destination_reservation_index(&receipt.job_id);
+                self.remove_source_family_reservation_index(&receipt.job_id);
                 self.namespace_jobs.remove(&receipt.job_id);
                 self.index_running_namespace_job(&receipt.job_id);
                 self.namespace_job_receipts
@@ -3481,6 +3499,7 @@ impl DfsMetadataTableRollback {
         rollback_map(&mut tables.namespace_jobs, self.namespace_jobs);
         tables.rebuild_parent_count_index();
         tables.rebuild_move_destination_reservation_index();
+        tables.rebuild_source_family_reservation_index();
         tables.rebuild_running_namespace_job_index();
         rollback_map(
             &mut tables.namespace_job_receipts,

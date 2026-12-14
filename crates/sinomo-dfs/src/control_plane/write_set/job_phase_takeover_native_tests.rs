@@ -19,11 +19,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 /// The bound on every wait a test makes for an event.
-const EVENT_BOUND: Duration = Duration::from_secs(90);
+pub(super) const EVENT_BOUND: Duration = Duration::from_secs(90);
 
 /// The shared fixture, with only C's keeper running, so C is the member
 /// that takes the users shard over.
-fn coordinator_on_a_switched_users_shard(name: &str) -> Cluster {
+pub(super) fn coordinator_on_a_switched_users_shard(name: &str) -> Cluster {
     let cluster = super::job_checkpoint_native_tests::coordinator_on_a_switched_users_shard(name);
     keep_with_paths(&cluster.runtime, &cluster.users, &[&cluster.c]);
     cluster
@@ -32,7 +32,7 @@ fn coordinator_on_a_switched_users_shard(name: &str) -> Cluster {
 /// A is cut off and lost, and C takes the users shard over and activates.
 /// A's held phase goes on once A is cut off: its send meets the cut, and
 /// the call A was serving ends, as a lost node's connections do.
-fn c_takes_over(
+pub(super) fn c_takes_over(
     cluster: &Cluster,
     partition: Partition,
     pause: Option<crate::DfsSourcePhasePause>,
@@ -60,7 +60,7 @@ fn c_takes_over(
 /// Run `operation` with one operation id, coordinated by A, through B's
 /// client on its own thread: the call follows the users shard's record and
 /// retries at the node that takes it over.
-fn start(
+pub(super) fn start(
     cluster: &Cluster,
     operation: DfsNamespaceOperation,
 ) -> mpsc::Receiver<Result<(), String>> {
@@ -91,7 +91,7 @@ fn start_with_id(
     receiver
 }
 
-fn phase_operation(captured: &DfsMessageCommand) -> &DfsNamespaceOperation {
+pub(super) fn phase_operation(captured: &DfsMessageCommand) -> &DfsNamespaceOperation {
     match &captured.routed_message.message {
         DfsNetworkMessage::NamespaceRequest(command) => &command.operation,
         other => panic!("captured a namespace phase, not {other:?}"),
@@ -100,7 +100,7 @@ fn phase_operation(captured: &DfsMessageCommand) -> &DfsNamespaceOperation {
 
 /// Hold A's phases as A sends them, letting each go on until one that
 /// `wanted` matches, which stays held. Returns its hold and the command.
-fn hold_phase(
+pub(super) fn hold_phase(
     cluster: &Cluster,
     wanted: impl Fn(&DfsNamespaceOperation) -> bool,
 ) -> (crate::DfsSourcePhasePause, DfsMessageCommand) {
@@ -152,7 +152,7 @@ fn is_phase_id(request_id: &str) -> bool {
 
 /// The request rows and receipts whose request id is a job phase's, in B's
 /// copies of the root and services shards.
-fn phase_request_rows(cluster: &Cluster) -> Vec<String> {
+pub(super) fn phase_request_rows(cluster: &Cluster) -> Vec<String> {
     let mut rows = Vec::new();
     for shard in ["root", "services"] {
         let copy = snapshot(&cluster.runtime, &cluster.b, shard);
@@ -703,4 +703,525 @@ fn native_job_with_no_origin_request_continues_by_its_id_after_its_phase() {
         live_at(&cluster, &cluster.b, "services", "/services/orphan").len(),
         1
     );
+}
+
+/// Stop `node` before it publishes the first body `stops` matches: the
+/// returned channel reports the stop, and the sender lets the publication
+/// go on. The guard ends the hook.
+pub(super) fn stop_before_body(
+    cluster: &Cluster,
+    node: &NodeId,
+    stops: impl Fn(&crate::DfsPreparedOperationPayload) -> bool + Send + Sync + 'static,
+) -> (
+    mpsc::Receiver<()>,
+    mpsc::SyncSender<()>,
+    Box<dyn std::any::Any + Send>,
+) {
+    let (stopped_tx, stopped_rx) = mpsc::sync_channel(1);
+    let (go_on_tx, go_on_rx) = mpsc::sync_channel::<()>(1);
+    let stop = std::sync::Mutex::new(Some((stopped_tx, go_on_rx)));
+    let guard = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        cluster.runtime.data_dir(node),
+        std::sync::Arc::new(move |point, _, _| {
+            let crate::runtime_host::DaemonDfsPreDispatchTestPoint::BeforeMetadataEffectPrepare {
+                payload,
+            } = point
+            else {
+                return Ok(());
+            };
+            if stops(payload)
+                && let Some((stopped, go_on)) = stop.lock().unwrap().take()
+            {
+                stopped.send(()).unwrap();
+                let _ = go_on.recv();
+            }
+            Ok(())
+        }),
+    );
+    (stopped_rx, go_on_tx, Box::new(guard))
+}
+
+/// Record the steps of a source family reservation that `node` publishes,
+/// in order, as its attempt and state (a body is seen before its prepare).
+/// The guard ends the hook.
+#[allow(clippy::type_complexity)]
+fn record_reservation_steps(
+    cluster: &Cluster,
+    node: &NodeId,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<(u32, crate::DfsSourceFamilyReservationState)>>>,
+    Box<dyn std::any::Any + Send>,
+) {
+    let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&steps);
+    let last = std::sync::Mutex::new(None::<crate::DfsSourceFamilyReservation>);
+    let guard = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        cluster.runtime.data_dir(node),
+        std::sync::Arc::new(move |point, _, _| {
+            if let crate::runtime_host::DaemonDfsPreDispatchTestPoint::BeforeMetadataEffectPrepare {
+                payload,
+            } = point
+                && let Some(next) = payload.metadata_effects.iter().find_map(|effect| match effect {
+                    crate::DfsPreparedMetadataEffect::PutNamespaceJob { job } => {
+                        job.source_family_reservation().cloned()
+                    }
+                    _ => None,
+                })
+            {
+                // A body prepared again, or one no step from the last, which
+                // the kernel refuses, records nothing.
+                let mut last = last.lock().unwrap();
+                if last
+                    .as_ref()
+                    .is_none_or(|last| *last != next && last.may_become(&next))
+                {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push((next.attempt, next.state.clone()));
+                    *last = Some(next);
+                }
+            }
+            Ok(())
+        }),
+    );
+    (steps, Box::new(guard))
+}
+
+/// Whether `payload` retires the move's source at `path`.
+pub(super) fn retires_source(payload: &crate::DfsPreparedOperationPayload, path: &str) -> bool {
+    payload.metadata_effects.iter().any(|effect| {
+        matches!(effect,
+            crate::DfsPreparedMetadataEffect::FinalizeCrossShardSourceEviction { tombstone, .. }
+                if tombstone.path == path)
+    })
+}
+
+/// Whether `payload` records the step after the adoption of the move of
+/// the file at `path`: its job no longer holds the adoption frame.
+fn records_adoption_step(payload: &crate::DfsPreparedOperationPayload, path: &str) -> bool {
+    payload.metadata_effects.iter().any(|effect| {
+        matches!(effect,
+            crate::DfsPreparedMetadataEffect::PutNamespaceJob { job }
+                if job.root_path == path
+                    && job.kind == crate::DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries
+                    && !job.pending_frames.iter().any(|frame| {
+                        matches!(frame, crate::DfsNamespaceJobFrame::CrossShardAdopt { .. })
+                    }))
+    })
+}
+
+/// The source family reservations in `node`'s copy of `shard`, and how
+/// many it has settled.
+pub(super) fn reservations(
+    cluster: &Cluster,
+    node: &NodeId,
+    shard: &str,
+) -> (Vec<crate::DfsSourceFamilyReservation>, usize) {
+    let copy = snapshot(&cluster.runtime, node, shard);
+    let rows = copy
+        .tables
+        .namespace_jobs
+        .iter()
+        .filter_map(|row| row.source_family_reservation().cloned())
+        .collect();
+    let settled = copy
+        .tables
+        .namespace_job_receipts
+        .iter()
+        .filter(|receipt| receipt.kind == crate::DfsNamespaceJobKind::SourceFamilyReservation)
+        .count();
+    (rows, settled)
+}
+
+/// The statuses of the move jobs of `/users/moved` in `node`'s copy of the
+/// users shard, receipts included.
+fn move_jobs(cluster: &Cluster, node: &NodeId) -> Vec<crate::DfsNamespaceJobStatus> {
+    let copy = snapshot(&cluster.runtime, node, "users");
+    copy.tables
+        .namespace_jobs
+        .iter()
+        .filter(|row| {
+            row.root_path == "/users/moved"
+                && row.kind == crate::DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries
+        })
+        .map(|row| row.status.clone())
+        .chain(
+            copy.tables
+                .namespace_job_receipts
+                .iter()
+                .filter(|receipt| {
+                    receipt.kind == crate::DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries
+                })
+                .map(|receipt| receipt.status.clone()),
+        )
+        .collect()
+}
+
+pub(super) fn read(cluster: &Cluster, path: &str) -> Vec<u8> {
+    cluster
+        .runtime
+        .client(&cluster.b)
+        .unwrap()
+        .posix_read_file_distributed(path)
+        .unwrap()
+}
+
+/// A file move whose destination B committed the adoption, A being lost
+/// before it retired the source: C, taking the users shard over, finds the
+/// reservation claimed, asks B for the claimed adoption's outcome and
+/// retires the source from it. The move finishes once, and the reservation
+/// is settled with it.
+#[test]
+fn native_move_a_lost_coordinator_had_adopted_is_completed_from_its_claim() {
+    let cluster = coordinator_on_a_switched_users_shard("native-custody-claimed");
+    write(&cluster, "/users/moved", b"moved bytes");
+    let (stopped, go_on, stop) = stop_before_body(&cluster, &cluster.a, |payload| {
+        retires_source(payload, "/users/moved")
+    });
+    let call = start(
+        &cluster,
+        DfsNamespaceOperation::Rename {
+            from: "/users/moved".into(),
+            to: "/services/moved".into(),
+        },
+    );
+    stopped
+        .recv_timeout(EVENT_BOUND)
+        .expect("A retires the source once B adopted the file");
+    let adopted = live_at(&cluster, &cluster.b, "services", "/services/moved");
+    assert_eq!(adopted.len(), 1, "B adopted the file: {adopted:?}");
+    assert_eq!(
+        live_at(&cluster, &cluster.a, "users", "/users/moved").len(),
+        1,
+        "the source is not retired yet"
+    );
+    let (held, _) = reservations(&cluster, &cluster.a, "users");
+    assert!(
+        matches!(held.as_slice(), [reservation]
+            if matches!(reservation.state, crate::DfsSourceFamilyReservationState::Claimed { .. })),
+        "B claimed the move's reservation: {held:?}"
+    );
+    let (steps, recording) = record_reservation_steps(&cluster, &cluster.c);
+    c_takes_over(&cluster, Partition { kv: true, dfs: true }, None);
+    go_on.send(()).unwrap();
+    drop(stop);
+    call.recv_timeout(EVENT_BOUND)
+        .expect("the call ends once C answers it")
+        .unwrap();
+    drop(recording);
+    // A claim whose adoption committed is never given back: C's one step of
+    // the reservation releases the claimed attempt as committed.
+    let steps = steps.lock().unwrap().clone();
+    assert!(
+        matches!(steps.as_slice(), [(0, crate::DfsSourceFamilyReservationState::Released {
+            outcome: crate::DfsSourceFamilyReservationOutcome::Committed { .. },
+        })]),
+        "{steps:?}"
+    );
+    let live = live_at(&cluster, &cluster.b, "services", "/services/moved");
+    assert_eq!(live.len(), 1, "one file: {live:?}");
+    assert_eq!(live[0].version, adopted[0].version);
+    // The bytes stay on A, which is lost; the adopted entry names them.
+    assert_eq!(live[0].content_hash, adopted[0].content_hash);
+    assert!(live_at(&cluster, &cluster.c, "users", "/users/moved").is_empty());
+    assert_eq!(reservations(&cluster, &cluster.c, "users"), (Vec::new(), 1));
+    assert_eq!(
+        move_jobs(&cluster, &cluster.c),
+        [crate::DfsNamespaceJobStatus::Completed],
+        "the move finished once"
+    );
+    assert_eq!(phase_request_rows(&cluster), Vec::<String>::new());
+}
+
+/// What B does to the moved file after A retired its source.
+#[derive(Clone, Copy, Debug)]
+enum AfterRetirement {
+    Rewritten,
+    Unlinked,
+    RenamedAway,
+    Replaced,
+}
+
+/// A file move whose destination B adopted the file and whose coordinator
+/// A retired the source, after which B changes the file as `after` says and
+/// A is lost before it records the step: C, taking the users shard over,
+/// finds the reservation released as committed and finishes the move from
+/// it, reading no path state. The move finishes once, and the file keeps
+/// what B did to it.
+fn retired_move_finishes_from_its_reservation(name: &str, after: AfterRetirement) {
+    let cluster = coordinator_on_a_switched_users_shard(name);
+    write(&cluster, "/users/moved", b"moved bytes");
+    let (stopped, go_on, stop) = stop_before_body(&cluster, &cluster.a, |payload| {
+        records_adoption_step(payload, "/users/moved")
+    });
+    let call = start(
+        &cluster,
+        DfsNamespaceOperation::Rename {
+            from: "/users/moved".into(),
+            to: "/services/moved".into(),
+        },
+    );
+    stopped
+        .recv_timeout(EVENT_BOUND)
+        .expect("A finishes the move's adoption");
+    let adopted = live_at(&cluster, &cluster.b, "services", "/services/moved").remove(0);
+    assert!(
+        live_at(&cluster, &cluster.a, "users", "/users/moved").is_empty(),
+        "A retired the source"
+    );
+    let (held, _) = reservations(&cluster, &cluster.a, "users");
+    assert!(
+        matches!(held.as_slice(), [reservation]
+            if matches!(reservation.state, crate::DfsSourceFamilyReservationState::Released {
+                outcome: crate::DfsSourceFamilyReservationOutcome::Committed { .. },
+            })),
+        "the retirement released the reservation as committed: {held:?}"
+    );
+    let mut owner = cluster.runtime.client(&cluster.b).unwrap();
+    match after {
+        AfterRetirement::Rewritten => write(&cluster, "/services/moved", b"rewritten bytes"),
+        AfterRetirement::Unlinked => {
+            owner.posix_unlink("/services/moved").unwrap();
+        }
+        AfterRetirement::RenamedAway => {
+            owner
+                .posix_rename("/services/moved", "/services/renamed")
+                .unwrap();
+        }
+        AfterRetirement::Replaced => {
+            owner.posix_unlink("/services/moved").unwrap();
+            write(&cluster, "/services/moved", b"replacing bytes");
+        }
+    }
+    drop(owner);
+    c_takes_over(&cluster, Partition { kv: true, dfs: true }, None);
+    go_on.send(()).unwrap();
+    drop(stop);
+    call.recv_timeout(EVENT_BOUND)
+        .expect("the call ends once C answers it")
+        .unwrap();
+    let live = live_at(&cluster, &cluster.b, "services", "/services/moved");
+    match after {
+        AfterRetirement::Rewritten => {
+            assert_eq!(live.len(), 1, "one file: {live:?}");
+            assert_eq!(live[0].object_id, adopted.object_id);
+            assert_ne!(live[0].version, adopted.version, "the file keeps B's generation");
+            assert_eq!(read(&cluster, "/services/moved"), b"rewritten bytes");
+        }
+        AfterRetirement::Unlinked => assert!(live.is_empty(), "no resurrection: {live:?}"),
+        AfterRetirement::RenamedAway => {
+            assert!(live.is_empty(), "no resurrection: {live:?}");
+            let renamed = live_at(&cluster, &cluster.b, "services", "/services/renamed");
+            assert_eq!(renamed.len(), 1);
+            assert_eq!(renamed[0].object_id, adopted.object_id);
+        }
+        AfterRetirement::Replaced => {
+            assert_eq!(live.len(), 1, "one file: {live:?}");
+            assert_ne!(live[0].object_id, adopted.object_id);
+            assert_eq!(read(&cluster, "/services/moved"), b"replacing bytes");
+        }
+    }
+    assert!(live_at(&cluster, &cluster.c, "users", "/users/moved").is_empty());
+    assert_eq!(reservations(&cluster, &cluster.c, "users"), (Vec::new(), 1));
+    assert_eq!(
+        move_jobs(&cluster, &cluster.c),
+        [crate::DfsNamespaceJobStatus::Completed],
+        "the move finished once"
+    );
+    assert_eq!(phase_request_rows(&cluster), Vec::<String>::new());
+}
+
+#[test]
+fn native_retired_move_then_rewritten_finishes_from_its_reservation() {
+    retired_move_finishes_from_its_reservation(
+        "native-custody-retired-rewritten",
+        AfterRetirement::Rewritten,
+    );
+}
+
+#[test]
+fn native_retired_move_then_unlinked_finishes_from_its_reservation() {
+    retired_move_finishes_from_its_reservation(
+        "native-custody-retired-unlinked",
+        AfterRetirement::Unlinked,
+    );
+}
+
+#[test]
+fn native_retired_move_then_renamed_away_finishes_from_its_reservation() {
+    retired_move_finishes_from_its_reservation(
+        "native-custody-retired-renamed",
+        AfterRetirement::RenamedAway,
+    );
+}
+
+#[test]
+fn native_retired_move_then_replaced_finishes_from_its_reservation() {
+    retired_move_finishes_from_its_reservation(
+        "native-custody-retired-replaced",
+        AfterRetirement::Replaced,
+    );
+}
+
+/// A file move whose coordinator A retired the source and was lost before
+/// any member learned that the retirement committed: C holds the body A
+/// prepared, still prepared at A's epoch, and the reservation still claimed.
+/// C takes the users shard over with no recovery pass of its own and runs
+/// the move's step: it finds the claim, asks B for the claimed adoption's
+/// outcome and finishes the retirement A prepared under its own epoch. The
+/// move finishes once, and the reservation is settled with it.
+#[test]
+fn native_retirement_a_lost_coordinator_prepared_is_finished_under_its_successors_epoch() {
+    let cluster = coordinator_on_a_switched_users_shard("native-custody-prepared-retirement");
+    write(&cluster, "/users/moved", b"moved bytes");
+    let (stopped, go_on, stop) = stop_before_body(&cluster, &cluster.a, |payload| {
+        records_adoption_step(payload, "/users/moved")
+    });
+    let call = start(
+        &cluster,
+        DfsNamespaceOperation::Rename {
+            from: "/users/moved".into(),
+            to: "/services/moved".into(),
+        },
+    );
+    stopped
+        .recv_timeout(EVENT_BOUND)
+        .expect("A finishes the move's adoption");
+    let adopted = live_at(&cluster, &cluster.b, "services", "/services/moved").remove(0);
+    assert!(
+        live_at(&cluster, &cluster.a, "users", "/users/moved").is_empty(),
+        "A retired the source"
+    );
+    let prepared = super::adoption_takeover_native_tests::prepared_operations(
+        &cluster.runtime,
+        &cluster.c,
+        &cluster.users,
+    );
+    let retirement = prepared
+        .iter()
+        .find(|(id, _)| id.starts_with("source-eviction:"))
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(|| panic!("C holds A's retirement as prepared: {prepared:?}"));
+    let (held, _) = reservations(&cluster, &cluster.c, "users");
+    assert!(
+        matches!(held.as_slice(), [reservation]
+            if matches!(reservation.state, crate::DfsSourceFamilyReservationState::Claimed { .. })),
+        "C holds the reservation claimed: {held:?}"
+    );
+    cluster
+        .runtime
+        .skip_takeover_activation_reconciliation(&cluster.c, true);
+    c_takes_over(
+        &cluster,
+        Partition {
+            kv: true,
+            dfs: true,
+        },
+        None,
+    );
+    go_on.send(()).unwrap();
+    drop(stop);
+    call.recv_timeout(EVENT_BOUND)
+        .expect("the call ends once C answers it")
+        .unwrap();
+    cluster
+        .runtime
+        .skip_takeover_activation_reconciliation(&cluster.c, false);
+    let live = live_at(&cluster, &cluster.b, "services", "/services/moved");
+    assert_eq!(live.len(), 1, "one file: {live:?}");
+    assert_eq!(live[0].version, adopted.version);
+    assert!(live_at(&cluster, &cluster.c, "users", "/users/moved").is_empty());
+    assert_eq!(reservations(&cluster, &cluster.c, "users"), (Vec::new(), 1));
+    assert_eq!(
+        move_jobs(&cluster, &cluster.c),
+        [crate::DfsNamespaceJobStatus::Completed],
+        "the move finished once"
+    );
+    assert_eq!(phase_request_rows(&cluster), Vec::<String>::new());
+    // The retirement A prepared committed once, under C's epoch.
+    let original = super::adoption_takeover_native_tests::prepared_record(
+        &cluster.runtime,
+        &cluster.c,
+        &cluster.users,
+        &retirement,
+    )
+    .expect("C keeps the record of A's retirement");
+    assert_eq!(
+        original.status,
+        crate::DfsPreparedOperationStatus::Superseded,
+        "{original:?}"
+    );
+    let epoch = record_from(&cluster.runtime, &cluster.users, &cluster.c)
+        .shard
+        .epoch;
+    let replacement = super::adoption_takeover_native_tests::prepared_record(
+        &cluster.runtime,
+        &cluster.c,
+        &cluster.users,
+        &crate::metadata_records::recovery_operation_id(&retirement, epoch),
+    )
+    .expect("C prepared the retirement again under its epoch");
+    assert_eq!(
+        replacement.status,
+        crate::DfsPreparedOperationStatus::Committed,
+        "{replacement:?}"
+    );
+}
+
+/// The family of a file being moved is reserved from the body that creates
+/// the move's job: while the move waits on its destination, a write to the
+/// file is refused as busy, and the move completes with the generation it
+/// captured.
+#[test]
+fn native_write_to_a_moving_family_is_refused_busy_and_the_move_keeps_its_capture() {
+    let cluster = coordinator_on_a_switched_users_shard("native-custody-busy");
+    write(&cluster, "/users/moved", b"moved bytes");
+    let original = live_at(&cluster, &cluster.a, "users", "/users/moved").remove(0);
+    let call = start(
+        &cluster,
+        DfsNamespaceOperation::Rename {
+            from: "/users/moved".into(),
+            to: "/services/moved".into(),
+        },
+    );
+    let (pause, captured) = hold_phase(&cluster, |operation| {
+        matches!(operation, DfsNamespaceOperation::AdoptObjectAtPath { .. })
+    });
+    let DfsNamespaceOperation::AdoptObjectAtPath { object: moved, .. } =
+        phase_operation(&captured).clone()
+    else {
+        unreachable!("held the adoption");
+    };
+    let (held, _) = reservations(&cluster, &cluster.a, "users");
+    assert!(
+        matches!(held.as_slice(), [reservation]
+            if reservation.object_id == original.object_id
+                && reservation.expected_source == original
+                && reservation.state == crate::DfsSourceFamilyReservationState::Bound),
+        "the job's creation reserved the family: {held:?}"
+    );
+    let refused = cluster.runtime.client(&cluster.a).unwrap().posix_write_file(
+        "/users/moved",
+        b"other bytes",
+        crate::DfsWriteOptions::replicated_eventual(vec![cluster.a.clone()]),
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(crate::DfsPosixError::Dfs(crate::DfsError::Busy { .. }))
+        ),
+        "a write to the moving family is refused as busy: {refused:?}"
+    );
+    drop(pause);
+    call.recv_timeout(EVENT_BOUND)
+        .expect("the move completes")
+        .unwrap();
+    let live = live_at(&cluster, &cluster.b, "services", "/services/moved");
+    assert_eq!(live.len(), 1, "one file: {live:?}");
+    assert_eq!(live[0].object_id, original.object_id);
+    assert_eq!(live[0].version, moved.version, "the move kept its capture");
+    assert_eq!(read(&cluster, "/services/moved"), b"moved bytes");
+    assert!(live_at(&cluster, &cluster.a, "users", "/users/moved").is_empty());
+    assert_eq!(reservations(&cluster, &cluster.a, "users"), (Vec::new(), 1));
 }

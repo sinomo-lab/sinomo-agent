@@ -11,7 +11,6 @@ impl LocalSobjMetadataBackend {
     /// here. Those cases need the successor's normal admission and recovery.
     pub(super) fn can_pair_inline_successor(
         &self,
-        scope: &DfsPublicationOwnerScope,
         current: &DfsPreparedOperationRecord,
         next: &DfsPreparedOperationPayload,
     ) -> bool {
@@ -38,7 +37,9 @@ impl LocalSobjMetadataBackend {
                 .tables
                 .prepared_operation_evictions
                 .contains_key(&next.operation_id)
-            || crate::publication_guard::fenced_source_rows_refusal(scope, next).is_some()
+            // A declined pairing is not a refusal of the current request.
+            // Leave reporting the guard to the successor's own admission.
+            || self.tables.source_reservation_refusal(next).is_some()
         {
             return false;
         }

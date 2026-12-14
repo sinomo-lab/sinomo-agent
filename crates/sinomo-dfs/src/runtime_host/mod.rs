@@ -246,27 +246,6 @@ impl DfsSelectedOriginalDataFixture {
         *expected = Some(actual);
         Ok(())
     }
-
-    pub(crate) fn layout(&self) -> Result<Arc<crate::DfsSelectedOriginalDataLayout>, DfsRuntimeError> {
-        self.layout.lock().map_err(|_| DfsRuntimeError::Parse {
-            detail: "selected native fixture expectation poisoned".into(),
-        })?.clone().ok_or_else(|| DfsRuntimeError::Parse {
-            detail: "selected native fixture has no admitted actual owner yet".into(),
-        })
-    }
-
-    pub(crate) fn validate_retained(&self, owner: &DfsDataOwnerLock) -> Result<(), DfsRuntimeError> {
-        let expected = self.layout()?;
-        let actual = owner.selected_original_data_layout()?.ok_or_else(|| DfsRuntimeError::Parse {
-            detail: "selected native fixture cannot adopt an ordinary retained owner".into(),
-        })?;
-        if !Arc::ptr_eq(&expected, &actual) {
-            return Err(DfsRuntimeError::Parse {
-                detail: "selected native fixture retained another layout expectation".into(),
-            });
-        }
-        Ok(())
-    }
 }
 
 /// Read-only platform identity DATA for one actually held file handle.
@@ -2431,6 +2410,9 @@ pub(crate) async fn watch_dfs_primary_assignments(
             &local_node_id,
             &current,
         );
+        // A step parked on an undecided phase whose coordinator-shard or
+        // receiver record this changes runs again.
+        crate::maintenance::phase_resends::records_published(&data_root, &current);
         let unreadable =
             crate::maintenance::job_triggers::take_configuration_unreadable(&local_node_id);
         if let Ok(Some(shards)) = current.metadata_shards(&crate::sifs_file_system_id()) {

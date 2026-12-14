@@ -1503,11 +1503,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<crate::metadata_backend::native_prefix_history::NativePrefixHistoryIntake, DfsError>
     {
         self.check_cancelled("native prefix historical intake")?;
-        if !round.is_complete()
-            || Instant::now() >= deadline
-            || self.source_adoption.has_retained_custody_for_prefix_history()
-        {
-            return Err(DfsError::Metadata {message:"historical intake requires a complete private round, live intake budget and no retained source writer".into()});
+        if !round.is_complete() || Instant::now() >= deadline {
+            return Err(DfsError::Metadata {message:"historical intake requires a complete private round and live intake budget".into()});
         }
         let assignment =
             round

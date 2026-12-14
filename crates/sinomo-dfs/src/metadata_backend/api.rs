@@ -348,7 +348,6 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         file_system_id: &DfsFileSystemId,
         shard_id: &DfsMetadataShardId,
         digest: &crate::metadata_records::DfsPreparedOperationDigest,
-        source: Option<&crate::DfsSourceAdoptionWitness>,
         provider: Option<&crate::publication_guard::DfsPublicationExecutionProvider>,
         execution: Option<&crate::publication_guard::DfsPublicationExecutionOwners>,
         clustered: Option<&crate::DfsMetadataShardConfig>,
@@ -357,7 +356,6 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
             file_system_id,
             shard_id,
             digest,
-            source,
             provider,
             execution,
             clustered,
@@ -836,27 +834,6 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         object_id: &DfsObjectId,
     ) -> Result<DfsCrossShardVersionPinFence> {
         LocalSobjMetadataBackend::capture_cross_shard_source_pin_fence(self, object_id)
-    }
-
-    fn capture_source_adoption_source(
-        &mut self,
-        object_id: &DfsObjectId,
-        source_path: &str,
-    ) -> Result<DfsSourceAdoptionSourceCapture> {
-        self.capture_source_adoption_source_for_backend(object_id, source_path)
-    }
-
-    fn capture_source_adoption_job(&mut self, job_id: &str) -> Result<DfsSourceAdoptionJobCapture> {
-        self.capture_source_adoption_job_for_backend(job_id)
-    }
-
-    fn capture_source_adoption(
-        &mut self,
-        object_id: &DfsObjectId,
-        source_path: &str,
-        job_id: &str,
-    ) -> Result<DfsSourceAdoptionCapture> {
-        self.capture_source_adoption_for_backend(object_id, source_path, job_id)
     }
 
     fn capture_cross_shard_source_family(
@@ -1739,6 +1716,29 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         }
         self.current_tables_snapshot()?
             .move_destination_reservations_covering(file_system_id, path)
+    }
+
+    fn source_family_reservation_fences(
+        &self,
+        shard_id: &DfsMetadataShardId,
+        job_id: &str,
+    ) -> Result<bool> {
+        if shard_id != &self.shard_id {
+            return Err(MetadataBackendError::Serde(
+                "source reservation physical shard mismatch".into(),
+            ));
+        }
+        Ok(self
+            .current_tables_snapshot()?
+            .fencing_source_family_reservation(job_id)
+            .is_some())
+    }
+
+    fn adoption_outcome_on_shard(
+        &self,
+        scope: &crate::DfsPreparedOperationScope,
+    ) -> Result<crate::source_adoption::DfsSourceAdoptionOutcome> {
+        self.source_adoption_outcome(scope, None, None)
     }
 
     fn get_namespace_job(&self, job_id: &str) -> Result<Option<DfsNamespaceJobRecord>> {

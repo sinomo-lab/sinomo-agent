@@ -548,12 +548,6 @@ pub enum CommitAckFault {
     WrongSender,
 }
 
-#[derive(Clone, Copy)]
-pub enum SourceAdoptionFaultPhase {
-    Release,
-    InspectOutcome,
-}
-
 /// Only negative changes to a response captured from a genuine Fetch receiver.
 #[derive(Clone, Copy)]
 pub enum FetchReplyFault {
@@ -677,8 +671,6 @@ pub enum FaultAction {
     BudgetExhaustedForFirstCall,
     /// Fail this real call with the normal transient route error category.
     TransientRouteFailureBeforeDispatch,
-    /// Reject only a decoded actual source RPC subtype before dispatch.
-    BudgetExhaustedForSourcePhase(SourceAdoptionFaultPhase),
     /// Execute the real receiver and discard only its completed response.
     LoseReplyAfterDispatch,
     /// Retain real native Stage or Repair replies, then discard their delivery.
@@ -894,13 +886,6 @@ impl Fabric {
                                 && observation.dfs_request_id.is_some()
                         })
                     }
-                    FaultAction::BudgetExhaustedForSourcePhase(phase) => {
-                        if request.route != crate::source_adoption::SOURCE_ADOPTION_ROUTE { false }
-                        else { sinomo_object_serde::from_bytes::<crate::source_adoption::DfsSourceAdoptionRequest>(&request.body).is_ok_and(|actual| match phase {
-                            SourceAdoptionFaultPhase::Release => matches!(actual, crate::source_adoption::DfsSourceAdoptionRequest::Release { .. }),
-                            SourceAdoptionFaultPhase::InspectOutcome => matches!(actual, crate::source_adoption::DfsSourceAdoptionRequest::InspectOutcome { .. }),
-                        }) }
-                    }
                     _ => true,
                 }
         })?;
@@ -917,8 +902,7 @@ impl Fabric {
         }
         rule.remaining_hits -= 1;
         Some(match &rule.action {
-            FaultAction::BudgetExhaustedForSourcePhase(_)
-            | FaultAction::BudgetExhaustedForFirstCall => FaultAction::BudgetExhausted,
+            FaultAction::BudgetExhaustedForFirstCall => FaultAction::BudgetExhausted,
             _ => rule.action.clone(),
         })
     }
@@ -3922,12 +3906,6 @@ impl DfsTestRuntime {
         Ok(())
     }
 
-    pub(crate) fn selected_original_data_layout(&self, node: &NodeId) -> Result<Arc<crate::DfsSelectedOriginalDataLayout>, String> {
-        self.nodes[node].selected_original_fixture.as_ref()
-            .ok_or("native fixture did not select original DATA representation")?
-            .layout().map_err(|error| error.to_string())
-    }
-
     fn mount_node(&mut self, node: &NodeId) -> Result<(), String> {
         if self.nodes[node].reconciler.is_some() {
             return Err("duplicate live DFS test node".into());
@@ -5723,16 +5701,6 @@ impl DfsTestRuntime {
         .map(|result| result.response)
         .map_err(|e| e.to_string())
     }
-    pub fn pause_source_preparation(
-        &self,
-        coordinator: &NodeId,
-        point: crate::source_adoption_test::DfsSourcePausePoint,
-    ) -> Result<crate::source_adoption_test::DfsSourcePhasePause, String> {
-        crate::source_adoption_test::DfsSourcePhasePause::install_at(
-            self.data_dir(coordinator).root().to_owned(),
-            point,
-        )
-    }
     pub fn pause_remote_namespace_phase(
         &self,
         source: &NodeId,
@@ -6393,21 +6361,6 @@ impl DfsTestRuntime {
                 "unavailable: censored"
             },
         };
-        // Joined tasks can transfer unresolved effects into the same real
-        // retained actor/FD registry. That is a valid node stop, but final
-        // utility cleanup must preserve its storage and recovery inputs.
-        for node in self.nodes.values() {
-            if crate::source_adoption::retained_custody_blocks_cleanup(&node.data_dir.root())
-                .map_err(|error| error.to_string())?
-            {
-                // Leave closed false so the existing Drop error path keeps
-                // this TestDir. Never release the actual retained owner here.
-                return Err(format!(
-                    "DFS test storage remains owned by native source custody at {}",
-                    node.data_dir.root().display(),
-                ));
-            }
-        }
         self.closed = true;
         Ok(coverage)
     }

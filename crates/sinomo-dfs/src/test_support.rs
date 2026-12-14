@@ -39,10 +39,6 @@ pub use crate::native_shard_trace::{
 };
 pub use crate::posix::DfsDirectoryMoveScanRefusal;
 pub use crate::runtime_host::DfsStandingVerdictGate;
-pub use crate::source_adoption_test::{
-    DfsSourcePausePoint as DfsTestSourcePausePoint,
-    DfsSourcePreparationCapture as DfsTestSourcePreparationCapture,
-};
 pub use crate::test_runtime::{
     CapturedStageExchange as DfsTestCapturedStageExchange, CommitAckFault as DfsTestCommitAckFault,
     DfsTestControlPlaneProbe, DfsTestMaintenanceObservation, DfsTestNativeConfigurationFault,
@@ -50,7 +46,6 @@ pub use crate::test_runtime::{
     FaultRule as DfsTestFaultRule, NativeNamespaceReadCapture as DfsTestNamespaceReadCapture,
     Partition as DfsTestPartition, RpcObservation as DfsTestRpcObservation,
     RpcOrigin as DfsTestRpcOrigin, RpcPhase as DfsTestRpcPhase,
-    SourceAdoptionFaultPhase as DfsTestSourceAdoptionFaultPhase,
     StageExchangeCapture as DfsTestStageExchangeCapture, with_recorded_writes,
 };
 use crate::*;

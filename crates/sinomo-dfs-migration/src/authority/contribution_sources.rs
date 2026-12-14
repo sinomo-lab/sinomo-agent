@@ -265,6 +265,12 @@ impl TargetScope<'_> {
     /// Whether a recorded job of the source touches the target.
     pub(super) fn job_touches(&self, job: &DfsNamespaceJobRecord) -> bool {
         use DfsNamespaceJobFrame as Frame;
+        // A source family reservation is the source side's custody of a
+        // move, not work of its own: the move's job carries the destination
+        // and is reported parked when it waits on the target.
+        if job.kind == sinomo_dfs::DfsNamespaceJobKind::SourceFamilyReservation {
+            return false;
+        }
         if self.owns(&job.root_path)
             || job
                 .target_path
@@ -305,6 +311,7 @@ impl TargetScope<'_> {
                 old_path,
             } => self.owns_object(moved_object) || self.owns(old_path),
             Frame::CrossShardHardlinkAdopt { alias, .. } => self.owns_object(alias),
+            Frame::SourceFamilyReservation { .. } => false,
             Frame::CrossShardHardlinkTargetFenceInstall { fence, source_path } => {
                 self.owns(source_path)
                     || self.owns(&fence.root_path)

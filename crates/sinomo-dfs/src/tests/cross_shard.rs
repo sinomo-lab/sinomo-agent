@@ -6,6 +6,7 @@ mod closed_copies;
 mod destination_reservation;
 mod fence_commit;
 mod finish_after_birth;
+mod guard_release;
 mod job_events;
 mod namespace_counts;
 mod parent_counts;
@@ -97,26 +98,23 @@ pub(super) fn fail_native_adoption_carrier(
                 && command.routed_message.source_node_id == source
                 && command.routed_message.target_node_id == target
                 && let DfsNetworkMessage::NamespaceRequest(request) = &command.routed_message.message
-                && let DfsNamespaceOperation::AdoptObjectAtPath { source_offer, object, source_path, .. } = &request.operation
+                && let DfsNamespaceOperation::AdoptObjectAtPath { source: Some(reserved), object, source_path, .. } = &request.operation
                 && source_path == &from && object.path == to
             {
                 assert!(admission_held);
                 assert_eq!(request.file_system_id, file_system_id);
                 assert_eq!(request.requesting_node_id, source);
-                assert_eq!(source_offer.source_node_id, source);
-                assert_eq!(source_offer.target_config.primary_node_id, target);
-                assert_eq!(source_offer.destination, *object);
-                assert_eq!(source_offer.job_id, source_offer.job_offer.job_id);
-                assert_eq!(source_offer.job_offer.coordinator_node_id, source);
-                assert_eq!(source_offer.job_offer.job_config.file_system_id, file_system_id);
-                assert!(!source_offer.job_id.is_empty());
-                assert!(!source_offer.job_offer.job_digest.is_empty());
-                assert!(source_offer.job_offer.prefix.is_well_formed());
+                // Every move adopts its family from its reservation.
+                assert_eq!(reserved.expected_source.object_id, object.object_id);
+                assert!(!reserved.phase_id.is_empty());
+                assert!(!reserved.family_digest.is_empty());
+                assert!(!reserved.binding.job_id.is_empty());
+                let job_id = reserved.binding.job_id.clone();
                 let mut held = observed.lock().unwrap();
                 if let Some(original) = held.as_ref() {
-                    assert_eq!(original, &source_offer.job_id, "retry must retain its original job");
+                    assert_eq!(original, &job_id, "retry must retain its original job");
                 } else {
-                    *held = Some(source_offer.job_id.clone());
+                    *held = Some(job_id);
                 }
                 return Err(DfsError::Network {
                     message: "injected exact adoption carrier failure before target effects".into(),
@@ -3913,17 +3911,17 @@ fn sifs_cluster_posix_rejects_adoption_from_non_source_primary() {
             .unwrap();
         pause.release();
         let completed = original.join().unwrap();
-        captured.expect("original native job/source offer captured");
+        captured.expect("original native adoption captured");
         let rejected = outcome
             .unwrap()
-            .expect_err("the actual source offer rejects a different authenticated coordinator");
+            .expect_err("a reserved adoption rejects a different authenticated coordinator");
         assert_eq!(
             rejected,
             "network I/O error during shared DFS native service dispatch: invalid DFS runtime operation: metadata backend error: source adoption requester is not its original coordinator"
         );
         assert_eq!(
             unchanged, before,
-            "rejected signer cannot consume the real source/job offer or publish a destination"
+            "a rejected signer cannot claim the reservation or publish a destination"
         );
         assert_eq!(completed.unwrap().object_id, source.object_id);
     });

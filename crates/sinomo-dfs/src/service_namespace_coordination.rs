@@ -187,15 +187,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // The stamped shard must be the one that holds the job the phase
         // names, where the phase names it.
         let job_path: &str = match operation {
-            DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } => {
-                let job = &source_offer.job_offer.job_config;
-                if job.file_system_id != command.file_system_id || job.shard_id != stamp.shard_id {
-                    return Ok(Some(format!(
-                        "adoption offer's job shard {} is not its coordinator shard {}",
-                        job.shard_id, stamp.shard_id
-                    )));
-                }
-                return Ok(None);
+            DfsNamespaceOperation::AdoptObjectAtPath {
+                source: Some(source),
+                ..
+            } => &source.binding.job_root,
+            DfsNamespaceOperation::AdoptObjectAtPath { source: None, .. } => {
+                return Ok(Some("adoption names no source family reservation".into()));
             }
             DfsNamespaceOperation::ParentCountParticipant { participant, .. } => {
                 &participant.binding.root_path
@@ -641,6 +638,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .cross_shard_namespace_locks
             .blocks(file_system_id, &normalized);
         if blocked {
+            self.report_refusing_locks(file_system_id, &normalized, false);
             #[cfg(test)]
             if let Some((root, _)) = self.native_publication_owner_for_observation() {
                 crate::native_boundary_diagnostics::record(
@@ -698,6 +696,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .cross_shard_namespace_locks
             .blocks_lookup(file_system_id, &normalized);
         if blocked {
+            self.report_refusing_locks(file_system_id, &normalized, true);
             #[cfg(test)]
             if let Some((root, _)) = self.native_publication_owner_for_observation() {
                 crate::native_boundary_diagnostics::record(
@@ -717,6 +716,28 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
         Ok(())
+    }
+
+    /// Report the locks that refuse `path` to the refusal scope of the
+    /// request that meets them (see `maintenance/guard_waits.rs`).
+    pub(crate) fn report_refusing_locks(
+        &self,
+        file_system_id: &DfsFileSystemId,
+        path: &str,
+        lookup: bool,
+    ) {
+        for (job_id, shard_id) in self
+            .cross_shard_namespace_locks
+            .blocking_jobs(file_system_id, path, lookup)
+        {
+            crate::maintenance::guard_waits::report_refusing_guard(
+                crate::maintenance::guard_waits::DfsRefusingGuard::Lock {
+                    job_id,
+                    shard_id,
+                    path: path.to_owned(),
+                },
+            );
+        }
     }
 
     pub(crate) fn ensure_object_not_in_cross_shard_flight(

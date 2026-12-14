@@ -37,10 +37,12 @@
 //!   node's maintenance.
 //! - A caller without a host waits in place; it holds no admission.
 //!
-//! A job step that another move's guard or a fence on a row it writes refuses
-//! as busy stays Running. Its owner waits here until a job on the node ends or
-//! a fence that refused a publication is dropped; either marks it due and
-//! wakes the node's maintenance.
+//! A job step that another move's guard or a reservation fencing a row it
+//! writes refuses as busy stays Running. A guard of this node: its owner
+//! waits here until a job on the node ends or such a reservation is
+//! released; either marks it due and wakes the node's maintenance. A guard of another
+//! node: the step waits in `phase_resends.rs` for that node's notice of the
+//! guard's end, or for its re-send timer.
 //!
 //! A request that meets another request's running job at its own paths is a
 //! conflicting operation and waits here for a job on the node to end, then
@@ -50,9 +52,9 @@
 //! waits in place. The node's count of ended jobs, read before the request
 //! reads the job, keeps an end in between from being missed. A served
 //! request's wait also ends when the node's projection shows the shard that
-//! holds that job at another primary or epoch: a takeover moves the job
-//! elsewhere, so no end of it comes to this node, and the request then ends
-//! as one that met a lost primary does.
+//! holds that job at a higher epoch: a takeover moves the job elsewhere, so
+//! no end of it comes to this node, and the request then ends as one that
+//! met a lost primary does.
 //!
 //! A served namespace request has a driver of its own: the served call. While
 //! a call serves the request, across every phase it hands to its host,
@@ -153,7 +155,7 @@ pub(crate) fn served_request_driven(
     true
 }
 
-/// The owners whose job step a guard or fence refused as busy, or whose
+/// The owners whose job step a guard or reservation refused as busy, or whose
 /// request waits for another request's job to end, by node.
 static BUSY: Mutex<BTreeMap<NodeId, BTreeSet<Waiter>>> = Mutex::new(BTreeMap::new());
 
@@ -345,8 +347,8 @@ pub(crate) fn wait_for_release(node: &NodeId, job_id: &str, deadline: Option<Ins
 }
 
 /// `owner`'s job step on `node` was refused as busy by another move's guard
-/// or a fence: it runs again when a job on the node ends or such a fence is
-/// dropped.
+/// or a reservation of this node: it runs again when a job on the node ends
+/// or such a reservation is released.
 pub(crate) fn rerun_on_busy_release(node: &NodeId, root: PathBuf, owner: DfsReadOwner) {
     BUSY.lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -482,13 +484,6 @@ pub(crate) fn wait_for_job_end(
                 .unwrap_or_else(|error| error.into_inner()),
         };
     }
-}
-
-/// A fence that refused a publication was dropped. Fences are the process's,
-/// so every node's steps refused as busy run again.
-pub(crate) fn note_refusing_fence_dropped() {
-    let waiters = std::mem::take(&mut *BUSY.lock().unwrap_or_else(|error| error.into_inner()));
-    wake(waiters.into_values().flatten().collect());
 }
 
 fn wake(waiters: BTreeSet<Waiter>) {
@@ -672,9 +667,7 @@ mod tests {
         assert!(wait_for_job_end(&node, seen, None, None));
         let seen = jobs_ended(&node);
         assert!(rerun_on_job_end(&node, seen, root.clone(), owner.clone()));
-        // Another node's end leaves the wait; a refusing fence's drop, which
-        // other tests make, wakes every node's waiters, so the due owner is
-        // not checked here.
+        // Another node's end leaves the wait.
         note_busy_wait_event(&other);
         let soon = Some(Instant::now() + Duration::from_millis(50));
         assert!(
@@ -796,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_refused_as_busy_is_due_on_a_job_end_or_a_refusing_fence_drop() {
+    fn a_step_refused_as_busy_is_due_on_its_nodes_busy_wait_event() {
         let node = NodeId::from_legacy_named("job-claims-busy").unwrap();
         let other = NodeId::from_legacy_named("job-claims-busy-other").unwrap();
         let root = PathBuf::from("/nonexistent/job-claims-busy");
@@ -808,10 +801,6 @@ mod tests {
             "another node's job end"
         );
         note_busy_wait_event(&node);
-        assert!(crate::read_handoff::due_owners(&root).contains(&owner));
-        crate::read_handoff::forget(&root, &owner);
-        rerun_on_busy_release(&node, root.clone(), owner.clone());
-        note_refusing_fence_dropped();
         assert!(crate::read_handoff::due_owners(&root).contains(&owner));
         crate::read_handoff::forget(&root, &owner);
     }

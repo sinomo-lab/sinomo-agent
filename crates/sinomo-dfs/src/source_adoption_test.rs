@@ -1,22 +1,12 @@
-//! Shared interception of an actual native source phase, never synthetic proof.
+//! Shared interception of an actual native target phase, never synthetic proof.
 use crate::DfsMessageCommand;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum DfsSourcePausePoint {
     TargetDispatch,
-    SourceAcquired,
-    BeforeSourceRegistration,
-    BeforeBind,
-}
-#[derive(Clone, Debug)]
-pub struct DfsSourcePreparationCapture {
-    pub(crate) plan: crate::source_adoption::SourcePreparationPlan,
-    pub(crate) token: crate::source_adoption::SourcePreparationToken,
-    pub(crate) job_offer: Option<crate::source_adoption::DfsSourceAdoptionJobOffer>,
 }
 #[derive(Clone, Debug)]
 enum Capture {
     Target(DfsMessageCommand),
-    Preparation(DfsSourcePreparationCapture),
 }
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -65,16 +55,6 @@ impl DfsSourcePhasePause {
     pub fn wait_captured(&self, budget: Duration) -> Result<DfsMessageCommand, String> {
         match self.wait(budget)? {
             Capture::Target(command) => Ok(command),
-            _ => Err("captured source preparation rather than target command".into()),
-        }
-    }
-    pub fn wait_preparation(
-        &self,
-        budget: Duration,
-    ) -> Result<DfsSourcePreparationCapture, String> {
-        match self.wait(budget)? {
-            Capture::Preparation(capture) => Ok(capture),
-            _ => Err("captured target command rather than source preparation".into()),
         }
     }
     fn wait(&self, budget: Duration) -> Result<Capture, String> {
@@ -140,25 +120,6 @@ pub(crate) fn capture_and_pause(
         root,
         DfsSourcePausePoint::TargetDispatch,
         Capture::Target(command.clone()),
-        runtime,
-    );
-}
-pub(crate) fn capture_preparation_and_pause(
-    root: &Path,
-    point: DfsSourcePausePoint,
-    plan: &crate::source_adoption::SourcePreparationPlan,
-    token: &crate::source_adoption::SourcePreparationToken,
-    job_offer: Option<&crate::source_adoption::DfsSourceAdoptionJobOffer>,
-    runtime: &tokio::runtime::Handle,
-) {
-    capture_at(
-        root,
-        point,
-        Capture::Preparation(DfsSourcePreparationCapture {
-            plan: plan.clone(),
-            token: token.clone(),
-            job_offer: job_offer.cloned(),
-        }),
         runtime,
     );
 }

@@ -26,6 +26,9 @@ mod fresh_admission_native_tests;
 #[cfg(test)]
 mod prestage_native_tests;
 
+#[cfg(test)]
+mod resend_record_watch_tests;
+
 /// A complete replacement carried in memory or in an unbound private file.
 pub(crate) enum DfsWriteBody {
     Bytes(Vec<u8>),
@@ -3442,11 +3445,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     }
 
     /// Send a held write again with `send`, ended by an answer arriving for
-    /// this requester or by a record of the write's shard that names another
-    /// primary or epoch than `record`. The caller's settle then reads that
-    /// answer or follows that record: it is never held by a call that
-    /// neither can end. An ended send may have reached its primary, so it
-    /// is reported as possibly applied.
+    /// this requester or by a record of the write's shard at a higher epoch
+    /// than `record`. The caller's settle then reads that answer or follows
+    /// that record: it is never held by a call that neither can end. An
+    /// ended send may have reached its primary, so it is reported as
+    /// possibly applied.
     fn with_resend_ended_by_answer_or_record<R>(
         &mut self,
         record: &DfsMetadataShardConfig,
@@ -4931,9 +4934,9 @@ fn fresh_namespace_node_constraints_compare_as_sets() {
     assert!(!placement_node_constraints_match(&[a], &[]));
 }
 
-/// Ends a held write's send once the write's shard has a record naming
-/// another primary or epoch than the one it was sent under. It waits on the
-/// configuration's own changes and stops when dropped.
+/// Ends a held write's send once the requester's publication holds a record
+/// of the write's shard at a higher epoch than the one it was sent under. It
+/// waits on the configuration's own changes and stops when dropped.
 struct DfsResendRecordWatch {
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
@@ -4953,8 +4956,7 @@ impl DfsResendRecordWatch {
                 if watch
                     .held_shard_record(&sent_under.file_system_id, &sent_under.shard_id)
                     .is_some_and(|current| {
-                        current.epoch != sent_under.epoch
-                            || current.primary_node_id != sent_under.primary_node_id
+                        crate::service_record_follow::record_moved_past(&sent_under, &current)
                     })
                 {
                     ended.cancel();

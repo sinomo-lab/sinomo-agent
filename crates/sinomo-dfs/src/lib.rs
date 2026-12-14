@@ -108,6 +108,11 @@ mod metadata_read_snapshot;
 mod metadata_receipt;
 mod metadata_record_codec;
 mod metadata_records;
+pub use metadata_records::{
+    DfsDirectoryRootBinding, DfsSourceAdoptionBinding, DfsSourceFamilyRef,
+    DfsSourceFamilyReservation,
+    DfsSourceFamilyReservationOutcome, DfsSourceFamilyReservationState,
+};
 pub use metadata_records::{DfsParentCountAction, DfsParentCountBinding, DfsParentCountOutcome, DfsParentCountParticipant, DfsParentCountPhase, DfsParentCountPlan, DfsParentCountReceipt, DfsParentCountRejection, DfsParentCountState};
 mod metadata_rejection;
 mod metadata_replay;
@@ -175,6 +180,7 @@ mod posix;
 mod posix_model;
 mod posix_object;
 mod posix_path;
+mod prepare_recovery_holds;
 mod protocol;
 mod read_handoff;
 mod renewable_lease;
@@ -190,7 +196,7 @@ mod source_adoption_test;
 #[cfg(any(test, feature = "test-support"))]
 pub use source_adoption_test::DfsSourcePhasePause;
 mod source_adoption;
-pub use source_adoption::{DfsSourceAdoptionOffer, DfsSourceAdoptionWitness};
+pub use source_adoption::DfsSourceAdoptionWitness;
 mod publication_guard;
 mod routes;
 mod runtime_admission;
@@ -590,7 +596,6 @@ pub use metadata_api::{
 pub use metadata_backend::{
     DFS_METADATA_WRITE_SET_MEMBER_STATE_FORMAT, DfsMetadataPendingWriteSetAdd,
     DfsMetadataTakeoverPromise, DfsMetadataTakeoverPromiseEnd, DfsMetadataWriteSetMemberState,
-    DfsSourceAdoptionCapture, DfsSourceAdoptionJobCapture, DfsSourceAdoptionSourceCapture,
     LocalSobjMetadataBackend,
 };
 pub use metadata_error::{
@@ -850,7 +855,8 @@ pub use protocol::{
     DfsNamespaceObjectPrecondition, DfsNamespaceOperation, DfsNamespacePosixError,
     DfsNamespaceResponse, DfsNamespaceResult, DfsNamespaceShardCursor, DfsNetworkMessage,
     DfsOwnerWriteContent, DfsPosixCoordinationResult, DfsPreparedHolderContent,
-    DfsPrimaryVerificationRequest, DfsReadData, DFS_SINGLE_ROUND_CONTENT_MAX_BYTES,
+    DfsJobGuard, DfsJobGuardKind, DfsJobGuardReleased, DfsPrimaryVerificationRequest,
+    DfsReadData, DFS_SINGLE_ROUND_CONTENT_MAX_BYTES,
     DfsReadRangeData, DfsReadRequest, DfsReadResponse, DfsReadResult, DfsRepairReplicaCommand,
     DfsRepairReplicaResponse, DfsRoutedMessage, DfsStableNamespaceOperationReceipt,
     DfsStableNamespaceOperationReconciliation, DfsStableNamespaceReconciliationRequest,

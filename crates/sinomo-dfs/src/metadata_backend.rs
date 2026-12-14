@@ -3504,10 +3504,6 @@ pub use write_set_member_state::{
 };
 
 mod source_adoption;
-pub(crate) use source_adoption::DfsSourceAdoptionWriterCustody;
-pub use source_adoption::{
-    DfsSourceAdoptionCapture, DfsSourceAdoptionJobCapture, DfsSourceAdoptionSourceCapture,
-};
 
 mod namespace_prepare;
 pub(crate) mod prepared_operation;

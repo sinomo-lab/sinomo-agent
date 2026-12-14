@@ -373,14 +373,19 @@ impl DfsNamespaceJobRecord {
     /// Structural boundary only: DirStart has planned the original root, but
     /// its adoption and source completion are both still pending. The source
     /// cancellation owner must separately prove that no target can apply it.
-    pub(crate) fn initial_directory_root_adoption(&self) -> Option<&DfsObjectMetadata> {
+    /// A move that declared parent participants also binds the root to their
+    /// declared source; one without them has no other record of it.
+    pub(crate) fn pending_directory_root_adoption(&self) -> Option<&DfsObjectMetadata> {
         let [
             DfsNamespaceJobFrame::CrossShardDirFinish { source_root, count_plan: Some(counts) },
             DfsNamespaceJobFrame::CrossShardDirScan { source_path, target_path, cursor: None },
             DfsNamespaceJobFrame::CrossShardComplete { moved_object: completion, old_path: completion_source },
             DfsNamespaceJobFrame::CrossShardAdopt { moved_object, old_path, promotion_alias: None, .. },
         ] = self.pending_frames.as_slice() else { return None; };
-        let original = &counts.parent_participants.as_ref()?.participants.first()?.binding.source;
+        let declared = match counts.parent_participants.as_ref() {
+            Some(plan) => Some(&plan.participants.first()?.binding.source),
+            None => None,
+        };
         (self.kind == DfsNamespaceJobKind::RenameDirectoryAcrossShardPrimaries
             && self.processed_object_count == 1
             && source_root == &self.root_path && source_path == source_root
@@ -388,8 +393,19 @@ impl DfsNamespaceJobRecord {
             && self.target_path.as_ref() == Some(target_path)
             && &moved_object.path == target_path && moved_object == completion
             && moved_object.kind == DfsObjectKind::Directory
-            && original.object_id == moved_object.object_id)
+            && declared.is_none_or(|original| original.object_id == moved_object.object_id))
             .then_some(moved_object)
+    }
+
+    /// [`Self::pending_directory_root_adoption`] of a move whose parent
+    /// participants were declared: withdrawing them is its cancellation.
+    pub(crate) fn initial_directory_root_adoption(&self) -> Option<&DfsObjectMetadata> {
+        self.directory_move_counts()
+            .ok()
+            .flatten()
+            .and_then(|counts| counts.parent_participants.as_ref())
+            .filter(|plan| !plan.participants.is_empty())?;
+        self.pending_directory_root_adoption()
     }
 }
 

@@ -442,7 +442,8 @@ fn crossing_jobs_each_read_the_others_primary_and_both_complete() {
                     DfsReadOwner::request(&origin.requester_node_id, &origin.request_id)
                 });
                 format!(
-                    "job waits {} parked {}, request waits {:?} parked {:?}",
+                    "job waits {} parked {}, request waits {:?} parked {:?}, steps parked {:?}, \
+                     timer re-sends {:?}",
                     crate::read_handoff::waiting(root, &job_owner(job)),
                     crate::read_handoff::parked(root, &job_owner(job)),
                     request
@@ -451,6 +452,8 @@ fn crossing_jobs_each_read_the_others_primary_and_both_complete() {
                     request
                         .as_ref()
                         .map(|owner| crate::read_handoff::parked(root, owner)),
+                    crate::maintenance::phase_resends::parked_owners(root),
+                    crate::maintenance::phase_resends::timer_resends_for_test(root),
                 )
             };
             let pending = |node: &NodeId| {
@@ -484,6 +487,18 @@ fn crossing_jobs_each_read_the_others_primary_and_both_complete() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    // No refused step waited for its timer after the guard that refused it
+    // ended: each such guard's notice reached it.
+    let resends = |root: &std::path::Path| {
+        crate::maintenance::phase_resends::timer_resends_for_test(root)
+    };
+    eprintln!(
+        "guard notice timer re-sends (missed, held): R {:?}, S {:?}",
+        resends(&root_r),
+        resends(&root_s)
+    );
+    assert_eq!(resends(&root_r).0, 0, "R missed a guard's notice");
+    assert_eq!(resends(&root_s).0, 0, "S missed a guard's notice");
     for path in [
         format!("{to_r}/alias"),
         format!("{to_r}/peer-alias"),

@@ -91,7 +91,6 @@ The implementation differs from these requirements:
   nothing cancels it.
 - On a shard that has not switched, an epoch change also advances the store
   generation, which makes the metadata service reopen.
-- Cross-shard source-adoption sessions exist only in memory.
 
 These existing properties support the design:
 
@@ -106,6 +105,10 @@ These existing properties support the design:
   promotions for committed intents.
 - Namespace requests, request receipts, jobs and advisory locks are rows in the
   replicated tables.
+- A cross-shard move keeps its custody of each family it moves in a
+  reservation row on that family's source shard, which every copy of the
+  shard fences the family from, so a successor of any of the move's roles
+  finishes the move from the rows.
 
 ## Design
 

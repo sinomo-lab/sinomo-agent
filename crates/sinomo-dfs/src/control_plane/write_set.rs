@@ -50,6 +50,8 @@ mod commit_native_tests;
 #[cfg(test)]
 mod crossing_native_tests;
 #[cfg(test)]
+mod directory_move_takeover_native_tests;
+#[cfg(test)]
 mod follow_native_tests;
 #[cfg(test)]
 mod held_answer_native_tests;
@@ -67,6 +69,8 @@ mod native_tests;
 mod participant_takeover_native_tests;
 #[cfg(test)]
 mod read_handoff_native_tests;
+#[cfg(test)]
+mod recovery_hold_native_tests;
 #[cfg(test)]
 mod takeover_driver_native_tests;
 #[cfg(test)]
