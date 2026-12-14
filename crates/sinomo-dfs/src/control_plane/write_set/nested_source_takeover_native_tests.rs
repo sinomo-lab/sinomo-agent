@@ -1354,3 +1354,100 @@ fn native_nested_reservation_row_alone_refuses_a_body_on_its_family_at_the_succe
         "{outcome:?}"
     );
 }
+
+/// N's answer to `request`, sent as A, the coordinator shard's primary.
+fn answer_as_coordinator(fixture: &Nested, request: &Request) -> Response {
+    let request = sinomo_core::network::ObjectRpcRequest::encode_body(
+        crate::source_adoption::SOURCE_ADOPTION_ROUTE,
+        crate::DFS_RPC_CATEGORY,
+        request,
+    )
+    .unwrap();
+    fixture
+        .cluster
+        .runtime
+        .rpc_request(&fixture.cluster.a, &fixture.n, request, EVENT_BOUND)
+        .unwrap()
+        .decode_body::<Response>()
+        .unwrap()
+}
+
+/// With g's reservation Bound at N and its adoption held, A asks N, as the
+/// move's coordinator, for steps that give no claim back: to give the bound
+/// reservation up, to claim it, and to bind it again at its next attempt.
+/// N refuses each with its typed refusal and writes nothing; the move then
+/// completes once, and N publishes each step of the reservation once.
+#[test]
+fn native_nested_source_refuses_a_coordinator_step_that_gives_no_claim_back() {
+    let fixture = nested_source_cluster("native-nested-step-refused");
+    let Nested { cluster, n, .. } = &fixture;
+    let g = TREE[3];
+    let original = tree_at_primaries(&fixture);
+    let target = destination(g);
+    let at_n = watch(&cluster.runtime, n, g, |_| false);
+    let moving = move_dir(cluster);
+    let (held_adoption, _) = hold_phase(cluster, |operation| {
+        matches!(operation, DfsNamespaceOperation::AdoptObjectAtPath { object, .. }
+            if object.path == target)
+    });
+    let row = nested_reservation(&fixture, n, g).expect("N holds g's reservation");
+    assert_eq!((row.attempt, &row.state), (0, &State::Bound));
+    let given_up = DfsSourceFamilyReservation {
+        state: State::Released {
+            outcome: crate::DfsSourceFamilyReservationOutcome::Cancelled,
+        },
+        ..row.clone()
+    };
+    let claimed = DfsSourceFamilyReservation {
+        state: State::Claimed {
+            target: crate::DfsPreparedOperationScope {
+                file_system_id: fixture.nested.file_system_id.clone(),
+                shard_id: crate::DfsMetadataShardId::new("services"),
+                owner_epoch: 1,
+                operation_id: "coordinator-claim".into(),
+            },
+        },
+        ..row.clone()
+    };
+    let bound_again = DfsSourceFamilyReservation {
+        attempt: 1,
+        ..row.clone()
+    };
+    for next in [given_up, claimed, bound_again] {
+        let answer = answer_as_coordinator(
+            &fixture,
+            &Request::StepReservation {
+                address: address_of(&fixture, &row),
+                next: Box::new(next.clone()),
+            },
+        );
+        assert!(
+            matches!(answer, Response::ReservationStepRefused),
+            "N refuses the step to {next:?}: {answer:?}"
+        );
+        assert_eq!(
+            nested_reservation(&fixture, n, g).as_ref(),
+            Some(&row),
+            "the refused step leaves the row as it was"
+        );
+    }
+    drop(held_adoption);
+    moving
+        .recv_timeout(EVENT_BOUND)
+        .expect("the move ends")
+        .unwrap();
+    moved_once(&fixture, &original, n, &cluster.b);
+    let steps = at_n.steps();
+    assert!(
+        matches!(
+            steps.as_slice(),
+            [
+                (0, State::Bound),
+                (0, State::Claimed { .. }),
+                (0, State::Released { .. })
+            ]
+        ),
+        "{steps:?}"
+    );
+    one_body_per_step(&at_n.bodies());
+}

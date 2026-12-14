@@ -276,12 +276,13 @@ impl DfsSourceAdoptionActor {
     /// names, at this node as its source shard's current primary, under the
     /// shard's exact mutation admission. Only the current primary of the
     /// reservation's coordinator shard may call: the shard the capture names,
-    /// or the one the row records.
+    /// or the one the row records. The answer is the reservation as the call
+    /// left it, or the refusal of a step that is no claim given back.
     pub(super) fn coordinator_reservation_call(
         &self,
         caller: &NodeId,
         request: &DfsSourceAdoptionRequest,
-    ) -> Result<DfsReservationView> {
+    ) -> Result<DfsSourceAdoptionRpcResponse> {
         let (address, coordinator) = match request {
             DfsSourceAdoptionRequest::CaptureReservation { capture } => {
                 (&capture.address, Some(&capture.coordinator_shard_id))
@@ -326,12 +327,20 @@ impl DfsSourceAdoptionActor {
                     check_coordinator(&reservation.coordinator_shard_id)
                         .map_err(crate::DfsError::from)?;
                 }
-                match request {
+                let view = match request {
                     DfsSourceAdoptionRequest::CaptureReservation { capture } => {
                         service.capture_source_family_reservation(&source, capture)
                     }
                     DfsSourceAdoptionRequest::StepReservation { address, next } => {
-                        service.step_source_family_reservation(&source, &address.phase_id, next)
+                        let Some(view) = service.step_source_family_reservation(
+                            &source,
+                            &address.phase_id,
+                            next,
+                        )?
+                        else {
+                            return Ok(DfsSourceAdoptionRpcResponse::ReservationStepRefused);
+                        };
+                        Ok(view)
                     }
                     DfsSourceAdoptionRequest::CompleteReservation {
                         address,
@@ -347,7 +356,8 @@ impl DfsSourceAdoptionActor {
                         service.settle_source_family_reservation(&source, &address.phase_id)
                     }
                     _ => Ok(current),
-                }
+                };
+                view.map(DfsSourceAdoptionRpcResponse::ReservationView)
             },
         )
         .map_err(error)?
@@ -775,15 +785,20 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
 
     /// Take `phase_id`'s reservation to `next` on this service's primary
     /// copy of `source`: a claim given back once its adoption proved
-    /// inactive, or a bound reservation given back as cancelled. A step
-    /// already taken answers as it stands.
+    /// inactive, bound again at its next attempt. A claim already given back
+    /// answers as it stands. `None` refuses any other step and writes
+    /// nothing: a coordinator gives a reservation up only in its own job's
+    /// body, on its own shard.
     pub(crate) fn step_source_family_reservation(
         &mut self,
         source: &DfsMetadataShardConfig,
         phase_id: &str,
         next: &crate::DfsSourceFamilyReservation,
-    ) -> std::result::Result<DfsReservationView, crate::DfsError> {
+    ) -> std::result::Result<Option<DfsReservationView>, crate::DfsError> {
         use crate::DfsSourceFamilyReservationState as State;
+        if next.state != State::Bound {
+            return Ok(None);
+        }
         let view = self.publish_from_current_rows(|service| {
             let current = service.source_family_reservation_view(phase_id)?;
             let (Some(row), Some(reservation)) = (current.row.as_deref(), current.reservation()?)
@@ -793,22 +808,11 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 });
             };
             if reservation == next {
-                return Ok(current);
+                return Ok(Some(current));
             }
-            let allowed = matches!(
-                (&reservation.state, &next.state),
-                (State::Claimed { .. }, State::Bound)
-                    | (
-                        State::Bound,
-                        State::Released {
-                            outcome: crate::DfsSourceFamilyReservationOutcome::Cancelled
-                        }
-                    )
-            );
-            if !allowed || !reservation.may_become(next) {
-                return Err(crate::DfsError::Metadata {
-                    message: "reservation step is no step its coordinator takes".into(),
-                });
+            if !matches!(reservation.state, State::Claimed { .. }) || !reservation.may_become(next)
+            {
+                return Ok(None);
             }
             let next_row = row.with_source_family_reservation(next.clone());
             service.publish_metadata_effects_on_shard(
@@ -820,13 +824,15 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 }],
             )?;
             let family = current.family.clone().filter(|_| next.fences());
-            Ok(DfsReservationView {
+            Ok(Some(DfsReservationView {
                 row: Some(Box::new(next_row)),
                 family,
                 ..Default::default()
-            })
+            }))
         })?;
-        self.note_reservation_fence_ended(&view);
+        if let Some(view) = &view {
+            self.note_reservation_fence_ended(view);
+        }
         Ok(view)
     }
 

@@ -60,7 +60,11 @@ pub(crate) enum DfsSourceAdoptionRequest {
     CaptureReservation {
         capture: Box<reservation::DfsSourceFamilyCapture>,
     },
-    /// A move's coordinator gives a claim back, or a bound reservation up.
+    /// A move's coordinator gives a claim back: `next` is the claimed
+    /// reservation bound again at its next attempt, once the destination
+    /// reported every prepare of the claimed adoption inactive. The source
+    /// takes no other step from a coordinator: it answers any other `next`
+    /// with [`DfsSourceAdoptionRpcResponse::ReservationStepRefused`].
     StepReservation {
         address: reservation::DfsReservationAddress,
         next: Box<crate::DfsSourceFamilyReservation>,
@@ -91,6 +95,9 @@ pub(crate) enum DfsSourceAdoptionRpcResponse {
     },
     /// A reservation as its source shard's primary holds it after the call.
     ReservationView(reservation::DfsReservationView),
+    /// The source refused a coordinator's reservation step that is no claim
+    /// given back of the reservation as it stands, and wrote nothing.
+    ReservationStepRefused,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -273,9 +280,9 @@ impl DfsSourceAdoptionActor {
             | DfsSourceAdoptionRequest::CaptureReservation { .. }
             | DfsSourceAdoptionRequest::StepReservation { .. }
             | DfsSourceAdoptionRequest::CompleteReservation { .. }
-            | DfsSourceAdoptionRequest::SettleReservation { .. } => self
-                .coordinator_reservation_call(authenticated_source, &request)
-                .map(DfsSourceAdoptionRpcResponse::ReservationView),
+            | DfsSourceAdoptionRequest::SettleReservation { .. } => {
+                self.coordinator_reservation_call(authenticated_source, &request)
+            }
             DfsSourceAdoptionRequest::ClaimReservation {
                 phase_id,
                 source_shard_id,
