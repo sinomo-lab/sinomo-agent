@@ -2963,6 +2963,24 @@ fn native_missing_commit_content_case(delay_materialization: bool) {
         panic!("actual Stage reply waits in its native incoming queue before W2")
     };
     assert_eq!((durable_receipts, required_receipts), (1, 2));
+    // The real Stage reply is already in the inbox. Exclude fresh
+    // transfers before processing it can wake background repair. Blocking
+    // them only at deletion leaves a transfer that has already dispatched
+    // free to restore the missing bytes before CommitVersion arrives.
+    for route in [
+        crate::DFS_DATA_STAGE_BLOB_ROUTE,
+        crate::DFS_DATA_REPAIR_REPLICA_ROUTE,
+    ] {
+        runtime.install_fault(crate::test_support::DfsTestFaultRule {
+            source: Some(owner.clone()),
+            target: Some(replica.clone()),
+            route: Some(route.into()),
+            call_id: None,
+            origin: Some(crate::test_support::DfsTestRpcOrigin::RegisteredHost),
+            remaining_hits: 32,
+            action: crate::test_support::DfsTestFaultAction::BudgetExhausted,
+        });
+    }
     struct ReleaseOriginalPublication(Arc<tokio::sync::Semaphore>);
     impl Drop for ReleaseOriginalPublication {
         fn drop(&mut self) { self.0.add_permits(32); }
@@ -3148,22 +3166,6 @@ fn native_missing_commit_content_case(delay_materialization: bool) {
         .read_manifest(request.object_id.as_str(), version.as_str())
         .unwrap();
     assert_eq!(manifest.content_hash, content_hash(&bytes));
-    // Exclude repairing traffic before the destructive control; otherwise
-    // maintenance can restore the real blob before the negative Commit RPC.
-    for route in [
-        crate::DFS_DATA_STAGE_BLOB_ROUTE,
-        crate::DFS_DATA_REPAIR_REPLICA_ROUTE,
-    ] {
-        runtime.install_fault(crate::test_support::DfsTestFaultRule {
-            source: Some(owner.clone()),
-            target: Some(replica.clone()),
-            route: Some(route.into()),
-            call_id: None,
-            origin: Some(crate::test_support::DfsTestRpcOrigin::RegisteredHost),
-            remaining_hits: 32,
-            action: crate::test_support::DfsTestFaultAction::BudgetExhausted,
-        });
-    }
     target
         .content()
         .debug_remove_loose_blob(&manifest.content_hash)
