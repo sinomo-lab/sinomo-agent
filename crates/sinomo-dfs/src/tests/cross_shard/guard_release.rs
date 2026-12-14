@@ -1063,3 +1063,67 @@ fn guard_release_a_request_read_refused_by_a_lock_runs_when_the_lock_ends() {
 fn guard_release_a_request_read_whose_notice_is_lost_is_sent_again_by_the_timer() {
     request_read_refusal("native-guard-release-request-read-lost", true);
 }
+
+/// A directory move whose root adoption is rejected definitely ends with that
+/// answer. R moves /rdir2 into /services/p for a caller on U, while S's move
+/// of /services/p, held at its adoption on U, fences it: S refuses the root
+/// adoption as busy, and once S's move finishes, the parent is gone and S
+/// rejects the adoption with MissingParent. The move has no parent-count
+/// participants; it fails with that answer, its source stays, and the
+/// caller's request, sent again under its operation id, gets the answer.
+#[test]
+fn a_directory_move_whose_root_adoption_lost_its_parent_fails_with_that_answer() {
+    let (mut cluster, _) = disjoint_shard_cluster("native-guard-release-missing-parent");
+    let (r, s, u) = (
+        cluster.replica_node.clone(),
+        cluster.services_primary_node.clone(),
+        cluster.users_primary_node.clone(),
+    );
+    set_first_backoff_for_test(&root_of(&cluster, &r), NEVER);
+    let options = write_options(&cluster);
+    cluster.replica.posix_mkdir("/rdir2").unwrap();
+    cluster
+        .replica
+        .posix_write_file("/rdir2/child", b"child", options)
+        .unwrap();
+    cluster.replica.posix_mkdir("/services/p").unwrap();
+    let operation = sinomo_core::Id::generate().to_string();
+    let pause = cluster._runtime.pause_remote_namespace_phase(&r).unwrap();
+    let mut caller = cluster._runtime.client(&u).unwrap();
+    let moving = std::thread::spawn({
+        let operation = operation.clone();
+        move || {
+            let answer =
+                caller.posix_rename_with_operation_id("/rdir2", "/services/p/sub", &operation);
+            (caller, answer)
+        }
+    });
+    pause
+        .wait_captured(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
+        .expect("the move's root adoption is held");
+    let job = job_at(&cluster, &r, "/rdir2").job_id;
+    let held = HeldMove::start(&cluster, &s, &s, "/services/p", "/users/p", |operation| {
+        matches!(operation, DfsNamespaceOperation::AdoptObjectAtPath { object, .. }
+            if object.path == "/users/p")
+    });
+    release_paused_job(&cluster, pause);
+    wait_parked_on_refusal(&cluster, &job);
+    held.finish().expect("the fencing move finishes");
+    let ended = wait_job_ended(&cluster, &job);
+    assert_eq!(ended.status, DfsNamespaceJobStatus::Failed, "{ended:?}");
+    let (mut caller, first) = moving.join().unwrap();
+    let answer = match first {
+        Err(DfsPosixError::Dfs(DfsError::Busy { .. })) => {
+            caller.posix_rename_with_operation_id("/rdir2", "/services/p/sub", &operation)
+        }
+        other => other,
+    };
+    assert!(
+        matches!(&answer, Err(DfsPosixError::MissingParent { path }) if path == "/services/p"),
+        "the caller gets the move's answer: {answer:?}"
+    );
+    assert!(node_store_object_at(&cluster._runtime, &r, "/rdir2/child").is_some());
+    assert!(node_store_object_at(&cluster._runtime, &u, "/users/p/sub").is_none());
+    drop(caller);
+    cluster.close();
+}

@@ -285,7 +285,7 @@ impl DfsSourceAdoptionActor {
     ) -> crate::posix_model::Result<bool> {
         let initial_file = job.kind == crate::DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries
             && job.processed_object_count == 0 && destination.kind == crate::DfsObjectKind::File;
-        let initial_directory = job.initial_directory_root_adoption() == Some(destination);
+        let initial_directory = job.pending_directory_root_adoption() == Some(destination);
         if (!initial_file && !initial_directory)
             || job.status != DfsNamespaceJobStatus::Running || job.root_path != source_path
         {
