@@ -1064,6 +1064,111 @@ fn native_retired_move_then_replaced_finishes_from_its_reservation() {
     );
 }
 
+/// A file move whose coordinator A retired the source and was lost before
+/// any member learned that the retirement committed: C holds the body A
+/// prepared, still prepared at A's epoch, and the reservation still claimed.
+/// C takes the users shard over with no recovery pass of its own and runs
+/// the move's step: it finds the claim, asks B for the claimed adoption's
+/// outcome and finishes the retirement A prepared under its own epoch. The
+/// move finishes once, and the reservation is settled with it.
+#[test]
+fn native_retirement_a_lost_coordinator_prepared_is_finished_under_its_successors_epoch() {
+    let cluster = coordinator_on_a_switched_users_shard("native-custody-prepared-retirement");
+    write(&cluster, "/users/moved", b"moved bytes");
+    let (stopped, go_on, stop) = stop_before_body(&cluster, &cluster.a, |payload| {
+        records_adoption_step(payload, "/users/moved")
+    });
+    let call = start(
+        &cluster,
+        DfsNamespaceOperation::Rename {
+            from: "/users/moved".into(),
+            to: "/services/moved".into(),
+        },
+    );
+    stopped
+        .recv_timeout(EVENT_BOUND)
+        .expect("A finishes the move's adoption");
+    let adopted = live_at(&cluster, &cluster.b, "services", "/services/moved").remove(0);
+    assert!(
+        live_at(&cluster, &cluster.a, "users", "/users/moved").is_empty(),
+        "A retired the source"
+    );
+    let prepared = super::adoption_takeover_native_tests::prepared_operations(
+        &cluster.runtime,
+        &cluster.c,
+        &cluster.users,
+    );
+    let retirement = prepared
+        .iter()
+        .find(|(id, _)| id.starts_with("source-eviction:"))
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(|| panic!("C holds A's retirement as prepared: {prepared:?}"));
+    let (held, _) = reservations(&cluster, &cluster.c, "users");
+    assert!(
+        matches!(held.as_slice(), [reservation]
+            if matches!(reservation.state, crate::DfsSourceFamilyReservationState::Claimed { .. })),
+        "C holds the reservation claimed: {held:?}"
+    );
+    cluster
+        .runtime
+        .skip_takeover_activation_reconciliation(&cluster.c, true);
+    c_takes_over(
+        &cluster,
+        Partition {
+            kv: true,
+            dfs: true,
+        },
+        None,
+    );
+    go_on.send(()).unwrap();
+    drop(stop);
+    call.recv_timeout(EVENT_BOUND)
+        .expect("the call ends once C answers it")
+        .unwrap();
+    cluster
+        .runtime
+        .skip_takeover_activation_reconciliation(&cluster.c, false);
+    let live = live_at(&cluster, &cluster.b, "services", "/services/moved");
+    assert_eq!(live.len(), 1, "one file: {live:?}");
+    assert_eq!(live[0].version, adopted.version);
+    assert!(live_at(&cluster, &cluster.c, "users", "/users/moved").is_empty());
+    assert_eq!(reservations(&cluster, &cluster.c, "users"), (Vec::new(), 1));
+    assert_eq!(
+        move_jobs(&cluster, &cluster.c),
+        [crate::DfsNamespaceJobStatus::Completed],
+        "the move finished once"
+    );
+    assert_eq!(phase_request_rows(&cluster), Vec::<String>::new());
+    // The retirement A prepared committed once, under C's epoch.
+    let original = super::adoption_takeover_native_tests::prepared_record(
+        &cluster.runtime,
+        &cluster.c,
+        &cluster.users,
+        &retirement,
+    )
+    .expect("C keeps the record of A's retirement");
+    assert_eq!(
+        original.status,
+        crate::DfsPreparedOperationStatus::Superseded,
+        "{original:?}"
+    );
+    let epoch = record_from(&cluster.runtime, &cluster.users, &cluster.c)
+        .shard
+        .epoch;
+    let replacement = super::adoption_takeover_native_tests::prepared_record(
+        &cluster.runtime,
+        &cluster.c,
+        &cluster.users,
+        &crate::metadata_records::recovery_operation_id(&retirement, epoch),
+    )
+    .expect("C prepared the retirement again under its epoch");
+    assert_eq!(
+        replacement.status,
+        crate::DfsPreparedOperationStatus::Committed,
+        "{replacement:?}"
+    );
+}
+
 /// The family of a file being moved is reserved from the body that creates
 /// the move's job: while the move waits on its destination, a write to the
 /// file is refused as busy, and the move completes with the generation it

@@ -3213,7 +3213,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         {
             original.validate()?;
             let retired = source_retirement_tombstone(&original.payload.metadata_effects, old_path);
-            self.publish_metadata_effect_payload(original.payload.as_ref().clone())?;
+            if original.digest.owner_epoch < source_scope.owner_epoch {
+                // A primary of an earlier epoch prepared this retirement. It
+                // is finished as that body, recovered under this epoch, and
+                // never published again under the epoch it names.
+                if !self.recorded_operation_committed(&source_scope.operation_id, true)? {
+                    return Err(DfsPosixError::Dfs(DfsError::Metadata {
+                        message: format!(
+                            "source retirement {} that an earlier epoch prepared did not commit",
+                            source_scope.operation_id
+                        ),
+                    }));
+                }
+            } else {
+                // This epoch's own prepare: the same body again, which the
+                // kernel answers from its prepare or its commit.
+                self.publish_metadata_effect_payload(original.payload.as_ref().clone())?;
+            }
             if let Some(retired) = retired {
                 self.record_moved_entry_answer(&retired, None);
             }
@@ -3921,7 +3937,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         transaction_id: &str,
         recover: bool,
     ) -> Result<bool> {
-        let mut operation_id = format!("namespace:{transaction_id}");
+        self.recorded_operation_committed(&format!("namespace:{transaction_id}"), recover)
+    }
+
+    /// Whether the prepare recorded under the fixed identity `original`, or
+    /// the `recover:` replacement a newer epoch of its shard made of it,
+    /// committed. With `recover`, a prepare that is still prepared is
+    /// recovered first, under this primary's epoch. A prepare this shard does
+    /// not hold, or aborted, did not commit.
+    fn recorded_operation_committed(&mut self, original: &str, recover: bool) -> Result<bool> {
+        let mut operation_id = original.to_owned();
         let mut recovered = false;
         loop {
             let Some(backend) = self.metadata_backend.as_ref() else {
@@ -3938,12 +3963,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     recovered = true;
                     self.recover_one_prepared_operation(record)
                         .map_err(DfsPosixError::from)?;
-                    operation_id = format!("namespace:{transaction_id}");
+                    operation_id = original.to_owned();
                 }
                 crate::DfsPreparedOperationStatus::Prepared => {
                     return Err(DfsPosixError::Dfs(DfsError::Metadata {
                         message: format!(
-                            "job phase's recorded prepare {operation_id} stayed prepared after its recovery"
+                            "recorded prepare {operation_id} stayed prepared after its recovery"
                         ),
                     }));
                 }
