@@ -85,6 +85,16 @@ fn concurrent_inline_direct_silence_allows_an_exact_routed_answer() {
 }
 
 #[test]
+fn concurrent_inline_losing_both_reply_routes_releases_the_lane_on_retry() {
+    grouped_overwrites("inline-lost-round", Interrupt::LostRound);
+}
+
+#[test]
+fn concurrent_inline_stalled_direct_transfer_completes_over_the_routed_path() {
+    grouped_overwrites("inline-stalled-upload", Interrupt::Stalled);
+}
+
+#[test]
 fn concurrent_inline_same_epoch_recovery_of_a_departed_caller_does_not_block_b() {
     grouped_overwrites("inline-orphan", Interrupt::Recovery);
 }
@@ -142,6 +152,8 @@ enum Interrupt {
     Conflicts,
     Aliases,
     Hedge,
+    LostRound,
+    Stalled,
     Budget,
     Recovery,
     ReadyPair,
@@ -190,7 +202,7 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     let mut placement = crate::DfsPlacementPolicy::new(
         sinomo_core::DfsObjectPolicy::ReplicatedEventual,
         if w_one { 1 } else { 2 },
-        if outside || interrupt == Interrupt::Generation || w_one {
+        if outside || matches!(interrupt, Interrupt::Generation | Interrupt::Stalled) || w_one {
             2
         } else {
             3
@@ -200,6 +212,10 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     placement.required_node_ids.push(primary.clone());
     if outside || optional || interrupt == Interrupt::Generation {
         placement.required_node_ids.push(caller.clone());
+    } else if interrupt == Interrupt::Stalled {
+        placement
+            .required_node_ids
+            .push(shard.replica_node_ids[1].clone());
     }
     for path in [A, B] {
         let job = native
@@ -490,7 +506,7 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             let intent = crate::intent::stable_write_intent_id(caller, &object, "write-b");
             crate::control_plane::hold_concurrent_commit(&native, &shard, format!("write:{intent}"))
         });
-        let (gate_a, held_a, op_a) = hold_reply(&base_a.object_id, "write-a");
+        let (mut gate_a, mut held_a, op_a) = hold_reply(&base_a.object_id, "write-a");
         let mut outside_gate = (optional || interrupt == Interrupt::Generation).then(|| {
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
             let (reached, observed) = mpsc::channel();
@@ -509,24 +525,26 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             });
             (gate, observed)
         });
-        let before_delivery = (interrupt == Interrupt::Delivery).then(|| {
-            let gate = Arc::new(tokio::sync::Semaphore::new(0));
-            let (reached, observed) = mpsc::channel();
-            native.install_fault(crate::test_runtime::FaultRule {
-                source: Some(primary.clone()),
-                target: Some(member.clone()),
-                route: None,
-                call_id: None,
-                origin: None,
-                remaining_hits: 32,
-                action: crate::test_runtime::FaultAction::PauseAuthorityDelivery {
-                    operation_id: op_a.clone(),
-                    reached,
-                    gate: gate.clone(),
-                },
+        let mut before_delivery = matches!(interrupt, Interrupt::Delivery | Interrupt::Stalled)
+            .then(|| {
+                let gate = Arc::new(tokio::sync::Semaphore::new(0));
+                let (reached, observed) = mpsc::channel();
+                native.install_fault(crate::test_runtime::FaultRule {
+                    source: Some(primary.clone()),
+                    target: Some(member.clone()),
+                    route: (interrupt == Interrupt::Stalled)
+                        .then(|| crate::DFS_METADATA_JOURNAL_BATCH_ROUTE.into()),
+                    call_id: None,
+                    origin: None,
+                    remaining_hits: 32,
+                    action: crate::test_runtime::FaultAction::PauseAuthorityDelivery {
+                        operation_id: op_a.clone(),
+                        reached,
+                        gate: gate.clone(),
+                    },
+                });
+                (gate, observed)
             });
-            (gate, observed)
-        });
         let hold_b = matches!(interrupt, Interrupt::HoldBoth | Interrupt::Simultaneous)
             .then(|| hold_reply(&base_b.object_id, "write-b"));
         let pending = |id: &str| {
@@ -620,6 +638,47 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("A reached receiver");
         let seq = pending(&op_a);
+        if interrupt == Interrupt::LostRound {
+            // The direct call and its routed confirmation have both
+            // reached the receiver. Lose both actual replies. Withhold
+            // every answer to the next send before introducing B.
+            held_a
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("routed confirmation");
+            native.clear_faults();
+            let (gate, next, _) = hold_reply(&base_a.object_id, "write-a");
+            gate_a.close();
+            gate_a = gate;
+            held_a = next;
+            held_a
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("A repeated its prepare");
+            assert_eq!(pending(&op_a), seq);
+        }
+        if interrupt == Interrupt::Stalled {
+            // The direct transfer cannot install even a single byte. A
+            // confirmation without content cannot satisfy this holder.
+            gate_a.add_permits(32);
+            let (gate, _) = before_delivery.take().unwrap();
+            let answer = receipt(runtime.block_on(a).unwrap(), "write-a");
+            assert_eq!(answer.object_id, base_a.object_id);
+            assert_eq!(
+                client.posix_read_file_distributed(A).unwrap(),
+                vec![1; 4096]
+            );
+            assert_eq!(receipt(runtime.block_on(rpc(&replay_a)), "write-a"), answer);
+            let held = native
+                .node_metadata(member)
+                .unwrap()
+                .prepared_operation_record(&op_a)
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.digest.prepare_sequence, seq);
+            gate.add_permits(32);
+            drop((client, scheduler));
+            native.close().unwrap();
+            return;
+        }
         if optional && let Some((_, reached)) = &outside_gate {
             reached
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -1072,12 +1131,14 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             // sole remote content holder now needs a distinct outside call.
             crate::control_plane::shrink(&native, &shard, caller, 2);
             let (gate, observed) = outside_gate.take().unwrap();
-            gate_a.add_permits(32);
+            // Every answer to the old round stays held. The changed
+            // requirement itself must wake the exchange.
             observed
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("new generation asked the now-external holder");
             assert_eq!(pending(&op_a), seq);
             assert!(!a.is_finished());
+            gate_a.add_permits(32);
             gate.add_permits(32);
             receipt(runtime.block_on(a).unwrap(), "write-a")
         } else if interrupt == Interrupt::Hedge {

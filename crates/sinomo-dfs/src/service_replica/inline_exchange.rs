@@ -29,6 +29,11 @@ pub(crate) struct DirectRound {
     replies: BTreeMap<NodeId, DfsMetadataJournalBatchResponse>,
     direct: BTreeSet<NodeId>,
     routed: BTreeMap<NodeId, DfsMetadataJournalBatchCommand>,
+    // A routed confirmation spends no upload. If it finds a stalled
+    // direct call, the same peer can take the full preparation once.
+    routed_bodies: BTreeSet<NodeId>,
+    last_upload: BTreeMap<NodeId, u64>,
+    hedge: BTreeMap<NodeId, Option<u64>>,
     retry: BTreeSet<NodeId>,
     hedge_at: Instant,
     interval: Duration,
@@ -145,7 +150,7 @@ impl InlineExchange {
             let wake = round
                 .direct
                 .iter()
-                .any(|t| !round.routed.contains_key(t))
+                .any(|t| !round.routed.contains_key(t) && !round.routed_bodies.contains(t))
                 .then_some(round.hedge_at)
                 .into_iter()
                 .chain(until)
@@ -206,6 +211,9 @@ impl InlineExchange {
             interval,
             hedge_at: Instant::now() + interval,
             routed: Default::default(),
+            routed_bodies: Default::default(),
+            last_upload: Default::default(),
+            hedge: Default::default(),
             retry: Default::default(),
             requirement: requirement.clone(),
             groups,
@@ -252,9 +260,10 @@ impl DirectRound {
         }) {
             return false;
         }
-        if self.outside.values().all(|ask| ask.reply.is_some()) {
-            return true;
-        }
+        self.outside.values().all(|ask| ask.reply.is_some()) || self.enough_content()
+    }
+
+    fn enough_content(&self) -> bool {
         let members = self
             .replies
             .iter()
@@ -301,7 +310,7 @@ impl DirectRound {
                     )
                 {
                     self.replies.insert(peer, reply);
-                } else if !self.routed.contains_key(&peer) {
+                } else if !self.routed.contains_key(&peer) && !self.routed_bodies.contains(&peer) {
                     self.retry.insert(peer);
                 }
             }
@@ -310,22 +319,17 @@ impl DirectRound {
                 result,
             } => {
                 let command = self.routed.remove(&peer);
-                let Ok(mut messages) = result else { return };
-                // This route has a single direct answer to the exact local
-                // sender. Never consume a different peer's message as proof.
-                if messages.len() != 1 {
-                    return;
-                }
-                let message = messages.pop().unwrap();
+                let hedge = self.hedge.remove(&peer);
                 let primary = self
                     .groups
                     .first()
                     .and_then(|g| g.command.source_node_id.as_ref());
-                if message.source_node_id != peer || Some(&message.target_node_id) != primary {
-                    return;
-                }
-                match message.message {
-                    DfsNetworkMessage::StageBlobResponse(reply) => {
+                let message = result
+                    .ok()
+                    .and_then(|mut messages| (messages.len() == 1).then(|| messages.pop().unwrap()))
+                    .filter(|m| m.source_node_id == peer && Some(&m.target_node_id) == primary);
+                match (command, message.map(|m| m.message)) {
+                    (None, Some(DfsNetworkMessage::StageBlobResponse(reply))) => {
                         if let Some(ask) = self.outside.get_mut(&peer)
                             && peer == reply.replica_node_id
                             && ask.request_id == reply.request_id
@@ -345,19 +349,47 @@ impl DirectRound {
                             ask.reply = Some(reply);
                         }
                     }
-                    DfsNetworkMessage::MetadataJournalBatchResponse(reply) => {
-                        if let Some(cmd) = command
-                            && matches!(
-                                metadata_authority_direct_reply(&cmd, &reply),
-                                MetadataAuthorityDirectReply::Acknowledged
-                            )
+                    (Some(cmd), Some(DfsNetworkMessage::MetadataJournalBatchResponse(reply))) => {
+                        let disposition = metadata_authority_direct_reply(&cmd, &reply);
+                        let acknowledged =
+                            matches!(disposition, MetadataAuthorityDirectReply::Acknowledged);
+                        let refused = matches!(disposition, MetadataAuthorityDirectReply::Rejected)
+                            && (reply.refusing_member_record().is_some()
+                                || reply.result.rejection_code()
+                                    == Some(DfsMetadataRejectionCode::EpochAlignmentRequired));
+                        // An empty hedge may find the prepare before the
+                        // direct body installs its content. Keep that call
+                        // and its byte progress when W still needs it.
+                        let missing = reply.holder_content_missing
+                            && self.missing.contains(&peer)
+                            && self.supporting.contains(&peer)
+                            && !self.enough_content();
+                        if (acknowledged && (!missing || hedge.is_none()))
+                            || refused
+                            || (hedge.is_none()
+                                && !matches!(
+                                    disposition,
+                                    MetadataAuthorityDirectReply::Unconfirmed
+                                )
+                                && !self.direct.contains(&peer))
                         {
-                            // Keep the exact command that produced this
-                            // reply for independent validation at publication.
                             self.direct.remove(&peer);
                             self.routed.insert(peer.clone(), cmd);
                             self.replies.insert(peer, reply);
+                        } else if let Some(previous) = hedge
+                            && (!self.direct.contains(&peer)
+                                || metadata_authority_upload_stalled(
+                                    previous,
+                                    self.fanout.get_mut().unwrap().direct_upload_bytes(&peer),
+                                ))
+                        {
+                            self.retry.insert(peer);
                         }
+                    }
+                    // Direct delivery can end before the empty confirmation
+                    // returns. Losing both still leaves the routed body.
+                    (Some(_), _) if hedge.is_some() && !self.direct.contains(&peer) => {
+                        self.retry.insert(peer);
                     }
                     _ => {}
                 }
@@ -427,30 +459,39 @@ impl DirectRound {
             })
     }
 
-    /// Run sends only under the service's normal routing checks. A slow
-    /// direct call stays in flight. A failed call gets the entire command,
-    /// and a still-silent call gets only a prefix confirmation.
+    /// Issue sends only through the service. Send a body on failure or
+    /// confirmed lack of upload progress. A slow direct call stays live.
     pub(super) fn continue_calls<T: DfsMessageTransport>(
         &mut self,
         service: &mut NetworkedDfsService<T>,
     ) -> bool {
-        let mut peers = std::mem::take(&mut self.retry);
+        let full = std::mem::take(&mut self.retry);
+        let mut peers = full.clone();
         if Instant::now() >= self.hedge_at {
             peers.extend(self.direct.iter().cloned());
             self.interval = metadata_authority_next_resend_interval(self.interval);
             self.hedge_at = Instant::now() + self.interval;
         }
         for peer in peers {
-            if self.routed.contains_key(&peer) || self.replies.contains_key(&peer) {
+            if self.routed.contains_key(&peer)
+                || self.replies.contains_key(&peer)
+                || self.routed_bodies.contains(&peer)
+            {
                 continue;
             }
             let Some(original) = self.command(&peer) else {
                 continue;
             };
-            let mut command = if self.direct.contains(&peer) {
-                metadata_authority_hedge_command(original)
+            let mut command = if full.contains(&peer) {
+                let body = original.clone();
+                self.routed_bodies.insert(peer.clone());
+                body
             } else {
-                original.clone()
+                let empty = metadata_authority_hedge_command(original);
+                let progress = self.fanout.get_mut().unwrap().direct_upload_bytes(&peer);
+                let prior = progress.and_then(|n| self.last_upload.insert(peer.clone(), n));
+                self.hedge.insert(peer.clone(), prior);
+                empty
             };
             command.request_id = service.next_request_id();
             command

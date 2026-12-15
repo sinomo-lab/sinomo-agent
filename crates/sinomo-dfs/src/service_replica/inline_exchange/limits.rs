@@ -135,6 +135,9 @@ pub(in crate::service_replica) fn reserve(
             .fold(content.map_or(0, |c| c.bytes.len()), |total, f| {
                 total.saturating_add(f.exact_bytes.len())
             });
+        // The body may travel on both routes simultaneously if the
+        // direct upload stalls. Both calls already have a reserved slot.
+        let bytes = bytes.saturating_mul(2);
         if bytes > PEER_BYTES {
             // The ordinary bounded catch-up owner handles oversized suffixes.
             return Ok(None);
