@@ -4101,9 +4101,9 @@ pub(crate) use write_set_keeping::{JoinRendezvousGuard, hold_joins_until_all_adm
 pub(crate) use write_set_keeping::{
     end_test_peer_verification_unconcluded, keeping_events_for_test, keeping_failures_for_test,
     keeping_reachability_interest_for_test, set_test_peer_verdict, set_test_probe_owner,
-    settle_test_peer_verification,
-    set_write_set_keeping_suspended, suspend_write_set_keeping_unless_enabled,
-    test_verification_requests,
+    set_write_set_keeping_suspended, settle_test_peer_verification,
+    suspend_write_set_keeping_unless_enabled, test_verification_requests,
+    write_set_keeping_enabled_for_test,
 };
 pub(crate) use write_set_keeping::{
     DFS_WRITE_SET_EVENT_KINDS, dfs_write_set_event_publication, run_dfs_write_set_keeping,

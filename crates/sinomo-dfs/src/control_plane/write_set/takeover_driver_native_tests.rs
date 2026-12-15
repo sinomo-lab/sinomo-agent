@@ -68,8 +68,18 @@ pub(super) fn event_log(runtime: &DfsTestRuntime, nodes: &[&NodeId]) -> String {
         .join("\n")
 }
 
+/// Every one of `observers` loses its path to `lost`. An observer whose
+/// keeper runs acts on its own verdict at once and asks the other members,
+/// so the observers whose keeper does not run lose `lost` first: none of them
+/// is asked while it still reaches `lost`, which would veto the attempt with
+/// no keeper of its own to start the next one. A test that wants a member to
+/// keep its path to `lost` leaves it out of `observers`.
 pub(super) fn lose(runtime: &DfsTestRuntime, observers: &[&NodeId], lost: &NodeId) {
-    for observer in observers {
+    let (keepers, others): (Vec<&NodeId>, Vec<&NodeId>) = observers
+        .iter()
+        .copied()
+        .partition(|observer| runtime.write_set_keeping_enabled(observer));
+    for observer in others.into_iter().chain(keepers) {
         runtime.set_peer_verdict(observer, lost, PeerPathVerdict::NoPath, false);
     }
 }

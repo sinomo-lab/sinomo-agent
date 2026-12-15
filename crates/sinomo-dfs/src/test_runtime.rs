@@ -6733,6 +6733,11 @@ impl DfsTestRuntime {
         crate::runtime_host::set_write_set_keeping_suspended(self.data_dir(node).root(), false);
     }
 
+    /// Whether `node`'s write-set keeper runs: a test resumed it.
+    pub fn write_set_keeping_enabled(&self, node: &NodeId) -> bool {
+        crate::runtime_host::write_set_keeping_enabled_for_test(&self.data_dir(node).root())
+    }
+
     /// Set the network verdict `observer`'s keeper sees for `peer`. Once a
     /// test sets one, that keeper reads only verdicts the test sets.
     pub fn set_peer_verdict(
