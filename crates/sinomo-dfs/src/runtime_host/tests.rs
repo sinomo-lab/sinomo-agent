@@ -2319,6 +2319,8 @@ impl NativeOwnedBackgroundRepairFixture {
                 "ordinary empty placement Apply must settle within the original setup budget"
             );
             remaining_maintenance_turns -= 1;
+            let deadline =
+                std::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
             let tick = match native
                 .maintenance_tick(&source, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
             {
@@ -2331,6 +2333,23 @@ impl NativeOwnedBackgroundRepairFixture {
                 tick.outcome
             );
             assert_eq!(tick.omitted_kv_event_count, 0);
+            // The component also drives this job. A limited turn may
+            // return with its continuation still running. Observe its
+            // publication within this turn's budget before asking again.
+            if matches!(
+                tick.outcome,
+                Ok(DaemonDfsMaintenanceTickOutcome::Completed {
+                    reached_limit: true
+                })
+            ) {
+                native
+                    .wait_placement_job_finished(
+                        &source,
+                        &placement,
+                        deadline.saturating_duration_since(std::time::Instant::now()),
+                    )
+                    .unwrap();
+            }
         }
         let captured = native
             .capture_checkpointed_background_repairs(&source, 32)
