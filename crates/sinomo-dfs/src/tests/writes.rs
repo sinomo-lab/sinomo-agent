@@ -2486,7 +2486,7 @@ fn replica_stage_and_commit_do_not_append_authoritative_metadata() {
     }
 
     let name = "native-replica-stage-commit-no-authoring";
-    let (mut runtime, initial, shard) =
+    let (runtime, initial, shard) =
         crate::test_support::current_native_metadata_service(name, 3, "/services").unwrap();
     assert_eq!(
         shard.replica_node_ids.len(),
@@ -2502,9 +2502,21 @@ fn replica_stage_and_commit_do_not_append_authoritative_metadata() {
     let mut placement =
         DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedConfirmed, 2, 2).unwrap();
     placement.required_node_ids = content_nodes.clone();
-    runtime
+    let job = runtime
         .apply_placement_policy(&owner, path, DfsPlacementScope::Subtree, placement)
         .unwrap();
+    let completed = runtime
+        .wait_placement_job_finished(
+            &runtime.root_shard().unwrap().primary_node_id,
+            &job,
+            sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(
+        completed.state,
+        crate::DfsPlacementReconciliationState::Completed
+    );
+    assert_eq!(completed.scanned_object_count, 0);
     let mut writer = runtime.metadata_primary_service(path).unwrap();
     // This native client supplies actual content-store inspection only.
     let observer = runtime.client(&replica).unwrap();
@@ -2710,7 +2722,9 @@ fn replica_stage_and_commit_do_not_append_authoritative_metadata() {
             route: Some(DFS_DATA_COMMIT_VERSION_ROUTE.into()),
             call_id: None,
             origin: Some(crate::test_runtime::RpcOrigin::RegisteredHost),
-            remaining_hits: 1,
+            // Capture up to the existing per-hook bound. Verify each
+            // attempt against its actual command and effect below.
+            remaining_hits: 32,
             action: crate::test_runtime::FaultAction::CaptureCommitReplyAfterDispatch(Arc::clone(
                 &committed_replies,
             )),
@@ -2748,93 +2762,29 @@ fn replica_stage_and_commit_do_not_append_authoritative_metadata() {
             .unwrap()
             .is_some()
     );
-    let commit_reports = reports
-        .lock()
-        .unwrap()
-        .clone()
-        .into_iter()
-        .filter(|row| {
-            matches!(&row.command.routed_message.message,
-            DfsNetworkMessage::CommitVersion(command) if command.object_id == stage.object_id
-                && command.intent_id == stage.intent_id && command.version == stage.version)
-        })
-        .collect::<Vec<_>>();
-    let [commit_report] = commit_reports.as_slice() else {
-        panic!("one actual CommitVersion receiver report required");
-    };
-    assert!(commit_report.succeeded);
-    assert_eq!(commit_report.command.routed_message.source_node_id, owner);
-    assert_eq!(commit_report.command.routed_message.target_node_id, replica);
-    assert_eq!(
-        commit_report.work,
-        crate::DfsMessageCommittedWork::default(),
-        "replica commit notification performs no durable metadata or content mutation"
-    );
-    let DfsNetworkMessage::CommitVersion(commit) = &commit_report.command.routed_message.message
-    else {
-        unreachable!()
-    };
-    assert_eq!(commit.file_system_id, stage.file_system_id);
-    assert_eq!(commit.authority_shard.as_ref(), Some(&shard));
-    assert_eq!(commit.content_hash, expected_hash);
-    let replies = committed_replies.lock().unwrap().clone();
-    let [reply] = replies.as_slice() else {
-        panic!("one genuine CommitVersion reply required");
-    };
-    assert_eq!(reply.source_node_id, replica);
-    assert_eq!(reply.target_node_id, owner);
+    // A reopened primary can reconstruct the same notification from the
+    // genuine committed row even when the original outbox succeeded.
+    let foreground = committed_replies.lock().unwrap().len();
+    assert!(foreground > 0, "the foreground notification was answered");
+    drop(writer);
+    let mut writer = runtime.metadata_primary_service(path).unwrap();
+    writer
+        .hydrate_from_metadata_backend_for_commit_promotion_recovery()
+        .unwrap();
+    writer.flush_detached_transport_sends().unwrap();
     assert!(
-        matches!(&reply.message, DfsNetworkMessage::CommitVersionResponse(response)
-        if response.request_id == commit.request_id && response.intent_id == stage.intent_id
-            && response.object_id == stage.object_id && response.version == stage.version
-            && matches!(&response.result, DfsBlobTransferResult::Committed { content_hash: hash }
-                if hash == &expected_hash)),
-        "actual receiver must commit the genuinely staged bytes"
+        committed_replies.lock().unwrap().len() > foreground,
+        "the recovered notification was answered"
     );
-    let observations = commits
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|row| {
-            matches!(
-                row.command.routed_message.message,
-                DfsNetworkMessage::CommitVersion(_)
-            )
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let [observation] = observations.as_slice() else {
-        panic!("one actual Commit effect boundary required");
-    };
-    assert_eq!(observation.command, commit_report.command);
-    let after = observation
-        .after
-        .as_ref()
-        .expect("actual Commit AfterReport");
-    assert!(
-        observation.before.prefix.0 > before_prefix.0,
-        "the restored participant receives the actual primary preparation before Commit"
-    );
-    let target_prepare = observation
-        .before
-        .tables
-        .tables
-        .prepared_operations_v7
-        .iter()
-        .find(|record| record.digest == stored.digest)
-        .or_else(|| observation.before.journal_tail.iter().find_map(|entry| {
-            match &entry.mutation {
-                crate::DfsMetadataMutation::PrepareOperationV7 { record, .. }
-                    if record.digest == stored.digest => Some(record.as_ref()),
-                _ => None,
-            }
-        }))
-        .expect("the actual target holds the same primary-authored complete body in its acknowledged journal or materialized table");
-    target_prepare.validate().unwrap();
-    assert_eq!(target_prepare.payload, stored.payload);
     assert_eq!(
-        after, &observation.before,
-        "Commit changes neither the target's real journal/tables, content generation nor publication work"
+        writer
+            .metadata_backend()
+            .unwrap()
+            .prepared_operation_record(&stored.operation_id)
+            .unwrap()
+            .unwrap(),
+        stored,
+        "reconstructing a notification cannot publish another write"
     );
     assert_eq!(observer.content().read_blob(&expected_hash).unwrap(), bytes);
     assert_eq!(
@@ -2846,11 +2796,147 @@ fn replica_stage_and_commit_do_not_append_authoritative_metadata() {
         bytes,
         "actual Stage bytes remain bound after the canonical Commit acknowledgement"
     );
-    drop(capture);
     drop(observer);
     drop(writer);
-    runtime.clear_faults();
     runtime.close().expect("native Stage/Commit owners drained");
+    drop(capture);
+    let commit_reports = reports
+        .lock()
+        .unwrap()
+        .clone()
+        .into_iter()
+        .filter(|row| {
+            matches!(&row.command.routed_message.message,
+            DfsNetworkMessage::CommitVersion(command) if command.object_id == stage.object_id
+                && command.intent_id == stage.intent_id && command.version == stage.version)
+        })
+        .collect::<Vec<_>>();
+    let mut observations = commits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.command.routed_message.message,
+                DfsNetworkMessage::CommitVersion(_)
+            )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut replies = committed_replies.lock().unwrap().clone();
+    assert!(commit_reports.len() >= 2);
+    assert_eq!(observations.len(), commit_reports.len());
+    assert_eq!(replies.len(), commit_reports.len());
+    for commit_report in &commit_reports {
+        assert!(commit_report.succeeded);
+        assert_eq!(commit_report.command.routed_message.source_node_id, owner);
+        assert_eq!(commit_report.command.routed_message.target_node_id, replica);
+        assert_eq!(
+            commit_report.work,
+            crate::DfsMessageCommittedWork::default(),
+            "replica commit notification performs no durable metadata or content mutation"
+        );
+        let DfsNetworkMessage::CommitVersion(commit) =
+            &commit_report.command.routed_message.message
+        else {
+            unreachable!()
+        };
+        assert_eq!(commit.file_system_id, stage.file_system_id);
+        assert_eq!(commit.authority_shard.as_ref(), Some(&shard));
+        assert_eq!(commit.content_hash, expected_hash);
+        let index = replies
+            .iter()
+            .position(|reply| {
+                matches!(
+                    &reply.message,
+                    DfsNetworkMessage::CommitVersionResponse(response)
+                        if response.request_id == commit.request_id
+                )
+            })
+            .expect("one actual reply per delivery");
+        let reply = replies.swap_remove(index);
+        assert_eq!(reply.source_node_id, replica);
+        assert_eq!(reply.target_node_id, owner);
+        let DfsNetworkMessage::CommitVersionResponse(response) = reply.message else {
+            unreachable!()
+        };
+        assert_eq!(response.intent_id, stage.intent_id);
+        assert_eq!(response.object_id, stage.object_id);
+        assert_eq!(response.file_system_id, stage.file_system_id);
+        assert_eq!(response.version, stage.version);
+        assert_eq!(response.replica_node_id, replica);
+        assert_eq!(
+            response.result,
+            DfsBlobTransferResult::Committed {
+                content_hash: expected_hash.clone()
+            },
+            "actual receiver must commit the genuinely staged bytes"
+        );
+        let index = observations
+            .iter()
+            .position(|row| row.command == commit_report.command)
+            .expect("one actual Commit effect boundary per delivery");
+        let observation = observations.swap_remove(index);
+        assert_eq!(observation.command, commit_report.command);
+        let after = observation
+            .after
+            .as_ref()
+            .expect("actual Commit AfterReport");
+        assert!(
+            observation.before.prefix.0 > before_prefix.0,
+            "the restored participant receives the actual primary preparation before Commit"
+        );
+        let prior = &observation.before;
+        let tables = &prior.tables.tables;
+        let target_prepare = tables
+            .prepared_operations_v7
+            .iter()
+            .find(|record| record.digest == stored.digest)
+            .or_else(|| {
+                prior
+                    .journal_tail
+                    .iter()
+                    .find_map(|entry| match &entry.mutation {
+                        crate::DfsMetadataMutation::PrepareOperationV7 { record, .. }
+                            if record.digest == stored.digest =>
+                        {
+                            Some(record.as_ref())
+                        }
+                        _ => None,
+                    })
+            });
+        if let Some(target_prepare) = target_prepare {
+            target_prepare.validate().unwrap();
+            assert_eq!(target_prepare.payload, stored.payload);
+        } else {
+            // The primary commit can arrive between the notifications.
+            // A materialized compact outcome must certify both the original
+            // payload digest and the exact commit, including its sequence.
+            let outcome = tables
+                .prepared_operation_evictions
+                .iter()
+                .find(|entry| entry.digest.operation_id == stored.operation_id)
+                .expect("target has the original preparation or its committed outcome");
+            outcome.validate_against_record(&stored).unwrap();
+            assert!(
+                prior.tables.materialized_through_sequence
+                    >= outcome.committed_entry.as_ref().unwrap().sequence
+            );
+            assert!(
+                tables
+                    .objects
+                    .iter()
+                    .any(|object| object.object_id == stage.object_id
+                        && object.version == stage.version
+                        && object.content_hash.as_ref() == Some(&expected_hash))
+            );
+        }
+        assert_eq!(
+            after, prior,
+            "Commit changes neither the target's real journal/tables, content generation nor publication work"
+        );
+    }
+    assert!(replies.is_empty() && observations.is_empty());
 }
 
 #[test]
