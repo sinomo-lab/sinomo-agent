@@ -7,24 +7,27 @@ module dfs_concurrent_writes {
   import dfs_metadata_shard_concurrent_dispatch.RootSecond from "./metadata_shard_concurrent_dispatch"
   import dfs_single_round_write_commit.memberRoundAtW from "./single_round_write_commit"
 
-  type Fault = Correct | Borrow | Stale | Diverge | Early
+  type Fault = Correct | Borrow | Stale | Diverge | Early | OldRead
   type Window = {
     mode: Fault, durable: int, epoch: int, floor: int,
     ackEpoch: int -> int, ackCut: int -> int, content: Set[int],
     visible: Set[int], recorded: Set[int], first: int,
+    // The old authority may have replied with no commit frame on the
+    // successor. This fact is known to the checker, not to the reader.
+    oldSuccess: Set[int], staleRead: bool,
     unsafeCommit: bool, partial: bool, alias: bool, queued: bool,
   }
   pure val writes = Set(1, 2)
   var window: Window
 
   action init = {
-    nondet mode = oneOf(Set(Correct, Borrow, Stale, Diverge, Early))
+    nondet mode = oneOf(Set(Correct, Borrow, Stale, Diverge, Early, OldRead))
     nondet alias = oneOf(Set(false, true))
     window' = {
       mode: mode, durable: 0, epoch: 1, floor: 0,
       ackEpoch: writes.mapBy(_ => 0), ackCut: writes.mapBy(_ => 0),
       content: Set(), visible: Set(), recorded: Set(), first: 0,
-      unsafeCommit: false, partial: false, alias: alias, queued: false,
+      oldSuccess: Set(), staleRead: false, unsafeCommit: false, partial: false, alias: alias, queued: false,
     }
   }
 
@@ -50,8 +53,11 @@ module dfs_concurrent_writes {
       .with("content", window.content.union(Set(i))),
   }
 
+  /// Certify this operation under the receiving member's current epoch.
+  /// After takeover only a new probe can replace the preceding answer.
   action answer(i: int): bool = all {
-    window.content.contains(i), window.ackEpoch.get(i) != window.epoch,
+    window.content.contains(i), not(window.visible.contains(i)),
+    window.ackEpoch.get(i) != window.epoch,
     window' = window.with("ackEpoch", window.ackEpoch.set(i, window.epoch))
       .with("ackCut", window.ackCut.set(i, if (window.mode == Diverge) -1 else window.floor)),
   }
@@ -81,15 +87,31 @@ module dfs_concurrent_writes {
     window' = window.with("queued", true),
   }
 
-  action takeover = all {
-    window.queued,
-    window.epoch == 1, window.floor == 2,
-    window' = window.with("epoch", 2).with("queued", false),
+  /// Both prepares reached the member. Drop all later commit frames.
+  /// For an alias the second prepare already depended on the first
+  /// commit, so that earlier frame belongs to the retained prefix.
+  action takeover = {
+    val retained = if (window.alias) Set(1) else Set()
+    all {
+      window.queued, window.epoch == 1, window.floor == 2,
+      window' = window.with("oldSuccess", window.visible)
+        .with("visible", retained).with("recorded", retained)
+        .with("epoch", 2).with("queued", false),
+    }
+  }
+
+  pure def mayRead(x: Window, i: int): bool =
+    x.epoch == 1 or x.visible.contains(i) or i > x.durable or x.mode == OldRead
+
+  action read(i: int): bool = all {
+    window.epoch == 2, mayRead(window, i),
+    window' = window.with("staleRead", window.staleRead or
+      (window.oldSuccess.contains(i) and not(window.visible.contains(i)))),
   }
 
   action step = any {
     flush(1), flush(2), persist(1), persist(2), answer(1), answer(2),
-    publish(1), publish(2), queueFence, takeover,
+    publish(1), publish(2), queueFence, takeover, read(1), read(2),
     all { window.visible == writes or window.mode != Correct, window' = window },
   }
 }
