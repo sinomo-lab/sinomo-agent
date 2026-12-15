@@ -2471,7 +2471,22 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_dfs_status_reuses_the_process_data_plane_host() {
+        use sinomo_core::cluster::ClusterKvPathsExt;
         let (mut runtime, node, data_dir, host) = native_surface_fixture("native-host-status");
+        // This bounded observation must fail immediately when this exact
+        // Raft store is checked out. Require a complete subsequent response
+        // from the same host within the original request window.
+        let storage_busy = format!(
+            "metadata shard storage observation unavailable: {}",
+            crate::DfsError::from(sinomo_core::kv::KvError::Busy {
+                path: ClusterPaths::new(&data_dir)
+                    .kv_paths()
+                    .raft_wal_paths(&node)
+                    .root
+                    .display()
+                    .to_string(),
+            })
+        );
         let registry =
             register_services_with_data_plane_host(ServiceRegistry::builder(), host).build();
         let deadline = tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
@@ -2487,7 +2502,8 @@ mod tests {
                 response.decode_body().expect("decode actual hosted status");
             let updating = !status.incomplete_reasons.is_empty()
                 && status.incomplete_reasons.iter().all(|reason|
-                    reason == "network error: DFS runtime network error at DFS message cache root identity: bounded DFS status unavailable while the resident generation cache is being updated"
+                    reason == &storage_busy
+                    || reason == "network error: DFS runtime network error at DFS message cache root identity: bounded DFS status unavailable while the resident generation cache is being updated"
                     || reason == "network error: bounded DFS status unavailable while the resident generation cache is being updated");
             if updating {
                 assert!(
