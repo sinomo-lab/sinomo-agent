@@ -176,6 +176,19 @@ class Trace(unittest.TestCase):
             self.assertEqual(len(result), 0 if overrides else 1)
             self.assertEqual(bool(issues), bool(overrides))
         issues = []
+        short = span(6, "dfs.write.worker_held", "B", parents=[3])
+        inherited = dict(worker, duration_ns=100)
+        result = driver["owner_intervals"](
+            {"spans": [root, call, server, inherited, admit, short]}, {"B": 1}, issues
+        )
+        self.assertFalse(issues)
+        self.assertEqual(result[0]["workers"], [short])
+        exchange = span(7, "dfs.write.exchange", "B", parents=[3])
+        driver["owner_intervals"](
+            {"spans": [root, call, server, inherited, admit, exchange]}, {"B": 1}, issues
+        )
+        self.assertIn("missing worker lifetime for r", issues)
+        issues = []
         wrong = dict(worker, rpc_request_id="foreign")
         driver["owner_intervals"]({"spans": [root, call, server, wrong, admit]}, {"B": 1}, issues)
         self.assertTrue(issues)
@@ -227,6 +240,10 @@ class Trace(unittest.TestCase):
                     span(10, "network.server", 0),
                     span(1, "dfs.browser.write", 0),
                     span(9, "dfs.message.work", 1),
+                    span(11, "dfs.write.worker_held", 1),
+                    span(12, "dfs.write.permit_held", 1),
+                    span(13, "dfs.write.lane_held", 1),
+                    span(14, "dfs.write.checkout_held", 1),
                     span(8, "dfs.admission/initial-scheduler", 0),
                     span(7, "dfs.write.prepare_content", 5),
                     span(2, "dfs.write.exchange", 1),
@@ -242,6 +259,10 @@ class Trace(unittest.TestCase):
             self.assertTrue(stats["complete"])
             self.assertEqual(stats["nodes"][0]["active_writes"], 1)
             self.assertEqual(stats["nodes"][0]["peak_exchange"], 2)
+            for key in ("peak_workers", "peak_permit", "peak_lane", "peak_checkout"):
+                self.assertEqual(stats["nodes"][0][key], 1)
+            incomplete = dict(report, spans=[s for s in report["spans"] if s["span_id"] != 14])
+            self.assertFalse(driver["trace_stats"](root, incomplete, {"A": 1}, {"A": 1})["complete"])
             self.assertEqual(stats["nodes"][0]["wait_ms"], 4 / 1e6)
             self.assertFalse(driver["trace_stats"](root, report, {"B": 1}, {"A": 1})["complete"])
 

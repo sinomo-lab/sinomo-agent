@@ -447,6 +447,7 @@ impl DfsMutationScheduler {
         Ok(DfsMutationAdmission::ExactShard {
             _scheduler: DfsAdmissionRelease(Arc::clone(self)),
             _global: DfsExactGlobalAdmission::Read(Arc::new(global)),
+            _held: tracing::Span::none(),
             _shard: shard,
         })
     }
@@ -582,6 +583,7 @@ impl DfsMutationScheduler {
         Ok(DfsMutationAdmission::ExactShard {
             _scheduler: DfsAdmissionRelease(Arc::clone(self)),
             _global: DfsExactGlobalAdmission::Answer(answer),
+            _held: tracing::Span::none(),
             _shard: shard,
         })
     }
@@ -748,6 +750,8 @@ pub(crate) enum DfsMutationAdmission {
     ExactShard {
         _scheduler: DfsAdmissionRelease,
         _global: DfsExactGlobalAdmission,
+        // Close the measurement before releasing the permit itself.
+        _held: tracing::Span,
         _shard: tokio::sync::OwnedSemaphorePermit,
     },
     Global {
@@ -766,6 +770,14 @@ pub(crate) enum DfsMutationAdmission {
 }
 
 impl DfsMutationAdmission {
+    /// Record the admitted interval only after the acquisition span
+    /// closes. The span is a sibling, so it cannot extend that wait.
+    pub(crate) fn observe_shard_hold(&mut self) {
+        if let Self::ExactShard { _held, .. } = self {
+            *_held = tracing::trace_span!(target: "sinomo.perf", "dfs.write.permit_held", stage = "dfs.write.permit_held");
+        }
+    }
+
     pub(crate) fn shared_topology(&self) -> Option<SharedTopology> {
         match self {
             Self::ExactShard {

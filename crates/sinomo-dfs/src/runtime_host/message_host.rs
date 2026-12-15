@@ -6336,6 +6336,7 @@ async fn handle_served_daemon_dfs_message(
             admitted.as_ref().ok(),
         );
         let mut admission = admitted?;
+        admission.observe_shard_hold();
         if let Some(keys) = multi_shard_lanes.as_ref()
             && admission.exact_shards().is_some()
         {
@@ -6549,6 +6550,7 @@ async fn handle_served_daemon_dfs_message(
                             readmitted.as_ref().ok(),
                         );
                         admission = readmitted?;
+                        admission.observe_shard_hold();
                         let check_data_dir = data_dir.clone();
                         let check_cluster_paths = cluster_paths.clone();
                         let check_peer_snapshot = peer_snapshot.clone();
@@ -6620,6 +6622,9 @@ async fn handle_served_daemon_dfs_message(
             let _request_drive = process_request_drive;
             let _entered = blocking_span.enter();
             drop(queue_span);
+            // An inherited tracing context can live until a detached
+            // peer task ends. This sibling closes at the worker's exit.
+            let _interval = tracing::trace_span!(target: "sinomo.perf", "dfs.write.worker_held", stage = "dfs.write.worker_held");
             let _work = tracing::trace_span!(target: "sinomo.perf", "dfs.message.work",
                 stage = "dfs.message.work")
             .entered();

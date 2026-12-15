@@ -351,17 +351,32 @@ def owner_intervals(report, expected, issues):
         for s in spans:
             if below(s, server):
                 groups[s["stage"]].append(s)
-        workers = groups["dfs.message.work"]
+        # A detached peer task inherits its tracing context. Only the
+        # sibling interval ends when the originating worker gives up its lane.
+        workers = groups["dfs.write.worker_held"] or groups["dfs.message.work"]
+        if (groups["dfs.write.worker_held"] or groups["dfs.write.exchange"]) and (
+            len(groups["dfs.write.worker_held"]) != len(groups["dfs.message.work"])
+        ):
+            issues.append(f"missing worker lifetime for {rpc}")
         scheduler = groups["dfs.admission/initial-scheduler"] + groups["dfs.write.reentry"]
         other = (
             groups["dfs.write.wait_turn"]
             + groups["dfs.write.parent_turn"]
             + groups["dfs.write.peer_capacity"]
         )
+        held = {name: groups["dfs.write." + name + "_held"] for name in ("permit", "lane", "checkout")}
+        if groups["dfs.write.exchange"] and not all(held.values()):
+            issues.append(f"incomplete owner hold intervals for {rpc}")
         peer = groups["dfs.write.exchange"] or groups["dfs.metadata.authority"]
         storage = groups["dfs.write.prepare_content"]
         attributable = all(
-            s.get("rpc_request_id") == rpc for s in workers + scheduler + other + peer + storage
+            s.get("rpc_request_id") == rpc
+            for s in workers
+            + scheduler
+            + other
+            + peer
+            + storage
+            + list(itertools.chain.from_iterable(held.values()))
         )
         if not workers or len(scheduler) < len(workers) or not attributable:
             issues.append(f"incomplete owner worker or admission coverage for {rpc}")
@@ -394,6 +409,7 @@ def owner_intervals(report, expected, issues):
                 "browser_process": root["process"],
                 "server": server,
                 "workers": workers,
+                "held": held,
                 "scheduler": scheduler,
                 "pre_storage": gaps,
                 "other_waits": other,
@@ -423,6 +439,10 @@ def trace_stats(capture, report, expected_by_node, primaries):
         group = list(group)
         workers = [s for r in group for s in r["workers"]]
         rounds = [s for r in group for s in r["rounds"]]
+        holds = {
+            "peak_" + name: peak(spans) if (spans := [s for r in group for s in r["held"][name]]) else None
+            for name in ("permit", "lane", "checkout")
+        }
         values.append(
             {
                 "node": node,
@@ -430,6 +450,8 @@ def trace_stats(capture, report, expected_by_node, primaries):
                 **capacity.get((node, process), {}),
                 "owner_count": len(group),
                 "peak_workers": peak(workers),
+                **holds,
+                "worker_stage": ", ".join(sorted({s["stage"] for s in workers})),
                 "peak_exchange": peak(rounds) if rounds else None,
                 "peer_stage": ", ".join(sorted({s["stage"] for s in rounds})) or None,
                 "wait_ms": sum(r["wait_ns"] for r in group) / 1e6,
@@ -794,6 +816,9 @@ def render(root, result):
                         link,
                         alias,
                         node["peak_workers"],
+                        node.get("peak_permit"),
+                        node.get("peak_lane"),
+                        node.get("peak_checkout"),
                         node["peak_exchange"],
                         node["peer_stage"],
                         node["wait_ms"],
@@ -869,6 +894,9 @@ def render(root, result):
             "Admission totals sum per-caller unions of scheduler, turn, and pre-storage waits. "
             "The gap from the preceding worker exit to detached content work uses the same process clock. "
             "Separate callers can wait at the same time. "
+            "The worker interval uses dfs.write.worker_held when available. On older binaries it uses "
+            "dfs.message.work, whose lifetime can include inherited work. The unentered hold spans end "
+            "on actual release even when a peer task retains its parent context. "
             "A peer interval is the detached exchange when present and the synchronous authority call otherwise. "
             "Active and queued writes are per-shard observations at admission. Peer reservations include "
             "hedge slots and conservative payload budgets across this primary's shards."
@@ -881,6 +909,9 @@ def render(root, result):
             "Batch",
             "Node",
             "Peak workers",
+            "Peak shard permits",
+            "Peak lanes",
+            "Peak checkouts",
             "Peak rounds",
             "Peer stage",
             "Admission total ms",
