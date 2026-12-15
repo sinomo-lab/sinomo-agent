@@ -21,6 +21,19 @@ use crate::{
 };
 use sinomo_core::DfsWriteRequest;
 
+/// A hard link names the canonical file's generation. The parent
+/// directories touched by the link transaction do get new generations,
+/// each of which must remain addressable by a frozen directory sync.
+pub(super) fn hardlink_parent_versions(
+    objects: &[DfsObjectMetadata],
+) -> Vec<crate::DfsObjectVersionRecord> {
+    objects
+        .iter()
+        .filter(|o| o.kind == DfsObjectKind::Directory)
+        .map(|o| crate::object_version_record(o, o.content_size_bytes))
+        .collect()
+}
+
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub fn posix_symlink(
         &mut self,
@@ -438,14 +451,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let parent = self.parent_directory_touch_metadata_for_create(&alias)?;
         let mut objects = vec![target.clone(), alias];
         objects.extend(parent);
+        let versions = hardlink_parent_versions(&objects);
         self.apply_namespace_transaction(DfsNamespaceTransaction {
             content_reference_identity: None, extension_expectations: Vec::new(),
             contribution_digest: None, file_version_pins: None,
             transaction_id: super::namespace_transaction_id_for_batch(
-                "hardlink-create", &target.file_system_id, &objects, &[],
+                "hardlink-create",
+                &target.file_system_id,
+                &objects,
+                &versions,
             ),
-            file_system_id: target.file_system_id.clone(), objects, versions: Vec::new(),
-            advisory_lock_states: Vec::new(), created_at: time::OffsetDateTime::now_utc(),
+            file_system_id: target.file_system_id.clone(),
+            objects,
+            versions,
+            advisory_lock_states: Vec::new(),
+            created_at: time::OffsetDateTime::now_utc(),
         })?;
         self.stat_object_for_path(&target, &link_path)
     }

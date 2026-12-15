@@ -70,6 +70,11 @@ fn concurrent_inline_delayed_first_delivery_reprobes_the_original_under_a_later_
 }
 
 #[test]
+fn concurrent_inline_excludes_multiple_names_for_one_inode_and_syncs_the_updated_target() {
+    grouped_overwrites("inline-aliases", Interrupt::Aliases);
+}
+
+#[test]
 fn concurrent_inline_conflicts_wait_without_blocking_unrelated_work() {
     grouped_overwrites("inline-conflicts", Interrupt::Conflicts);
 }
@@ -130,6 +135,7 @@ enum Interrupt {
     Takeover,
     Delivery,
     Conflicts,
+    Aliases,
     Hedge,
     Budget,
     Recovery,
@@ -326,6 +332,75 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     };
     if concurrent {
         scheduler.concurrent_inline.store(true, Ordering::Release);
+        if interrupt == Interrupt::Aliases {
+            let alias = "/services/alias";
+            client.posix_hardlink(A, alias).unwrap();
+            let before = client.posix_stat_distributed(alias).unwrap();
+            assert_eq!(before.link_count, 2);
+            assert_eq!(before.object_id.as_str(), base_a.object_id);
+            let (started, observed) = mpsc::channel();
+            let hook = install_daemon_dfs_pre_dispatch_test_hook(
+                data,
+                Arc::new(move |point, _, _| {
+                    if matches!(
+                        point,
+                        DaemonDfsPreDispatchTestPoint::BeforeInlineContentPersistence
+                    ) {
+                        let _ = started.send(());
+                    }
+                    Ok(())
+                }),
+            );
+            // The alias requires normal path resolution. A write through
+            // the canonical name must also see the shared inode.
+            assert!(
+                client
+                    .try_route_browser_write(alias, b"alias", None)
+                    .unwrap()
+                    .is_none()
+            );
+            let result = client
+                .try_route_browser_write(A, b"ordinary", None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.object_id, base_a.object_id);
+            assert!(observed.try_recv().is_err());
+            drop(hook);
+            assert_eq!(
+                client.posix_read_file_distributed(alias).unwrap(),
+                b"ordinary"
+            );
+            let file = client
+                .posix_sync_file(alias, crate::DfsPosixSyncKind::File)
+                .unwrap();
+            assert_eq!(file.target.object_id, before.object_id);
+            assert_eq!(file.target.version.as_str(), result.version);
+            assert_eq!(Some(file.target.content_hash), result.content_hash);
+            let parent = client.posix_stat_distributed("/services").unwrap();
+            let directory = client.posix_sync_directory("/services").unwrap();
+            assert_eq!(directory.target.object_id, parent.object_id);
+            assert_eq!(directory.target.version, parent.version);
+            client.posix_unlink(alias).unwrap();
+            let unlinked = client.posix_sync_directory("/services").unwrap();
+            assert_ne!(unlinked.target.version, directory.target.version);
+            assert_eq!(client.posix_stat_distributed(A).unwrap().link_count, 1);
+
+            // Removing the canonical name promotes the remaining link.
+            // The parent's new generation must be syncable in this case too.
+            let remaining = "/services/remaining";
+            client.posix_hardlink(A, remaining).unwrap();
+            let linked = client.posix_sync_directory("/services").unwrap();
+            client.posix_unlink(A).unwrap();
+            let promoted = client.posix_sync_directory("/services").unwrap();
+            assert_ne!(promoted.target.version, linked.target.version);
+            assert_eq!(
+                client.posix_read_file_distributed(remaining).unwrap(),
+                b"ordinary"
+            );
+            drop((client, scheduler));
+            native.close().unwrap();
+            return;
+        }
         let member = if interrupt == Interrupt::BelowW {
             caller
         } else {
