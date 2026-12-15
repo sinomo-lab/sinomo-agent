@@ -587,8 +587,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 message: "live write intent differs from its actual durable body".into(),
             });
         }
-        self.abort_pending_write_locally(intent_id)?;
-        let aborted = self
+        // This call can finish a prepared write. The row must certify
+        // the same result the resolver returned, with the original body.
+        let answer = self.abort_pending_write_locally(intent_id)?;
+        let resolved = self
             .metadata_backend
             .as_ref()
             .expect("checked actual backend")
@@ -596,16 +598,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .ok_or_else(|| DfsError::Metadata {
                 message: "write abort lost its actual durable terminal intent".into(),
             })?;
-        let expected = intent;
-        let terminal = crate::intent::distributed_intent_from_record(&aborted);
-        let mut unchanged = terminal.clone();
-        unchanged.state = expected.state.clone();
-        if aborted.status != DfsWriteIntentStatus::Aborted || unchanged != expected {
+        let mut expected = intent;
+        expected.state = answer.state.clone();
+        if answer != expected
+            || Self::closed_write_abort_answer(&resolved)?.as_ref() != Some(&answer)
+        {
             return Err(DfsError::Metadata {
                 message: "write abort changed its exact durable intent body".into(),
             });
         }
-        Ok(terminal)
+        Ok(answer)
     }
 }
 

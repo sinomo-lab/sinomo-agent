@@ -1070,7 +1070,16 @@ fn unknown_intent(outcome: &Result<crate::DfsStat, crate::DfsPosixError>) -> Str
 /// abort resolves the change by committing it and answers with that commit.
 #[test]
 fn native_abort_after_the_change_was_sent_resolves_it_by_commit() {
-    let (runtime, config) = shard("native-single-round-abort-sent");
+    abort_after_send("native-single-round-abort-sent", false);
+}
+
+#[test]
+fn native_routed_abort_returns_the_commit_that_resolved_its_open_intent() {
+    abort_after_send("native-single-round-routed-abort", true);
+}
+
+fn abort_after_send(name: &str, routed: bool) {
+    let (runtime, config) = shard(name);
     let p = config.primary_node_id.clone();
     let b = config.replica_node_ids[0].clone();
     let c = config.replica_node_ids[1].clone();
@@ -1107,7 +1116,29 @@ fn native_abort_after_the_change_was_sent_resolves_it_by_commit() {
             let intent_id = unknown_intent(&first);
             let refused = service.abort_pending_write(&intent_id);
             drop(hold.lock().unwrap().take());
-            let resolved = service.abort_pending_write(&intent_id);
+            let resolved = if routed {
+                // The outer abort observes an open row. Resolving the
+                // existing prepare changes only its state to committed.
+                let mut expected = service.coordinator.intent(&intent_id).unwrap().clone();
+                assert_eq!(expected.state, crate::DfsWriteIntentState::AwaitingReceipts);
+                expected.state = crate::DfsWriteIntentState::Committed;
+                let request = crate::DfsNamespaceOperation::AbortPendingWrite {
+                    path: path.to_owned(),
+                    object_id: expected.object_id.clone(),
+                    target_version: expected.target_version.clone(),
+                    intent_id: intent_id.clone(),
+                    write_operation_id: operation.to_owned(),
+                };
+                for _ in 0..2 {
+                    let result = service
+                        .abort_routed_pending_write(&p, &config.file_system_id, &request)
+                        .unwrap();
+                    assert_eq!(result, expected);
+                }
+                Ok(expected)
+            } else {
+                service.abort_pending_write(&intent_id)
+            };
             (refused, resolved, intent_id)
         },
     )
