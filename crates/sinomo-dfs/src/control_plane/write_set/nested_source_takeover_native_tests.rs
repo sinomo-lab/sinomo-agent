@@ -223,7 +223,12 @@ fn live(fixture: &Nested, node: &NodeId, path: &str) -> Vec<crate::DfsObjectMeta
 /// The statuses of the directory move jobs of `/users/dir` in A's copy of
 /// the users shard, receipts included.
 fn directory_move_jobs(fixture: &Nested) -> Vec<DfsNamespaceJobStatus> {
-    let copy = snapshot(&fixture.cluster.runtime, &fixture.cluster.a, "users");
+    directory_move_jobs_at(fixture, &fixture.cluster.a)
+}
+
+/// [`directory_move_jobs`] in `node`'s copy of the users shard.
+fn directory_move_jobs_at(fixture: &Nested, node: &NodeId) -> Vec<DfsNamespaceJobStatus> {
+    let copy = snapshot(&fixture.cluster.runtime, node, "users");
     copy.tables
         .namespace_jobs
         .iter()
@@ -294,8 +299,15 @@ fn move_dir(cluster: &Cluster) -> mpsc::Receiver<Result<(), String>> {
 
 /// The same move through `caller`'s client.
 fn move_dir_through(cluster: &Cluster, caller: &NodeId) -> mpsc::Receiver<Result<(), String>> {
-    let mut client = cluster.runtime.client(caller).unwrap();
-    let primary = cluster.a.clone();
+    move_dir_via(cluster.runtime.client(caller).unwrap(), &cluster.a)
+}
+
+/// The same move through `client`, sent first to `primary`.
+fn move_dir_via(
+    mut client: crate::NetworkedDfsService<crate::DfsNodeTransport>,
+    primary: &NodeId,
+) -> mpsc::Receiver<Result<(), String>> {
+    let primary = primary.clone();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let done = client
@@ -503,6 +515,23 @@ fn moved_once(
     nested_primary: &NodeId,
     services_primary: &NodeId,
 ) {
+    moved_once_at(
+        fixture,
+        original,
+        &fixture.cluster.a,
+        nested_primary,
+        services_primary,
+    );
+}
+
+/// [`moved_once`], with the users shard's primary `users_primary`.
+fn moved_once_at(
+    fixture: &Nested,
+    original: &[crate::DfsObjectMetadata],
+    users_primary: &NodeId,
+    nested_primary: &NodeId,
+    services_primary: &NodeId,
+) {
     let cluster = &fixture.cluster;
     for (path, before) in TREE.iter().zip(original) {
         let moved = live_at(cluster, services_primary, "services", &destination(path));
@@ -512,7 +541,7 @@ fn moved_once(
         let primary = if shard_of(path) == "nested" {
             nested_primary
         } else {
-            &cluster.a
+            users_primary
         };
         assert!(live(fixture, primary, path).is_empty(), "{path} is retired");
     }
@@ -522,12 +551,12 @@ fn moved_once(
         "both nested reservations are settled"
     );
     assert_eq!(
-        reservations(cluster, &cluster.a, "users"),
+        reservations(cluster, users_primary, "users"),
         (Vec::new(), fixture.settled.0 + 2),
         "both users reservations are settled"
     );
     assert_eq!(
-        directory_move_jobs(fixture),
+        directory_move_jobs_at(fixture, users_primary),
         [DfsNamespaceJobStatus::Completed],
         "the move finished once"
     );
@@ -1600,4 +1629,86 @@ fn native_nested_directory_scan_whose_cursor_names_no_owner_starts_again_past_mo
         );
     });
     moved_once(&fixture, &original, &fixture.n, &fixture.cluster.b);
+}
+
+/// N's projection is held, and then `change` gives one of the move's shards
+/// a new primary, C, and returns that shard's record and the node the move
+/// is sent to. The directory move that follows reaches N under C's record:
+/// N, whose own record still names the former primary, waits for its
+/// projection instead of refusing, and answers once the projection is
+/// released. The move's coordinator's re-send timer is set past the test,
+/// so nothing N refused would be sent again.
+fn source_behind_a_new_primary_waits(
+    fixture: &Nested,
+    change: impl FnOnce(&Nested) -> (DfsMetadataShardConfig, NodeId),
+) {
+    let Nested { cluster, n, .. } = fixture;
+    let Cluster { runtime, b, c, .. } = cluster;
+    // Every node's startup is waited for here, the lost one's included.
+    let client = runtime.client(b).unwrap();
+    let held = runtime.hold_configuration_projection(n).unwrap();
+    let waits = || crate::service_routed_namespace::stamp_ahead_test::waits(n);
+    let before = waits();
+    let (changed, coordinator) = change(fixture);
+    wait_until("the coordinator's record names C", runtime, &[c], || {
+        record_from(runtime, &changed, &coordinator)
+            .shard
+            .primary_node_id
+            == *c
+    });
+    crate::maintenance::phase_resends::set_first_backoff_for_test(
+        &runtime.data_dir(&coordinator).root(),
+        std::time::Duration::from_secs(3_600),
+    );
+    let moving = move_dir_via(client, &coordinator);
+    wait_until(
+        "N waits on its projection under C's record",
+        runtime,
+        &[&coordinator, c],
+        || waits() > before,
+    );
+    held.release_held_publication();
+    moving
+        .recv_timeout(EVENT_BOUND)
+        .expect("the move ends")
+        .unwrap();
+}
+
+/// A is lost and C takes the users shard over. N, whose projection still
+/// holds A's record, gets C's first source read of the move, the page of
+/// `/users/dir` it owns a child of: it waits for its projection to reach
+/// C's record of the job's coordinator shard, then answers. Every object
+/// moves once.
+#[test]
+fn native_nested_source_behind_a_new_coordinator_waits_for_its_projection_on_a_job_read() {
+    let fixture = nested_source_cluster("native-nested-read-behind-coordinator");
+    let original = tree_at_primaries(&fixture);
+    source_behind_a_new_primary_waits(&fixture, |fixture| {
+        let Nested { cluster, n, .. } = fixture;
+        let Cluster {
+            runtime,
+            users,
+            a,
+            b,
+            c,
+            x,
+        } = cluster;
+        runtime.partition_node(
+            a,
+            Partition {
+                kv: true,
+                dfs: true,
+            },
+        );
+        lose(runtime, &[x, b, n, c], a);
+        wait_until(
+            "C takes the users shard over and activates",
+            runtime,
+            &[c],
+            || !shard_events(runtime, c, users, DfsMetadataTakeoverEvent::ACTIVATED).is_empty(),
+        );
+        (users.clone(), c.clone())
+    });
+    let Nested { cluster, n, .. } = &fixture;
+    moved_once_at(&fixture, &original, &cluster.c, n, &cluster.b);
 }

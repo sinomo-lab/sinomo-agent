@@ -5366,7 +5366,8 @@ fn requester_storage_revision(
 fn requester_shard_stamps(command: &DfsMessageCommand) -> Vec<crate::DfsMetadataShardConfig> {
     use crate::DfsNetworkMessage as Message;
     match &command.routed_message.message {
-        // A job phase's sender also stamps its job's coordinator shard.
+        // A job phase's sender, and a job source read's, also stamps the
+        // job's coordinator shard.
         Message::NamespaceRequest(request) => request
             .authority_shards
             .iter()
