@@ -1552,17 +1552,25 @@ pub(crate) fn daemon_dfs_metadata_authority_generation(
     Ok(generation)
 }
 
+fn authority_generation_key(
+    cluster_paths: &ClusterPaths,
+    cluster_id: &sinomo_core::Id,
+    local_node_id: &NodeId,
+) -> DaemonDfsMetadataAuthorityGenerationKey {
+    DaemonDfsMetadataAuthorityGenerationKey {
+        cluster_root: cluster_paths.root.clone(),
+        cluster_id: cluster_id.to_string(),
+        local_node_id: local_node_id.to_string(),
+    }
+}
+
 pub(crate) fn daemon_dfs_metadata_authority_generation_for_identity(
     cluster_paths: &ClusterPaths,
     cluster_id: &sinomo_core::Id,
     local_node_id: &NodeId,
     runtime: Option<&tokio::runtime::Handle>,
 ) -> Result<Arc<DaemonDfsMetadataAuthorityGeneration>, sinomo_dfs::DfsError> {
-    let key = DaemonDfsMetadataAuthorityGenerationKey {
-        cluster_root: cluster_paths.root.clone(),
-        cluster_id: cluster_id.to_string(),
-        local_node_id: local_node_id.to_string(),
-    };
+    let key = authority_generation_key(cluster_paths, cluster_id, local_node_id);
     let (generation, created) = daemon_dfs_metadata_authority_generations().runtime(key)?;
     if created {
         // Store lifecycle is tracked for this node, so a write-set shard
@@ -1787,6 +1795,14 @@ fn derived_peer_snapshots() -> &'static std::sync::Mutex<std::collections::VecDe
     DERIVED.get_or_init(Default::default)
 }
 
+#[cfg(test)]
+pub(super) fn evict_derived_peers_for_test(snapshot: &DaemonDfsMessagePeerSnapshot) {
+    derived_peer_snapshots().lock().unwrap().retain(|entry| {
+        entry.snapshot.cluster_id != snapshot.cluster_id
+            || entry.snapshot.local_node_id != snapshot.local_node_id
+    });
+}
+
 fn cached_peer_snapshot(
     state: &sinomo_core::ClusterBootstrapState,
     members: &[sinomo_core::kv::KvEntry],
@@ -1933,7 +1949,7 @@ impl IngressPeerRouting {
     /// only when the current publication still covers the exact inputs.
     fn published_peers(
         self,
-        data_dir: &SinomoDataDir,
+        paths: &ClusterPaths,
         state: &sinomo_core::ClusterBootstrapState,
     ) -> Result<Option<DaemonDfsMessagePeerSnapshot>, crate::DfsError> {
         let _span = match self {
@@ -1943,22 +1959,11 @@ impl IngressPeerRouting {
             Self::NamespaceWrite => tracing::trace_span!(target: "sinomo.perf",
                 "dfs.peer_snapshot.namespace_write_published", stage = "dfs.peer_snapshot.namespace_write_published"),
         }.entered();
-        let Some(slot) = daemon_dfs_message_service_cache().existing_root(&data_dir.root())? else {
+        // A concurrent service checkout or an evicted derived peer list
+        // does not withdraw the host's exact configuration publication.
+        let key = authority_generation_key(paths, &state.cluster_id, &state.local_node_id);
+        let Some(authority) = daemon_dfs_metadata_authority_generations().existing(&key)? else {
             return Ok(None);
-        };
-        let authority = {
-            let Ok(cache) = slot.try_lock() else {
-                return Ok(None);
-            };
-            let Some(entry) = cache.as_ref() else {
-                return Ok(None);
-            };
-            if entry.signature.cluster_id != state.cluster_id
-                || entry.signature.local_node_id != state.local_node_id
-            {
-                return Ok(None);
-            }
-            Arc::clone(&entry.metadata_authority_generation)
         };
         let Some(config) = authority.routing_configuration_at_resident_revision() else {
             return Ok(None);
@@ -1969,7 +1974,24 @@ impl IngressPeerRouting {
         ) else {
             return Ok(None);
         };
-        Ok(cached_peer_snapshot(state, members, services))
+        if let Some(snapshot) = cached_peer_snapshot(state, members, services) {
+            return Ok(Some(snapshot));
+        }
+        // The complete configuration can be larger than a routing
+        // projection. Preserve the resident reader's per-prefix limits.
+        for scope in [members, services] {
+            if scope.len() > sinomo_core::kv::CLUSTER_KV_RANGE_PREFIX_MAX_ENTRIES
+                || scope.iter().fold(0usize, |bytes, entry| {
+                    bytes
+                        .saturating_add(entry.key.len())
+                        .saturating_add(entry.value.len())
+                }) > sinomo_core::kv::CLUSTER_KV_RANGE_PREFIX_MAX_PAYLOAD_BYTES
+            {
+                return Ok(None);
+            }
+        }
+        peer_snapshot_from_configuration_entries(state, members.to_vec(), services.to_vec())
+            .map(Some)
     }
 }
 
@@ -2035,7 +2057,7 @@ pub(super) async fn read_daemon_dfs_ingress_peers(
     // not detach native/data-owner custody from the component's ordinary drain.
     let lookup = sinomo_core::service::observed_blocking_task("dfs.peer_snapshot", move || {
         let result = (|| -> Result<Option<DaemonDfsMessagePeerSnapshot>, sinomo_dfs::DfsError> {
-            let published = routing.published_peers(&data_dir, &state)?;
+            let published = routing.published_peers(&peer_paths, &state)?;
             let snapshot = match published {
                 Some(snapshot) => snapshot,
                 None => {

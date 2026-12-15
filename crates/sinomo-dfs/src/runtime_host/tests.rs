@@ -9538,6 +9538,9 @@ fn daemon_dfs_peer_membership_refresh_reuses_resident_lane() {
     assert!(!withdrawn.peer_node_ids.contains(&added));
     held_projection.release_held_publication();
     drop(held_projection);
+    // Finish the delayed withdrawal before checking whether a subsequent
+    // provider addition keeps this particular service lane resident.
+    native.wait_published_configuration_current(&local).unwrap();
     assert!(evict_daemon_dfs_message_service_cache(&data_dir).unwrap());
     let lookup =
         |native: &crate::test_runtime::DfsTestRuntime, request_id: &str, frame_id, path: &str| {
