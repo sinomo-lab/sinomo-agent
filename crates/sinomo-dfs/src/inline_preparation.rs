@@ -11,6 +11,7 @@ use crate::{
     protocol::DfsOwnerWriteContent,
 };
 use sinomo_core::node::NodeId;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -44,6 +45,7 @@ pub(crate) struct Claim {
     // Queued claims hold no permit or publication authority. Every active
     // request owns one bounded inline body until it gives up its permit.
     window: Option<Arc<Semaphore>>,
+    _slot: Option<PendingSlot>,
     permit: std::sync::OnceLock<OwnedSemaphorePermit>,
     object: std::sync::OnceLock<DfsObjectId>,
     parent: std::sync::OnceLock<ParentTurn>,
@@ -67,7 +69,49 @@ struct ParentTurn {
 /// waiting for readmission) owns the strong reference. Dropping either on
 /// cancellation releases the claim without requiring a running executor.
 #[derive(Default, Debug)]
-pub(crate) struct Preparations(Mutex<Vec<Weak<Claim>>>);
+pub(crate) struct Preparations {
+    claims: Mutex<Vec<Weak<Claim>>>,
+    queues: Mutex<BTreeMap<DfsMutationLaneKey, Weak<Semaphore>>>,
+}
+
+/// Keep at most MAX_PREPARATIONS_PER_SHARD registered claims per
+/// shard, including same-path waiters. Overflow keeps only its existing
+/// served request and a FIFO place outside execution. A slot is valid on
+/// the same scheduler and lane only, and never confers admission.
+#[derive(Debug)]
+pub(crate) struct PendingSlot {
+    _owner: Arc<crate::DfsMutationScheduler>,
+    permit: OwnedSemaphorePermit,
+}
+
+impl Preparations {
+    fn slot(
+        &self,
+        scheduler: &Arc<crate::DfsMutationScheduler>,
+        lane: &DfsMutationLaneKey,
+        offered: Option<PendingSlot>,
+    ) -> Result<PendingSlot, InlineWait> {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = queues.get(lane).and_then(Weak::upgrade).unwrap_or_else(|| {
+            queues.retain(|_, q| q.strong_count() != 0);
+            let q = Arc::new(Semaphore::new(MAX_PREPARATIONS_PER_SHARD));
+            queues.insert(lane.clone(), Arc::downgrade(&q));
+            q
+        });
+        if let Some(slot) = offered
+            && Arc::ptr_eq(slot.permit.semaphore(), &queue)
+        {
+            return Ok(slot);
+        }
+        match Arc::clone(&queue).try_acquire_owned() {
+            Ok(permit) => Ok(PendingSlot {
+                _owner: Arc::clone(scheduler),
+                permit,
+            }),
+            Err(_) => Err(InlineWait::Capacity(Arc::clone(scheduler), queue)),
+        }
+    }
+}
 
 impl crate::DfsMutationScheduler {
     pub(crate) fn concurrent_inline_enabled(&self) -> bool {
@@ -88,6 +132,7 @@ impl crate::DfsMutationScheduler {
         self: &Arc<Self>,
         message: &DfsMessageCommand,
         candidate: Option<DfsMutationLaneKey>,
+        slot: Option<PendingSlot>,
     ) -> Result<InlineWrite, InlineWait> {
         use DfsNetworkMessage as Message;
         let (requester, id) = match &message.routed_message.message {
@@ -125,7 +170,7 @@ impl crate::DfsMutationScheduler {
         let concurrent = self.concurrent_inline_enabled() && candidate.is_some() && path.is_some();
         let mut claims = self
             .preparations
-            .0
+            .claims
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         claims.retain(|c| c.strong_count() != 0);
@@ -169,6 +214,11 @@ impl crate::DfsMutationScheduler {
                 return Ok(InlineWrite::Off);
             }
         }
+        let slot = if concurrent {
+            Some(self.preparations.slot(self, &lane, slot)?)
+        } else {
+            None
+        };
         let window = concurrent
             .then(|| window.unwrap_or_else(|| Arc::new(Semaphore::new(MAX_CONCURRENT_WRITES))));
         let claim = Arc::new(Claim {
@@ -178,6 +228,7 @@ impl crate::DfsMutationScheduler {
             id: id.clone(),
             path: path.clone(),
             window,
+            _slot: slot,
             permit: Default::default(),
             object: Default::default(),
             parent: Default::default(),
@@ -188,16 +239,17 @@ impl crate::DfsMutationScheduler {
         });
         claims.push(Arc::downgrade(&claim));
         if let Some(window) = &claim.window {
-            let capacity = window.available_permits();
-            tracing::trace!(target: "sinomo.perf", shard = %claim.lane.shard_id.0,
-                queued_writes = count.saturating_sub(MAX_CONCURRENT_WRITES - capacity) + usize::from(blocked || capacity == 0),
-                active_writes = MAX_CONCURRENT_WRITES - capacity, "inline write admission");
             if !blocked && let Ok(permit) = Arc::clone(window).try_acquire_owned() {
                 claim
                     .permit
                     .set(permit)
                     .expect("one permit per inline write");
-            } else {
+            }
+            let active = MAX_CONCURRENT_WRITES - window.available_permits();
+            tracing::trace!(target: "sinomo.perf", shard = %claim.lane.shard_id.0,
+                queued_writes = (count + 1).saturating_sub(active),
+                active_writes = active, "inline write admission");
+            if claim.permit.get().is_none() {
                 return Err(InlineWait::Turn(claim));
             }
         }
@@ -206,7 +258,7 @@ impl crate::DfsMutationScheduler {
 
     pub(crate) fn serves_prepare(&self, digest: &crate::DfsPreparedOperationDigest) -> bool {
         self.preparations
-            .0
+            .claims
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -217,6 +269,7 @@ impl crate::DfsMutationScheduler {
 
 #[derive(Debug)]
 pub(crate) enum InlineWait {
+    Capacity(Arc<crate::DfsMutationScheduler>, Arc<Semaphore>),
     Conflict(watch::Receiver<Progress>),
     Turn(Arc<Claim>),
     PriorEpoch {
@@ -252,6 +305,16 @@ impl InlineWait {
                 }
                 None
             }
+            Self::Capacity(owner, queue) => {
+                let permit = queue
+                    .acquire_owned()
+                    .await
+                    .expect("inline queue stays open");
+                Some(InlineWrite::Reserved(PendingSlot {
+                    _owner: owner,
+                    permit,
+                }))
+            }
             Self::Conflict(wait) => {
                 released(wait).await;
                 None
@@ -284,6 +347,7 @@ pub(crate) enum InlineWrite {
     /// The durable owner version is occupied by a different body. This
     /// submission must not claim the original ID in the request ledger.
     BindingConflict,
+    Reserved(PendingSlot),
     Candidate(Arc<Claim>),
     Store(Box<ContentWork>),
     Stored(Box<StoredContent>),
@@ -395,7 +459,12 @@ impl StoredContent {
             return false;
         };
         let plan = &ready.plan;
-        if record.shard_id != self.claim.lane.shard_id
+        if self
+            .claim
+            .prepare
+            .get()
+            .is_some_and(|digest| digest != &record.digest)
+            || record.shard_id != self.claim.lane.shard_id
             || record.file_system_id != plan.object.file_system_id
             || record.owner_epoch != plan.shard.epoch
             || completion.command_digest != ready.request.command_digest
@@ -434,7 +503,7 @@ impl Claim {
         let claims = self
             ._scheduler
             .preparations
-            .0
+            .claims
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prior = claims
@@ -457,7 +526,7 @@ impl Claim {
         let claims = self
             ._scheduler
             .preparations
-            .0
+            .claims
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for prior in claims.iter().filter_map(Weak::upgrade) {
@@ -695,7 +764,7 @@ impl InlineWrite {
             return None;
         }
         let signal = current.progress.subscribe();
-        let claims = current._scheduler.preparations.0.try_lock().ok()?;
+        let claims = current._scheduler.preparations.claims.try_lock().ok()?;
         let claim = claims.iter().filter_map(Weak::upgrade).find(|next| {
             next.lane == current.lane
                 && next.prepare.get().is_none()
@@ -958,7 +1027,7 @@ mod tests {
             ),
         };
         let begin = |id: &str, path: &str| {
-            scheduler.begin_inline_preparation(&command(id, path), Some(key.clone()))
+            scheduler.begin_inline_preparation(&command(id, path), Some(key.clone()), None)
         };
         if concurrent {
             scheduler
@@ -987,6 +1056,40 @@ mod tests {
                 Poll::Ready(())
             })
             .await;
+            // Saturate the bounded queue with same-file conflicts.
+            // A new request cannot add another prepared claim. It can
+            // reserve the first cancelled place while A is still busy.
+            let mut full = (3..MAX_PREPARATIONS_PER_SHARD)
+                .map(|i| begin(&format!("same-{i}"), "/a").unwrap_err())
+                .collect::<Vec<_>>();
+            let mut overflow = Box::pin(begin("d", "/d").unwrap_err().wait());
+            let mut later = Box::pin(begin("e", "/e").unwrap_err().wait());
+            std::future::poll_fn(|cx| {
+                assert!(overflow.as_mut().poll(cx).is_pending());
+                assert!(later.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(full.pop());
+            let Some(InlineWrite::Reserved(slot)) = overflow.await else {
+                panic!("expected the first vacancy");
+            };
+            std::future::poll_fn(|cx| {
+                assert!(later.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let admitted = scheduler
+                .begin_inline_preparation(&command("d", "/d"), Some(key.clone()), Some(slot))
+                .unwrap_err();
+            assert!(matches!(admitted, InlineWait::Turn(_)));
+            drop(c);
+            assert!(matches!(
+                admitted.wait().await,
+                Some(InlineWrite::Candidate(_))
+            ));
+            assert!(matches!(later.await, Some(InlineWrite::Reserved(_))));
+            drop(full);
             drop(a);
             assert!(matches!(conflict.await, Some(InlineWrite::Candidate(_))));
             return;
