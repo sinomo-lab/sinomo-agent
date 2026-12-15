@@ -38,6 +38,33 @@ fn lanes(spec: &str) -> Result<Vec<(usize, &str)>, SinomoTestError> {
     Ok(result)
 }
 
+fn readback(
+    browser: &SifsBrowser,
+    path: &str,
+    bytes: &[u8],
+    base: &str,
+    expected: &DfsPlacementPolicy,
+) -> Result<serde_json::Value, String> {
+    let stat = browser.stat_current(path)?;
+    let placement = stat.placement.ok_or("missing file placement")?;
+    verify_write_latency_placement(&placement, base, expected)?;
+    let hash = format!("blake3:{}", blake3::hash(bytes).to_hex());
+    if stat.path != path
+        || stat.size_bytes != Some(bytes.len() as u64)
+        || stat.content_hash.as_ref() != Some(&hash)
+        || browser.read_file(path)? != bytes
+    {
+        return Err(format!("readback mismatch at {path}"));
+    }
+    Ok(serde_json::json!({
+        "object": stat.object_id,
+        "version": stat.version,
+        "hash": hash,
+        "placement": placement,
+        "locations": stat.current_locations,
+    }))
+}
+
 pub(super) fn run(ctx: &mut SinomoTestContext) -> SinomoTestResult {
     let phase = ctx.parameter("phase").unwrap_or("").to_owned();
     let op = ctx.parameter("operation").unwrap_or("").to_owned();
@@ -81,7 +108,7 @@ pub(super) fn run(ctx: &mut SinomoTestContext) -> SinomoTestResult {
                 .create_dir_all(&dir)
                 .map_err(SinomoTestError::failed)?;
             let placement = browser
-                .stat(&dir)
+                .stat_current(&dir)
                 .map_err(SinomoTestError::failed)?
                 .placement
                 .ok_or_else(|| SinomoTestError::failed("missing directory placement"))?;
@@ -125,36 +152,21 @@ pub(super) fn run(ctx: &mut SinomoTestContext) -> SinomoTestResult {
                 if !delay.is_zero() {
                     std::thread::sleep(delay.saturating_sub(clock.elapsed()));
                 }
-                for (index,(path,bytes)) in jobs.iter().enumerate() {
+                for (index, (path, bytes)) in jobs.iter().enumerate() {
                     let began = clock.elapsed();
                     let outcome = if verify {
-                        (|| -> Result<_, String> {
-                            let stat = browser.stat(path)?;
-                            let placement = stat.placement.ok_or("missing file placement")?;
-                            verify_write_latency_placement(&placement, base, expected)?;
-                            if browser.read_file(path)? != *bytes {
-                                return Err(format!("readback mismatch at {path}"));
-                            }
-                            Ok(Some(serde_json::json!({
-                                "object":stat.object_id, "version":stat.version, "hash":stat.content_hash,
-                                "placement":placement, "locations":stat.current_locations,
-                            })))
-                        })()
+                        readback(&browser, path, bytes, base, expected).map(Some)
                     } else {
                         browser.write_file(path, bytes).map(|()| None)
                     };
                     let ended = clock.elapsed();
                     let failed = outcome.is_err();
                     samples.push((index, began, ended, outcome));
-                    if failed {break;}
+                    if failed {
+                        break;
+                    }
                 }
-                // Encode only after this writer finishes.
-                let samples = samples.into_iter().map(|(index, began, ended, outcome)| serde_json::json!({
-                    "index":index, "path":jobs[index].0, "start_ns":began.as_nanos() as u64,
-                    "end_ns":ended.as_nanos() as u64, "elapsed_us":(ended-began).as_micros() as u64,
-                    "error":outcome.as_ref().err(), "proof":outcome.as_ref().ok(),
-                })).collect::<Vec<_>>();
-                serde_json::json!({"lane":id, "node":browser.node_id(), "samples":samples})
+                (id, browser.node_id().to_owned(), jobs, samples)
             }));
         }
         tasks
@@ -167,6 +179,27 @@ pub(super) fn run(ctx: &mut SinomoTestContext) -> SinomoTestResult {
     })?;
     let elapsed = clock.elapsed().as_nanos() as u64;
     let finished = unix();
+    // Keep serialization outside every writer's measured interval.
+    let rows = rows
+        .into_iter()
+        .map(|(id, node, jobs, observed)| {
+            let samples = observed
+                .into_iter()
+                .map(|(index, began, ended, outcome)| {
+                    serde_json::json!({
+                        "index": index,
+                        "path": jobs[index].0,
+                        "start_ns": began.as_nanos() as u64,
+                        "end_ns": ended.as_nanos() as u64,
+                        "elapsed_us": (ended - began).as_micros() as u64,
+                        "error": outcome.as_ref().err(),
+                        "proof": outcome.as_ref().ok(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!({"lane":id, "node":node, "samples":samples})
+        })
+        .collect::<Vec<_>>();
     let failed = rows.iter().any(|row| {
         row["samples"].as_array().is_none_or(|samples| {
             samples.len() != count || samples.iter().any(|s| !s["error"].is_null())

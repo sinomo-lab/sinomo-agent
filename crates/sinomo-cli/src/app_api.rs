@@ -8979,6 +8979,15 @@ impl SifsBrowser {
         }
     }
 
+    /// A post-commit check on a different node must observe the
+    /// authoritative version even if it just read the previous one.
+    pub(crate) fn stat_current(&self, path: &str) -> Result<SifsObjectDetails, String> {
+        match &self.backend {
+            SifsBrowserBackend::Local(_) => self.stat(path),
+            SifsBrowserBackend::Remote(remote) => remote.stat_with_max_staleness(path, 0),
+        }
+    }
+
     pub fn stat(&self, path: &str) -> Result<SifsObjectDetails, String> {
         match &self.backend {
             SifsBrowserBackend::Local(backend) => backend.dfs_stat(path).map(|stat| {
@@ -9600,14 +9609,20 @@ impl RemoteSifsBrowser {
     }
 
     fn stat(&self, path: &str) -> Result<SifsObjectDetails, String> {
+        // File detail panes may reuse a very recent authoritative response.
+        self.stat_with_max_staleness(path, 250)
+    }
+
+    fn stat_with_max_staleness(
+        &self,
+        path: &str,
+        max_staleness_millis: u64,
+    ) -> Result<SifsObjectDetails, String> {
         let response: sinomo_runtime::api::DaemonDfsBrowserStatOutcomeResponse = self.read_rpc(
             sinomo_runtime::api::DAEMON_DFS_BROWSER_STAT_ROUTE,
             &sinomo_runtime::api::DaemonDfsBrowserStatRequest {
                 path: path.to_string(),
-                // File-detail panes commonly ask for the same object several
-                // times while rendering. Reuse only a very recent result;
-                // callers that require strict freshness use zero.
-                max_staleness_millis: 250,
+                max_staleness_millis,
             },
         )?;
         let response = response.into_result().map_err(|error| error.to_string())?;
