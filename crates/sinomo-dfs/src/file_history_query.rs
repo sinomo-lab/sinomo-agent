@@ -1648,6 +1648,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             } else {
                 vec![expected.clone()]
             };
+        // A namespace job's source read is answered only to the primary of
+        // the job's coordinator shard in the source's own records. The read
+        // carries that shard's record as this node holds it, as a job phase
+        // does: a source whose record is at an older epoch waits for its
+        // projection to reach it before it checks the read.
+        let coordinator_shard = match &query.selection {
+            DfsMetadataSelection::CurrentObjectForNamespaceJob { job, .. }
+            | DfsMetadataSelection::DirectoryPageForNamespaceJob { job, .. } => {
+                crate::select_metadata_shard_config_for_path_strict_default_sifs_split(
+                    &job.file_system_id,
+                    &snapshot,
+                    &job.root_path,
+                )?
+            }
+            _ => None,
+        };
         let request_id = self.next_request_id();
         let storage_revision = self.storage_record_revision(&authority_shards);
         let command = DfsNamespaceCommand {
@@ -1658,7 +1674,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             metadata_journal_after_sequences: Vec::new(),
             authority_shards,
             storage_revision,
-            coordinator_shard: None,
+            coordinator_shard,
             operation: DfsNamespaceOperation::MetadataQuery {
                 query: query.clone(),
             },

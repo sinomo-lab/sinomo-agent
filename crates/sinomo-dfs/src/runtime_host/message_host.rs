@@ -5524,7 +5524,8 @@ fn requester_storage_revision(
 fn requester_shard_stamps(command: &DfsMessageCommand) -> Vec<crate::DfsMetadataShardConfig> {
     use crate::DfsNetworkMessage as Message;
     match &command.routed_message.message {
-        // A job phase's sender also stamps its job's coordinator shard.
+        // A job phase's sender, and a job source read's, also stamps the
+        // job's coordinator shard.
         Message::NamespaceRequest(request) => request
             .authority_shards
             .iter()
@@ -5615,6 +5616,27 @@ async fn await_daemon_dfs_projection_for_requester(
             .iter()
             .any(|stamp| snapshot.holds_older_epoch_of(stamp))
     };
+    await_dfs_projection_reaching(
+        &authority,
+        &state.local_node_id,
+        storage_behind,
+        epoch_behind,
+    )
+    .await;
+}
+
+/// Wait while `authority`'s publication is behind what a request's sender
+/// saw: `storage_behind` or `epoch_behind` holds for it. Each publication
+/// is one event; a publication that no longer exists ends the wait. Used
+/// by every receiver that waits for its own projection to reach a sender's
+/// stamp (see [`await_daemon_dfs_projection_for_requester`]); its caller
+/// bounds the wait by the request's budget or departure.
+pub(crate) async fn await_dfs_projection_reaching(
+    authority: &DaemonDfsMetadataAuthorityGeneration,
+    local_node_id: &NodeId,
+    storage_behind: impl Fn(&sinomo_dfs::DfsConfigurationSnapshot) -> bool,
+    epoch_behind: impl Fn(&sinomo_dfs::DfsConfigurationSnapshot) -> bool,
+) {
     let mut published = authority.subscribe_configuration_snapshot();
     loop {
         let (storage, epoch) = {
@@ -5626,8 +5648,10 @@ async fn await_daemon_dfs_projection_for_requester(
         }
         #[cfg(test)]
         if epoch {
-            crate::service_routed_namespace::stamp_ahead_test::note_wait(&state.local_node_id);
+            crate::service_routed_namespace::stamp_ahead_test::note_wait(local_node_id);
         }
+        #[cfg(not(test))]
+        let _ = local_node_id;
         if published.changed().await.is_err() {
             return;
         }

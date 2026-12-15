@@ -1595,6 +1595,11 @@ mod test_control {
         }
     }
 
+    /// Whether a test resumed the keeper of the node owning `root`.
+    pub(crate) fn write_set_keeping_enabled_for_test(root: &std::path::Path) -> bool {
+        control().enabled.contains(root)
+    }
+
     pub(super) fn record_test_reachability_interest(root: &std::path::Path, needed: bool) {
         control().reachability.insert(root.to_path_buf(), needed);
     }

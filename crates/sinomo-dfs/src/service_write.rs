@@ -4934,8 +4934,10 @@ fn fresh_namespace_node_constraints_compare_as_sets() {
     assert!(!placement_node_constraints_match(&[a], &[]));
 }
 
-/// Ends a held write's send once the requester's publication holds a record
-/// of the write's shard at a higher epoch than the one it was sent under. It
+/// Ends a held write's send once the requester's publication moves the
+/// write's shard past the record it was sent under: it holds the shard at a
+/// higher epoch, or no longer holds it after a publication caught up with
+/// the record ([`crate::service_record_follow::DfsFollowedShardRecord`]). It
 /// waits on the configuration's own changes and stops when dropped.
 struct DfsResendRecordWatch {
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -4951,13 +4953,13 @@ impl DfsResendRecordWatch {
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let wake = watch.waker();
         let stop = std::sync::Arc::clone(&stopped);
+        let file_system_id = sent_under.file_system_id.clone();
+        let mut followed = crate::service_record_follow::DfsFollowedShardRecord::new(sent_under);
         std::thread::spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Acquire) {
                 if watch
-                    .held_shard_record(&sent_under.file_system_id, &sent_under.shard_id)
-                    .is_some_and(|current| {
-                        crate::service_record_follow::record_moved_past(&sent_under, &current)
-                    })
+                    .held_shard_records(&file_system_id)
+                    .is_some_and(|shards| followed.moved_in(&shards))
                 {
                     ended.cancel();
                     return;

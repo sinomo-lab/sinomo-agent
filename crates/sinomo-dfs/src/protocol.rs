@@ -212,8 +212,8 @@ pub struct DfsJobGuardReleased {
     /// The job the refused phase names, where it names one.
     #[serde(deserialize_with = "required_optional")]
     pub job_id: Option<String>,
-    /// The job's coordinator shard as the refused phase was stamped with it;
-    /// `None` for a read.
+    /// The job's coordinator shard as the refused phase or job source read
+    /// was stamped with it; `None` for any other read.
     #[serde(deserialize_with = "required_optional")]
     pub coordinator_shard: Option<DfsMetadataShardConfig>,
     /// The guard that refused the request and has ended.
@@ -632,14 +632,15 @@ pub struct DfsNamespaceCommand {
     /// refuse as closed a shard whose activation its sender has seen.
     #[serde(deserialize_with = "required_optional")]
     pub storage_revision: Option<sinomo_core::kv::KvRevision>,
-    /// For a phase of a namespace job, the record of the job's coordinator
-    /// shard, the shard that holds the job, as its sender holds it; `None`
-    /// for every other operation. The sender must be that shard's current
-    /// primary in the receiver's own projection. A receiver whose projection
-    /// holds the shard at an older epoch waits on its projection until it
-    /// holds the stamped epoch, within the request's budget and before the
-    /// request takes admission; a receiver whose record names another
-    /// primary refuses the phase and names its record.
+    /// For a phase of a namespace job, or a metadata query that reads a
+    /// job's source, the record of the job's coordinator shard, the shard
+    /// that holds the job, as its sender holds it; `None` for every other
+    /// operation. The sender must be that shard's current primary in the
+    /// receiver's own projection. A receiver whose projection holds the
+    /// shard at an older epoch waits on its projection until it holds the
+    /// stamped epoch, within the request's budget and before the request
+    /// takes admission; a receiver whose record names another primary
+    /// refuses the phase or the read.
     #[serde(deserialize_with = "required_optional")]
     pub coordinator_shard: Option<DfsMetadataShardConfig>,
     pub operation: DfsNamespaceOperation,

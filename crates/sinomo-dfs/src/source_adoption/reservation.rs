@@ -105,7 +105,17 @@ fn reservation_scope(
 #[derive(Debug)]
 pub(crate) struct SourceAdoptionCallPhase {
     pub(crate) actor: Arc<DfsSourceAdoptionActor>,
-    pub(crate) node: NodeId,
+    /// The record, as the work read it, of the shard whose primary the call
+    /// goes to.
+    pub(crate) shard: DfsMetadataShardConfig,
+    /// The records, as the work read them, of the other shards the receiver
+    /// checks the call against: a coordinator's shard for its reservation
+    /// calls, a destination's own shard for its claim or witness. The call
+    /// carries the epoch of each of these and of [`Self::shard`] (see
+    /// [`DfsSourceAdoptionCall`]). A job step whose call decided nothing
+    /// runs again once this node's publication moves one of those shards
+    /// ([`crate::service_record_follow::DfsFollowedShardRecord`]).
+    pub(crate) under: Vec<DfsMetadataShardConfig>,
     /// The call's identity within its work, the same on the re-run.
     pub(crate) key: String,
     pub(crate) request: DfsSourceAdoptionRequest,
@@ -118,16 +128,24 @@ pub(crate) struct SourceAdoptionCallPhase {
 impl SourceAdoptionCallPhase {
     /// Send the call. A call that fails says nothing of its outcome: its
     /// work's host paces it as an undecided phase (a job step runs again on
-    /// its re-send timer or an event that can end the uncertainty).
+    /// its re-send timer or an event that can end the uncertainty, such as
+    /// a publication that moves a shard the call was sent under).
     pub(super) fn dispatch(
         mut self,
     ) -> std::result::Result<CompletedRemoteNamespacePhase, crate::DfsError> {
         let job_claim = self.job_claim.take();
-        let answer = if self.node == self.actor.node {
+        let node = &self.shard.primary_node_id;
+        let answer = if *node == self.actor.node {
             self.actor.handle_rpc(&self.actor.node, self.request)
         } else {
-            self.actor
-                .call_rpc_before(&self.node, &self.request, self.deadline)
+            let call = DfsSourceAdoptionCall {
+                stamps: std::iter::once(&self.shard)
+                    .chain(&self.under)
+                    .map(DfsShardEpochStamp::of)
+                    .collect(),
+                request: self.request,
+            };
+            self.actor.call_rpc_before(node, &call, self.deadline)
         };
         match answer {
             Ok(answer) => Ok(CompletedRemoteNamespacePhase::SourceAdoptionAnswered {
@@ -143,7 +161,7 @@ impl SourceAdoptionCallPhase {
                     delivery_state: sinomo_core::network::NetworkDeliveryState::PossiblyApplied,
                     message: format!(
                         "source adoption call to {} decided nothing: {cause}",
-                        self.node
+                        self.shard.primary_node_id
                     ),
                 })
             }
@@ -984,13 +1002,16 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         self.answered_source_adoption_calls.remove(key)
     }
 
-    /// Hand `request` to `node`'s actor to the host, to be sent once this
-    /// work's lanes and admission have ended. The returned error ends this
-    /// run; the host runs the work again with the answer under `key`.
+    /// Hand `request` to the actor of `shard`'s primary to the host, to be
+    /// sent once this work's lanes and admission have ended, under `shard`
+    /// and the records `under` of the other shards the receiver checks the
+    /// request against. The returned error ends this run; the host runs the
+    /// work again with the answer under `key`.
     pub(crate) fn yield_source_adoption_call(
         &mut self,
         key: String,
-        node: NodeId,
+        shard: DfsMetadataShardConfig,
+        under: Vec<DfsMetadataShardConfig>,
         request: DfsSourceAdoptionRequest,
     ) -> crate::DfsError {
         let waits = || crate::DfsError::Network {
@@ -1011,7 +1032,8 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         self.remote_namespace_phase = Some(Box::new(RemoteNamespacePhase::SourceAdoptionCall(
             SourceAdoptionCallPhase {
                 actor,
-                node,
+                shard,
+                under,
                 key,
                 request,
                 deadline: self.transport.operation_deadline(),

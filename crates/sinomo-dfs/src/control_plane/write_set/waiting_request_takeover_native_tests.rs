@@ -128,9 +128,7 @@ fn native_request_waiting_behind_a_job_follows_the_job_shard_to_its_successor() 
         "the second request waits behind the first one's job"
     );
 
-    // C's keeper acts on its own verdict at once and asks X, so X's and B's
-    // verdicts are in place first; X then corroborates instead of vetoing.
-    lose(runtime, &[x, b, c], a);
+    lose(runtime, &[c, x, b], a);
     wait_until(
         "C takes the users shard over and activates",
         runtime,

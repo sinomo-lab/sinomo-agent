@@ -291,16 +291,18 @@ impl MountedSifsRecordWait {
 
     /// Whether the publication the watch holds may name a record other than
     /// the one the held write was sent under: a newer record, or one the
-    /// watch cannot read.
+    /// watch cannot read or no longer holds.
     fn record_may_have_moved(&self) -> bool {
         let Some(sent_under) = &self.sent_under else {
             return true;
         };
         self.watch
-            .held_shard_record(
-                &sent_under.dispatched.file_system_id,
-                &sent_under.dispatched.shard_id,
-            )
+            .held_shard_records(&sent_under.dispatched.file_system_id)
+            .and_then(|shards| {
+                shards
+                    .into_iter()
+                    .find(|shard| shard.shard_id == sent_under.dispatched.shard_id)
+            })
             .is_none_or(|current| sent_under.satisfied_by(&current))
     }
 }
@@ -762,19 +764,21 @@ mod tests {
             })
         }
 
-        fn held_shard_record(
+        fn held_shard_records(
             &self,
             file_system_id: &DfsFileSystemId,
-            shard_id: &str,
-        ) -> Option<crate::DfsMetadataShardConfig> {
+        ) -> Option<Vec<crate::DfsMetadataShardConfig>> {
             self.publication
                 .state
                 .lock()
                 .unwrap()
                 .0
                 .clone()
-                .filter(|record| {
-                    record.file_system_id == *file_system_id && record.shard_id == shard_id
+                .map(|record| {
+                    (record.file_system_id == *file_system_id)
+                        .then_some(record)
+                        .into_iter()
+                        .collect()
                 })
         }
     }

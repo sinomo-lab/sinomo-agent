@@ -2410,8 +2410,8 @@ pub(crate) async fn watch_dfs_primary_assignments(
             &local_node_id,
             &current,
         );
-        // A step parked on an undecided phase whose coordinator-shard or
-        // receiver record this changes runs again.
+        // A step parked on an undecided phase runs again once this moves a
+        // shard whose record the phase was sent under.
         crate::maintenance::phase_resends::records_published(&data_root, &current);
         let unreadable =
             crate::maintenance::job_triggers::take_configuration_unreadable(&local_node_id);
@@ -4101,9 +4101,9 @@ pub(crate) use write_set_keeping::{JoinRendezvousGuard, hold_joins_until_all_adm
 pub(crate) use write_set_keeping::{
     end_test_peer_verification_unconcluded, keeping_events_for_test, keeping_failures_for_test,
     keeping_reachability_interest_for_test, set_test_peer_verdict, set_test_probe_owner,
-    settle_test_peer_verification,
-    set_write_set_keeping_suspended, suspend_write_set_keeping_unless_enabled,
-    test_verification_requests,
+    set_write_set_keeping_suspended, settle_test_peer_verification,
+    suspend_write_set_keeping_unless_enabled, test_verification_requests,
+    write_set_keeping_enabled_for_test,
 };
 pub(crate) use write_set_keeping::{
     DFS_WRITE_SET_EVENT_KINDS, dfs_write_set_event_publication, run_dfs_write_set_keeping,

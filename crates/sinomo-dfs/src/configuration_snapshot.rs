@@ -297,15 +297,25 @@ impl DfsConfigurationSnapshot {
     /// epoch older than the stamped one: a sender that stamped `stamp` has
     /// seen a later record of that shard than this publication holds.
     pub(crate) fn holds_older_epoch_of(&self, stamp: &DfsMetadataShardConfig) -> bool {
+        self.holds_shard_below_epoch(&stamp.file_system_id, &stamp.shard_id, stamp.epoch)
+    }
+
+    /// Whether this publication holds `shard_id` at an epoch below `epoch`.
+    pub(crate) fn holds_shard_below_epoch(
+        &self,
+        file_system_id: &DfsFileSystemId,
+        shard_id: &str,
+        epoch: u64,
+    ) -> bool {
         let Some(metadata) = self.metadata.as_ref() else {
             return false;
         };
-        let Some(Ok(shards)) = metadata.shards.get(stamp.file_system_id.as_str()) else {
+        let Some(Ok(shards)) = metadata.shards.get(file_system_id.as_str()) else {
             return false;
         };
         shards
             .iter()
-            .any(|shard| shard.shard_id == stamp.shard_id && shard.epoch < stamp.epoch)
+            .any(|shard| shard.shard_id == shard_id && shard.epoch < epoch)
     }
 
     pub(crate) fn namespace_read_stamp_matches(

@@ -52,9 +52,10 @@
 //! waits in place. The node's count of ended jobs, read before the request
 //! reads the job, keeps an end in between from being missed. A served
 //! request's wait also ends when the node's projection shows the shard that
-//! holds that job at a higher epoch: a takeover moves the job elsewhere, so
-//! no end of it comes to this node, and the request then ends as one that
-//! met a lost primary does.
+//! holds that job at a higher epoch, or no longer shows it once it showed it
+//! at or past the record the request read: a takeover moves the job
+//! elsewhere, so no end of it comes to this node, and the request then ends
+//! as one that met a lost primary does.
 //!
 //! A served namespace request has a driver of its own: the served call. While
 //! a call serves the request, across every phase it hands to its host,
@@ -420,7 +421,7 @@ pub(crate) fn wait_for_job_end_or_record_move(
     deadline: Option<Instant>,
     cancellation: Option<&crate::DfsCancellationFlag>,
     watch: &mut dyn crate::DfsConfigurationChangeWatch,
-    record_moved: impl Fn(&dyn crate::DfsConfigurationChangeWatch) -> bool,
+    mut record_moved: impl FnMut(&dyn crate::DfsConfigurationChangeWatch) -> bool,
 ) -> bool {
     let waker = watch.waker();
     let _end = register_end_waker(node, std::sync::Arc::clone(&waker));

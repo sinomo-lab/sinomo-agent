@@ -50,14 +50,19 @@ enum StepReservation {
 enum Site {
     /// The job's own shard, whose primary is this node.
     Local(crate::DfsMetadataShardConfig),
-    /// Another shard, read and written through its current primary.
-    Remote(crate::DfsMetadataShardConfig),
+    /// Another shard, read and written through its current primary, which
+    /// checks each call against its record of the source shard and of the
+    /// job's own shard, `coordinator`.
+    Remote {
+        source: crate::DfsMetadataShardConfig,
+        coordinator: crate::DfsMetadataShardConfig,
+    },
 }
 
 impl Site {
     fn shard(&self) -> &crate::DfsMetadataShardConfig {
         match self {
-            Self::Local(shard) | Self::Remote(shard) => shard,
+            Self::Local(shard) | Self::Remote { source: shard, .. } => shard,
         }
     }
 }
@@ -314,7 +319,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             if source.shard_id == job_shard.shard_id && source.primary_node_id == self.node_id {
                 Site::Local(source)
             } else {
-                Site::Remote(source)
+                Site::Remote {
+                    source,
+                    coordinator: job_shard,
+                }
             },
         )
     }
@@ -349,11 +357,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.source_adoption_call_key(&format!("reservation|{phase_id}"))
     }
 
-    /// Hand `request` to `node`'s actor to the host, as the step's yield:
-    /// the step's run ends, and the host runs the job again with the answer
-    /// under `key`.
-    fn yield_step_call(&mut self, key: String, node: NodeId, request: Request) -> DfsPosixError {
-        let error = self.yield_source_adoption_call(key, node, request);
+    /// Hand `request` to the actor of `shard`'s primary to the host, as the
+    /// step's yield, sent under `shard` and the records `under` (see
+    /// [`Self::yield_source_adoption_call`]): the step's run ends, and the
+    /// host runs the job again with the answer under `key`.
+    fn yield_step_call(
+        &mut self,
+        key: String,
+        shard: &crate::DfsMetadataShardConfig,
+        under: Vec<crate::DfsMetadataShardConfig>,
+        request: Request,
+    ) -> DfsPosixError {
+        let error = self.yield_source_adoption_call(key, shard.clone(), under, request);
         if self.remote_namespace_phase.is_some() {
             // The step's job is durable: a request that runs it stays pending
             // across the yield, and its driver takes the yield to its host as
@@ -366,16 +381,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         DfsPosixError::Dfs(error)
     }
 
-    /// Hand `request` on a remote reservation to the host: the step runs
-    /// again with the reservation as the call left it.
+    /// Hand `request` on a remote reservation at `source` to the host, sent
+    /// under the source's and the job's shard (`coordinator`) records: the
+    /// step runs again with the reservation as the call left it.
     fn call_remote_reservation(
         &mut self,
         phase_id: &str,
         source: &crate::DfsMetadataShardConfig,
+        coordinator: &crate::DfsMetadataShardConfig,
         request: Request,
     ) -> DfsPosixError {
         let key = self.remote_reservation_key(phase_id);
-        self.yield_step_call(key, source.primary_node_id.clone(), request)
+        self.yield_step_call(key, source, vec![coordinator.clone()], request)
     }
 
     fn reservation_address(
@@ -393,7 +410,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// here for the job's own shard; for another shard, the answer of the
     /// last call on it, or, with none, an inspection handed to the host.
     fn step_view(&mut self, site: &Site, phase_id: &str) -> Result<StepView> {
-        let source = match site {
+        let (source, coordinator) = match site {
             Site::Local(_) => {
                 return Ok(StepView {
                     reservation: self.adopt_step_reservation(phase_id)?,
@@ -401,7 +418,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     absent: false,
                 });
             }
-            Site::Remote(source) => source,
+            Site::Remote {
+                source,
+                coordinator,
+            } => (source, coordinator),
         };
         let key = self.remote_reservation_key(phase_id);
         let view: DfsReservationView = match self.take_source_adoption_answer(&key) {
@@ -421,6 +441,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 return Err(self.call_remote_reservation(
                     phase_id,
                     source,
+                    coordinator,
                     Request::InspectReservation {
                         address: Self::reservation_address(source, phase_id),
                     },
@@ -623,10 +644,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             transfer_id: crate::protocol::cross_shard_pin_transfer_id(moved, old_path)?,
         };
         let view = match site {
-            Site::Remote(source) => {
+            Site::Remote {
+                source,
+                coordinator,
+            } => {
                 return Err(self.call_remote_reservation(
                     &phase_id,
                     source,
+                    coordinator,
                     Request::CaptureReservation {
                         capture: Box::new(capture),
                     },
@@ -662,7 +687,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<crate::DfsCrossShardSourceFamily> {
         let family = match site {
             Site::Local(_) => self.reserved_source_family(reservation)?,
-            Site::Remote(_) => answered
+            Site::Remote { .. } => answered
                 .cloned()
                 .ok_or_else(|| reservation_error("remote reservation answered no family"))?,
         };
@@ -709,7 +734,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
                 Err(self.yield_step_call(
                     key,
-                    shard.primary_node_id,
+                    &shard,
+                    Vec::new(),
                     Request::InspectAdoption {
                         target_scope: target.clone(),
                     },
@@ -729,9 +755,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     })?;
                 Ok(())
             }
-            Site::Remote(source) => Err(self.call_remote_reservation(
+            Site::Remote {
+                source,
+                coordinator,
+            } => Err(self.call_remote_reservation(
                 &next.phase_id,
                 source,
+                coordinator,
                 Request::StepReservation {
                     address: Self::reservation_address(source, &next.phase_id),
                     next: Box::new(next.clone()),
@@ -797,10 +827,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         digest: crate::DfsPreparedOperationDigest,
         commit: crate::DfsPreparedOperationCommitReference,
     ) -> Result<()> {
-        if let Site::Remote(source) = site {
+        if let Site::Remote {
+            source,
+            coordinator,
+        } = site
+        {
             return Err(self.call_remote_reservation(
                 &reservation.phase_id,
                 source,
+                coordinator,
                 Request::CompleteReservation {
                     address: Self::reservation_address(source, &reservation.phase_id),
                     digest,
@@ -892,8 +927,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     outcome: Outcome::Committed { .. }
                 }
             )),
-            (Some(StepReservation::Row(_, reservation)), Site::Remote(source))
-                if matches!(
+            (
+                Some(StepReservation::Row(_, reservation)),
+                Site::Remote {
+                    source,
+                    coordinator,
+                },
+            ) if matches!(
                     reservation.state,
                     State::Released {
                         outcome: Outcome::Committed { .. }
@@ -903,6 +943,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Err(self.call_remote_reservation(
                     &phase_id,
                     source,
+                    coordinator,
                     Request::SettleReservation {
                         address: Self::reservation_address(source, &phase_id),
                     },
@@ -1230,12 +1271,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Err(error.into())
             }
             None => {
-                let source_primary = self
+                let source_shard = self
                     .metadata_shard_config_snapshot(&fs)?
                     .unwrap_or_default()
                     .into_iter()
                     .find(|shard| shard.shard_id == source.source_shard_id.0)
-                    .map(|shard| shard.primary_node_id)
                     .ok_or_else(|| {
                         reservation_error("reserved adoption's source shard has no record here")
                     })?;
@@ -1252,9 +1292,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         target_scope: scope,
                     }
                 };
+                // The source checks the call against its records of the
+                // source shard and of this shard.
                 Err(DfsPosixError::Dfs(self.yield_source_adoption_call(
                     key,
-                    source_primary,
+                    source_shard,
+                    vec![shard],
                     request,
                 )))
             }

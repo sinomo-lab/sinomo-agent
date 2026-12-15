@@ -68,10 +68,11 @@ struct Parked {
     /// The request whose job the step belongs to, when it has one: request
     /// recovery leaves it to the step's events too.
     origin: Option<DfsReadOwner>,
-    /// For a phase whose answer decided nothing: the coordinator-shard and
-    /// receiver records it was sent under. A publication that changes one
-    /// makes the step due.
-    records: Vec<crate::DfsMetadataShardConfig>,
+    /// For a phase whose answer decided nothing: the records it was sent
+    /// under (see `park_undecided`), each followed through the node's
+    /// publications. A publication that moves the shard of one (see
+    /// `records_moved`) makes the step due.
+    records: Vec<crate::service_record_follow::DfsFollowedShardRecord>,
     /// For a phase whose answer decided nothing: the watch of its receiver's
     /// path, whose return makes the step due.
     _path_back: Option<PathBackWatch>,
@@ -267,8 +268,10 @@ pub(crate) fn park_refused(
 /// `owner`'s phase was answered deciding nothing, or its delivery failed:
 /// park the step. Failure is paced: the step runs again on its re-send
 /// timer, or on an event that can end the uncertainty, the return of the
-/// receiver's path or a publication that changes the coordinator-shard or
-/// receiver record the phase was sent under (`target`).
+/// receiver's path or a publication that moves a shard whose record the
+/// phase was sent under (`target`): an owned target phase's coordinator
+/// shard or receiver, the shard whose primary a source adoption call
+/// calls.
 pub(crate) fn park_undecided(
     root: &Path,
     owner: DfsReadOwner,
@@ -279,9 +282,13 @@ pub(crate) fn park_undecided(
         Some((receiver, records)) => (Some(receiver), records),
         None => (None, Vec::new()),
     };
+    let mut records: Vec<_> = records
+        .into_iter()
+        .map(crate::service_record_follow::DfsFollowedShardRecord::new)
+        .collect();
     // A record that moved before this park is the event already.
     let moved = crate::maintenance::job_triggers::latest_publication(root)
-        .is_some_and(|snapshot| records_moved(&snapshot, &records));
+        .is_some_and(|snapshot| records_moved(&snapshot, &mut records));
     let path_back = receiver.map(|receiver| {
         let on_path_back: Arc<dyn Fn() + Send + Sync> = Arc::new({
             let root = root.to_path_buf();
@@ -320,33 +327,35 @@ fn make_due(root: &Path, owner: &DfsReadOwner) {
     }
 }
 
-/// Whether `snapshot` holds one of `records` other than as recorded.
+/// Whether `snapshot` moved the shard of one of `records`
+/// ([`crate::service_record_follow::DfsFollowedShardRecord`]): it holds the
+/// shard at a higher epoch, or no longer holds it after a publication caught
+/// up with the record. A publication that lags a record, keeps its epoch,
+/// or cannot be read has not moved the shard. Each record notes whether
+/// `snapshot` caught up with it.
 fn records_moved(
     snapshot: &crate::DfsConfigurationSnapshot,
-    records: &[crate::DfsMetadataShardConfig],
+    records: &mut [crate::service_record_follow::DfsFollowedShardRecord],
 ) -> bool {
-    records.iter().any(|record| {
-        snapshot
-            .metadata_shards(&record.file_system_id)
+    let mut moved = false;
+    for followed in records {
+        moved |= snapshot
+            .metadata_shards(&followed.record().file_system_id)
             .ok()
             .flatten()
-            .is_some_and(|shards| {
-                shards
-                    .iter()
-                    .find(|shard| shard.shard_id == record.shard_id)
-                    != Some(record)
-            })
-    })
+            .is_some_and(|shards| followed.moved_in(&shards));
+    }
+    moved
 }
 
 /// The node at `root` published `snapshot`: a step parked on an undecided
-/// phase whose coordinator-shard or receiver record it changes is due.
+/// phase is due once a shard whose record it was sent under moved.
 pub(crate) fn records_published(root: &Path, snapshot: &crate::DfsConfigurationSnapshot) {
     let now = Instant::now();
     let moved = with_root(root, |steps| {
         let mut moved = false;
         for parked in steps.parked.values_mut() {
-            if !parked.records.is_empty() && records_moved(snapshot, &parked.records) {
+            if !parked.records.is_empty() && records_moved(snapshot, &mut parked.records) {
                 parked.due = now;
                 moved = true;
             }
