@@ -179,9 +179,9 @@ impl crate::DfsMutationScheduler {
         claims.push(Arc::downgrade(&claim));
         if let Some(window) = &claim.window {
             let capacity = window.available_permits();
-            tracing::trace!(target: "sinomo.dfs.perf", shard = %claim.lane.shard_id.0,
-                queued = count.saturating_sub(MAX_CONCURRENT_WRITES - capacity),
-                active = MAX_CONCURRENT_WRITES - capacity, "inline write admission");
+            tracing::trace!(target: "sinomo.perf", shard = %claim.lane.shard_id.0,
+                queued_writes = count.saturating_sub(MAX_CONCURRENT_WRITES - capacity) + usize::from(blocked || capacity == 0),
+                active_writes = MAX_CONCURRENT_WRITES - capacity, "inline write admission");
             if !blocked && let Ok(permit) = Arc::clone(window).try_acquire_owned() {
                 claim
                     .permit

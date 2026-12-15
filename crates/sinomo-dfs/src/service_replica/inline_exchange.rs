@@ -2,10 +2,13 @@
 //! publication capability can travel with the network wait.
 use super::*;
 
+pub(super) mod limits;
+
 #[derive(Debug, Default)]
 pub(crate) enum InlineExchange {
     #[default]
     Ready,
+    Capacity(limits::CapacityWait),
     Waiting(Box<DirectRound>),
     Answered(Box<DirectRound>),
     Consumed,
@@ -16,7 +19,12 @@ pub(crate) struct DirectRound {
     requirement: DfsMetadataCommitRequirement,
     groups: Vec<DfsMetadataJournalBatchDirectGroup>,
     fanout: std::sync::Mutex<DfsMetadataAuthorityFanout>,
-    outside: Option<OutsideHolder>,
+    outside: BTreeMap<NodeId, OutsideHolder>,
+    // A scheduling hint only. Re-entry uses the current local copy and
+    // validates every answer again before the normal W calculation.
+    missing: BTreeSet<NodeId>,
+    needed: usize,
+    write: crate::single_round::DfsPreparedWriteHolders,
     replies: BTreeMap<NodeId, DfsMetadataJournalBatchResponse>,
     direct: BTreeSet<NodeId>,
     routed: BTreeMap<NodeId, DfsMetadataJournalBatchCommand>,
@@ -24,55 +32,55 @@ pub(crate) struct DirectRound {
     hedge_at: Instant,
     interval: Duration,
     supporting: BTreeSet<NodeId>,
+    _reservation: Option<limits::Reservation>,
 }
 
 #[derive(Debug)]
 pub(super) struct OutsideHolder {
-    node: NodeId,
     request_id: String,
     generation: u64,
     reply: Option<DfsStageBlobResponse>,
 }
 
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
-    // One additional holder is necessary for W=2 when the second copy is
-    // outside the write set. Do not park waiting for optional repairs.
-    pub(super) fn start_outside_holder(
+    /// All outside transfers run on this operation's own fanout. An
+    /// unreachable holder cannot contribute a receipt and need not stop
+    /// another holder from satisfying W.
+    pub(super) fn start_outside_holders(
         &mut self,
         round: &mut crate::service_single_round::DfsHolderRound,
         fanout: &mut DfsMetadataAuthorityFanout,
-    ) -> Result<Option<OutsideHolder>, DfsError> {
-        let Some(target) = round.outside.first().cloned() else {
-            return Ok(None);
-        };
-        if round.outside.len() != 1 || round.write.holders.len() != round.write.min_commit_replicas
-        {
-            return Ok(None);
+    ) -> Result<BTreeMap<NodeId, OutsideHolder>, DfsError> {
+        let mut asks = BTreeMap::new();
+        for target in round.outside.clone() {
+            let with_bytes = round.carry_content || self.holder_round_content(round).is_some();
+            let Some(message) = self.holder_confirmation_request(round, &target, with_bytes)?
+            else {
+                continue;
+            };
+            let DfsNetworkMessage::StageBlob(stage) = &message.message else {
+                unreachable!()
+            };
+            let holder = OutsideHolder {
+                request_id: stage.request_id.clone(),
+                generation: stage.receipt_generation,
+                reply: None,
+            };
+            if matches!(
+                self.transport
+                    .send_routed_message_on_metadata_authority_fanout(fanout, message),
+                Ok(None)
+            ) {
+                asks.insert(target, holder);
+            }
         }
-        let Some(message) = self.holder_confirmation_request(round, &target, true)? else {
-            return Ok(None);
-        };
-        let DfsNetworkMessage::StageBlob(stage) = &message.message else {
-            unreachable!()
-        };
-        let holder = OutsideHolder {
-            node: target,
-            request_id: stage.request_id.clone(),
-            generation: stage.receipt_generation,
-            reply: None,
-        };
-        Ok(matches!(
-            self.transport
-                .send_routed_message_on_metadata_authority_fanout(fanout, message),
-            Ok(None)
-        )
-        .then_some(holder))
+        Ok(asks)
     }
 }
 
 impl InlineExchange {
     pub(crate) fn waiting(&self) -> bool {
-        matches!(self, Self::Waiting(_))
+        matches!(self, Self::Waiting(_) | Self::Capacity(_))
     }
 
     #[tracing::instrument(
@@ -83,8 +91,13 @@ impl InlineExchange {
         fields(stage = "dfs.write.exchange")
     )]
     pub(crate) async fn wait(&mut self, served: Option<&DfsServedRequestScope>) {
-        let Self::Waiting(mut round) = std::mem::take(self) else {
-            unreachable!()
+        let mut round = match std::mem::take(self) {
+            Self::Capacity(wait) => {
+                wait.wait().await;
+                return;
+            }
+            Self::Waiting(round) => round,
+            _ => unreachable!(),
         };
         let until = round
             .fanout
@@ -140,9 +153,10 @@ impl InlineExchange {
         requirement: &DfsMetadataCommitRequirement,
         groups: Vec<DfsMetadataJournalBatchDirectGroup>,
         fanout: DfsMetadataAuthorityFanout,
-        outside: Option<OutsideHolder>,
+        outside: BTreeMap<NodeId, OutsideHolder>,
         holders: &crate::service_single_round::DfsHolderRound,
         interval: Duration,
+        reservation: Option<limits::Reservation>,
     ) {
         let direct = groups
             .iter()
@@ -153,8 +167,17 @@ impl InlineExchange {
             .filter(|t| holders.carries_content_to(t))
             .cloned()
             .collect();
+        let missing = holders
+            .unconfirmed(&BTreeSet::new())
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let confirmed = holders.write.holders.len() - missing.len();
         *self = Self::Waiting(Box::new(DirectRound {
+            needed: holders.write.min_commit_replicas.saturating_sub(confirmed),
+            write: holders.write.clone(),
+            missing,
             direct,
+            _reservation: reservation,
             supporting,
             interval,
             hedge_at: Instant::now() + interval,
@@ -188,11 +211,41 @@ impl DirectRound {
     }
 
     fn complete(&self) -> bool {
-        self.groups.iter().all(|g| {
+        if self.groups.iter().any(|g| {
             g.target_node_ids
                 .iter()
-                .all(|t| self.replies.contains_key(t))
-        }) && self.outside.as_ref().is_none_or(|ask| ask.reply.is_some())
+                .any(|t| !self.replies.contains_key(t))
+        }) {
+            return false;
+        }
+        if self.outside.values().all(|ask| ask.reply.is_some()) {
+            return true;
+        }
+        let members = self
+            .replies
+            .iter()
+            .filter(|(peer, reply)| {
+                self.missing.contains(*peer)
+                    && self.supporting.contains(*peer)
+                    && !reply.holder_content_missing
+                    && matches!(reply.result, DfsMetadataJournalBatchResult::Applied)
+            })
+            .count();
+        members
+            + self
+                .outside
+                .values()
+                .filter(|ask| {
+                    ask.reply.as_ref().is_some_and(|r| {
+                        matches!(
+                            r.result,
+                            DfsBlobTransferResult::Committed { .. }
+                                | DfsBlobTransferResult::Durable { .. }
+                        )
+                    })
+                })
+                .count()
+            >= self.needed
     }
 
     fn observe(&mut self, event: DfsMetadataAuthorityFanoutEvent) {
@@ -239,8 +292,19 @@ impl DirectRound {
                 }
                 match message.message {
                     DfsNetworkMessage::StageBlobResponse(reply) => {
-                        if let Some(ask) = &mut self.outside
-                            && peer == ask.node
+                        if let Some(ask) = self.outside.get_mut(&peer)
+                            && peer == reply.replica_node_id
+                            && ask.request_id == reply.request_id
+                            && ask.generation == reply.receipt_generation
+                            && self.write.intent_id == reply.intent_id
+                            && self.write.object_id == reply.object_id
+                            && self.write.file_system_id == reply.file_system_id
+                            && self.write.version == reply.version
+                            && match &reply.result {
+                                DfsBlobTransferResult::Durable {content_hash}
+                                | DfsBlobTransferResult::Committed {content_hash} => *content_hash == self.write.content_hash,
+                                DfsBlobTransferResult::Rejected {..} => true,
+                            }
                         {
                             ask.reply = Some(reply);
                         }
@@ -276,10 +340,11 @@ impl DirectRound {
         holders: &crate::service_single_round::DfsHolderRound,
     ) -> Option<&DfsMetadataPrefixProof> {
         if self.requirement != *requirement
-            || holders
+            || self.write != holders.write
+            || !self
                 .outside
-                .iter()
-                .ne(self.outside.iter().map(|ask| &ask.node))
+                .keys()
+                .all(|node| holders.outside.contains(node))
             || self
                 .groups
                 .iter()
@@ -380,29 +445,20 @@ impl DirectRound {
         &self,
         service: &mut NetworkedDfsService<T>,
         round: &mut crate::service_single_round::DfsHolderRound,
-    ) -> bool {
-        let Some(ask) = &self.outside else {
-            return true;
-        };
-        let Some(reply) = &ask.reply else {
-            return false;
-        };
-        if reply.replica_node_id != ask.node
-            || reply.intent_id != round.write.intent_id
-            || reply.request_id != ask.request_id
-            || reply.receipt_generation != ask.generation
-            || service
-                .ensure_stage_response_matches_pending(reply, &round.write.content_hash)
-                .is_err()
-            || !matches!(
-                service.record_holder_confirmation_answer(reply.clone()),
-                Ok(Some(NetworkedDfsServiceEvent::BlobStaged { .. }))
-            )
-        {
-            return false;
+    ) {
+        for (node, ask) in &self.outside {
+            if let Some(reply) = &ask.reply
+                && service
+                    .ensure_stage_response_matches_pending(reply, &round.write.content_hash)
+                    .is_ok()
+                && matches!(
+                    service.record_holder_confirmation_answer(reply.clone()),
+                    Ok(Some(NetworkedDfsServiceEvent::BlobStaged { .. }))
+                )
+            {
+                round.confirm_outside(node);
+            }
         }
-        round.confirm_outside(&ask.node);
-        true
     }
 
     pub(super) fn record(

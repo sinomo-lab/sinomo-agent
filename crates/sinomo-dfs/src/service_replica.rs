@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::*;
 mod inline_exchange;
-pub(crate) use inline_exchange::InlineExchange;
+pub(crate) use inline_exchange::{InlineExchange, limits::PeerBudget};
 
 /// A replica whose direct prepare has not answered by this point gets an empty
 /// confirmation over the routed path, and again after each further interval.
@@ -1221,7 +1221,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         },
                     )
                 };
-                if answers.acknowledged(&targets) && same_history()? && answers.confirm_outside(self, round) {
+                if answers.acknowledged(&targets) && same_history()? {
+                    answers.confirm_outside(self, round);
                     answers.record(&self.node_id, &prepared_batch.shard_id, round);
                     self.record_metadata_authority_replication_cursors(
                         &prepared_batch.shard_id,
@@ -1398,6 +1399,51 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     })
                     .collect::<Vec<_>>();
             }
+            let eligible = matches!(
+                self.namespace_execution.inline_write.exchange(),
+                Some(InlineExchange::Ready)
+            ) && matches!(
+                requirement,
+                DfsMetadataCommitRequirement::WriteSet {
+                    intent_w: 1 | 2,
+                    ..
+                }
+            ) && lagging_node_ids.is_empty()
+                && holders.is_some();
+            // Charge the whole foreign set before starting even one call.
+            // Recovery is separately bounded and never queues behind clients.
+            let mut detach = eligible;
+            let mut reservation = None;
+            if eligible
+                && matches!(
+                    self.namespace_execution.inline_write,
+                    crate::inline_preparation::InlineWrite::Exchanging(_)
+                )
+            {
+                if let Some(scheduler) = self
+                    .publication_execution
+                    .current()
+                    .and_then(|owner| owner.scheduler())
+                {
+                    match inline_exchange::limits::reserve(
+                        scheduler,
+                        &authority_groups,
+                        &holders.as_deref().unwrap().outside,
+                    ) {
+                        Ok(lease) => {
+                            detach = lease.is_some();
+                            reservation = lease;
+                        }
+                        Err(wait) => {
+                            *self.namespace_execution.inline_write.exchange().unwrap() =
+                                InlineExchange::Capacity(wait);
+                            return Err(parked());
+                        }
+                    }
+                } else {
+                    detach = false;
+                }
+            }
             // Every target's prepare starts at once on the canonical metadata
             // route, each group encoded once. A call's network deadline is the
             // operation deadline: a prepare over a poor mobile link commonly
@@ -1409,17 +1455,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 // The direct route is an accelerator. Without it every target
                 // receives its prepare over the ordinary routed path below.
                 .unwrap_or(None);
-            if matches!(
-                self.namespace_execution.inline_write.exchange(),
-                Some(InlineExchange::Ready)
-            ) && matches!(
-                requirement,
-                DfsMetadataCommitRequirement::WriteSet {
-                    intent_w: 1 | 2,
-                    ..
-                }
-            ) && let Some(round) = holders.as_deref_mut()
-                && lagging_node_ids.is_empty()
+            if detach
+                && let Some(round) = holders.as_deref_mut()
                 && fanout.as_ref().is_some_and(|f| {
                     f.in_flight() > 0
                         && authority_groups
@@ -1427,21 +1464,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             .flat_map(|g| &g.target_node_ids)
                             .all(|t| f.has_direct_call(t))
                 })
-                && let Some(outside) = if round.outside.is_empty() {
-                    Some(None)
-                } else {
-                    self.start_outside_holder(round, fanout.as_mut().unwrap())?
-                        .map(Some)
-                }
-                && let Some(exchange) = self.namespace_execution.inline_write.exchange()
             {
+                let mut fanout = fanout.take().expect("all direct calls started");
+                let outside = self.start_outside_holders(round, &mut fanout)?;
+                let exchange = self
+                    .namespace_execution
+                    .inline_write
+                    .exchange()
+                    .expect("admitted exchange");
                 exchange.capture(
                     requirement,
                     authority_groups,
-                    fanout.take().unwrap(),
+                    fanout,
                     outside,
                     round,
                     hedge_after,
+                    reservation,
                 );
                 return Err(parked());
             }

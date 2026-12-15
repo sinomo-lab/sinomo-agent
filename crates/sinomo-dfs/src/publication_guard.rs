@@ -2362,9 +2362,11 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             Some(crate::DfsCanonicalAuthorization::WriteSet {
                 operation_digest,
                 expected_shard,
+                expected_write_set,
+                required_node_ids,
+                commit_floor,
                 acknowledged_node_ids,
                 prepare_sequence,
-                ..
             }) => {
                 if operation_digest != digest.payload_digest
                     || prepare_sequence != digest.prepare_sequence
@@ -2434,6 +2436,18 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                     .chain(&pending_adds)
                     .cloned()
                     .collect::<BTreeSet<_>>();
+                // Even a shrink can change which holders sit outside the
+                // metadata round. Never publish a detached round across
+                // that change, including a race after its re-entry check.
+                if let Some(exchange) = self.namespace_execution.inline_write.exchange()
+                    && (current.shard != expected_shard
+                        || write_set != expected_write_set
+                        || floor != commit_floor
+                        || required.iter().ne(required_node_ids.iter()))
+                {
+                    *exchange = crate::service_replica::InlineExchange::Ready;
+                    return Ok(None);
+                }
                 if write_set.write_set.len() < floor || !required.is_subset(&acknowledged) {
                     return Ok(None);
                 }

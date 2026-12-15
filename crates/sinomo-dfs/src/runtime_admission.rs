@@ -161,6 +161,7 @@ pub(crate) struct DfsMutationScheduler {
     #[cfg(test)]
     pub(crate) concurrent_inline: std::sync::atomic::AtomicBool,
     pub(crate) preparations: crate::inline_preparation::Preparations,
+    pub(crate) probe_budget: crate::service_replica::PeerBudget,
     maintenance_interest_count: AtomicUsize,
     foreground_generation: Arc<crate::service_state::DfsCancellationGeneration>,
     foreground_notify: tokio::sync::Notify,
@@ -222,6 +223,7 @@ impl DfsMutationScheduler {
             #[cfg(test)]
             concurrent_inline: Default::default(),
             preparations: Default::default(),
+            probe_budget: Default::default(),
             maintenance_interest_count: AtomicUsize::new(0),
             foreground_generation: Arc::default(),
             foreground_notify: tokio::sync::Notify::new(),

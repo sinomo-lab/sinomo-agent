@@ -94,6 +94,21 @@ fn concurrent_inline_lost_committed_replies_replay_the_same_results() {
     grouped_overwrites("inline-lost-replies", Interrupt::Replies);
 }
 
+#[test]
+fn concurrent_inline_reconfirms_a_required_holder_after_write_set_shrink() {
+    grouped_overwrites("inline-generation", Interrupt::Generation);
+}
+
+#[test]
+fn concurrent_inline_optional_holder_is_not_an_acknowledgement_barrier() {
+    grouped_overwrites("inline-optional", Interrupt::Optional);
+}
+
+#[test]
+fn concurrent_inline_w_one_releases_the_lane_with_an_outside_holder() {
+    grouped_overwrites("inline-optional-one", Interrupt::OptionalOne);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interrupt {
     None,
@@ -114,6 +129,9 @@ enum Interrupt {
     Budget,
     ReadyPair,
     Replies,
+    Optional,
+    OptionalOne,
+    Generation,
 }
 
 fn grouped_overwrites(name: &str, interrupt: Interrupt) {
@@ -140,13 +158,21 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     let primary = &shard.primary_node_id;
     let caller = &shard.replica_node_ids[0];
     let outside = matches!(interrupt, Interrupt::Outside | Interrupt::BelowW);
-    if outside {
+    let optional = matches!(interrupt, Interrupt::Optional | Interrupt::OptionalOne);
+    if outside || optional {
         crate::control_plane::shrink(&native, &shard, caller, 2);
     }
     let mut placement = crate::DfsPlacementPolicy::new(
         sinomo_core::DfsObjectPolicy::ReplicatedEventual,
-        if interrupt == Interrupt::WOne { 1 } else { 2 },
-        if outside || interrupt == Interrupt::WOne {
+        if matches!(interrupt, Interrupt::WOne | Interrupt::OptionalOne) {
+            1
+        } else {
+            2
+        },
+        if outside
+            || interrupt == Interrupt::Generation
+            || matches!(interrupt, Interrupt::WOne | Interrupt::OptionalOne)
+        {
             2
         } else {
             3
@@ -154,7 +180,7 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     )
     .unwrap();
     placement.required_node_ids.push(primary.clone());
-    if outside {
+    if outside || optional || interrupt == Interrupt::Generation {
         placement.required_node_ids.push(caller.clone());
     }
     for path in [A, B] {
@@ -341,6 +367,24 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             crate::control_plane::hold_concurrent_commit(&native, &shard, format!("write:{intent}"))
         });
         let (gate_a, held_a, op_a) = hold_reply(&base_a.object_id, "write-a");
+        let mut outside_gate = (optional || interrupt == Interrupt::Generation).then(|| {
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let (reached, observed) = mpsc::channel();
+            native.install_fault(crate::test_runtime::FaultRule {
+                source: Some(primary.clone()),
+                target: Some(caller.clone()),
+                route: Some(crate::DFS_DATA_STAGE_BLOB_ROUTE.into()),
+                call_id: None,
+                origin: None,
+                remaining_hits: 32,
+                action: crate::test_runtime::FaultAction::PauseAuthorityReply {
+                    operation_id: op_a.clone(),
+                    reached,
+                    gate: gate.clone(),
+                },
+            });
+            (gate, observed)
+        });
         let before_delivery = (interrupt == Interrupt::Delivery).then(|| {
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
             let (reached, observed) = mpsc::channel();
@@ -452,6 +496,11 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("A reached receiver");
         let seq = pending(&op_a);
+        if optional && let Some((_, reached)) = &outside_gate {
+            reached
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("outside holder received A");
+        }
         if interrupt == Interrupt::ReadyPair {
             // B is still outside the lane after its binding sync. Only
             // A's prepare flush could have occupied the adjacent slot.
@@ -708,7 +757,20 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             native.close().unwrap();
             return;
         }
-        let answer_a = if interrupt == Interrupt::Hedge {
+        let answer_a = if interrupt == Interrupt::Generation {
+            // The old replies cover a superset of the new membership. The
+            // sole remote content holder now needs a distinct outside call.
+            crate::control_plane::shrink(&native, &shard, caller, 2);
+            let (gate, observed) = outside_gate.take().unwrap();
+            gate_a.add_permits(32);
+            observed
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("new generation asked the now-external holder");
+            assert_eq!(pending(&op_a), seq);
+            assert!(!a.is_finished());
+            gate.add_permits(32);
+            receipt(runtime.block_on(a).unwrap(), "write-a")
+        } else if interrupt == Interrupt::Hedge {
             // Only the routed path can supply the withheld direct answer.
             let answer = receipt(runtime.block_on(a).unwrap(), "write-a");
             gate_a.add_permits(32);
@@ -733,6 +795,14 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             gate_a.add_permits(32);
             receipt(runtime.block_on(a).unwrap(), "write-a")
         };
+        if let Some((gate, _)) = outside_gate {
+            // A's own metadata and W confirmed copies are sufficient.
+            let view = native.node_metadata(primary).unwrap();
+            let record = view.prepared_operation_record(&op_a).unwrap().unwrap();
+            let entry = record.committed_entry.as_ref().unwrap();
+            assert!(entry.unconfirmed_holders.contains(caller));
+            gate.add_permits(32);
+        }
         if !duplicates.is_empty() {
             let identical = runtime.block_on(duplicates.pop().unwrap()).unwrap();
             assert_eq!(receipt(identical, "write-a"), answer_a);
