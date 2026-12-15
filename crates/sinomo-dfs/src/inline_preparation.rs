@@ -12,6 +12,7 @@ use crate::{
 };
 use sinomo_core::node::NodeId;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -50,6 +51,9 @@ pub(crate) struct Claim {
     object: std::sync::OnceLock<DfsObjectId>,
     parent: std::sync::OnceLock<ParentTurn>,
     prepare: std::sync::OnceLock<crate::DfsPreparedOperationDigest>,
+    // Suppress the recovery wake only after this exact prepare committed.
+    // This flag never supplies a result to a caller.
+    published: AtomicBool,
     // A predecessor only advises when the content disk is likely free.
     // Its result, proof and authorization never pass to this request.
     predecessor: Option<watch::Receiver<Progress>>,
@@ -70,6 +74,7 @@ struct ParentTurn {
 /// cancellation releases the claim without requiring a running executor.
 #[derive(Default, Debug)]
 pub(crate) struct Preparations {
+    pub(super) host: Option<sinomo_core::local::SinomoDataDir>,
     claims: Mutex<Vec<Weak<Claim>>>,
     queues: Mutex<BTreeMap<DfsMutationLaneKey, Weak<Semaphore>>>,
 }
@@ -235,6 +240,7 @@ impl crate::DfsMutationScheduler {
             object: Default::default(),
             parent: Default::default(),
             prepare: Default::default(),
+            published: AtomicBool::new(false),
             predecessor,
             progress: watch::channel(Progress::Planned).0,
             ready: Default::default(),
@@ -489,6 +495,12 @@ impl StoredContent {
         self.claim.prepare.get_or_init(|| digest.clone());
     }
 
+    pub(crate) fn published(&self, digest: &crate::DfsPreparedOperationDigest) {
+        if self.claim.prepare.get() == Some(digest) {
+            self.claim.published.store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) fn concurrent(&self) -> bool {
         self.claim.window.is_some()
     }
@@ -497,6 +509,27 @@ impl StoredContent {
 impl PreparedBinding {
     pub(crate) fn manifest(&self) -> &ContentManifest {
         &self.0
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // This last reference can belong to a worker that outlived its
+        // caller, or to the predecessor that synced the grouped prepare.
+        // A wake grants no custody. Recovery reopens the durable rows
+        // under the current authority and independently checks W.
+        if self.window.is_some()
+            && self.prepare.get().is_some()
+            && !self.published.load(Ordering::Acquire)
+            && let Some(data) = &self._scheduler.preparations.host
+        {
+            let paths = crate::runtime_host::DfsRuntimePaths::new(data);
+            if let Err(error) =
+                crate::runtime_host::request_daemon_dfs_maintenance_reconciliation(&paths)
+            {
+                tracing::debug!(%error, "abandoned prepared write recovery wake failed");
+            }
+        }
     }
 }
 

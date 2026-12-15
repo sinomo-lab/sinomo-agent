@@ -921,7 +921,9 @@ impl DfsMutationSchedulerRegistry {
             return Ok(scheduler);
         }
         schedulers.retain(|_, scheduler| scheduler.strong_count() > 0);
-        let scheduler = Arc::new(DfsMutationScheduler::new());
+        let mut scheduler = DfsMutationScheduler::new();
+        scheduler.preparations.host = Some(sinomo_core::local::SinomoDataDir::new(&key));
+        let scheduler = Arc::new(scheduler);
         schedulers.insert(key, Arc::downgrade(&scheduler));
         Ok(scheduler)
     }

@@ -584,16 +584,12 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                     .collect::<std::collections::BTreeSet<_>>()
             };
             let previous = stage_calls();
-            a.abort();
-            assert!(matches!(runtime.block_on(a), Err(error) if error.is_cancelled()));
-            // Distinguish the post-departure recovery request from the
-            // original fanout and any direct or routed hedges.
+            // The first response already owns its closed gate. Intercept
+            // the next probe separately, before ending the served request.
             native.clear_faults();
             let (gate, resumed, _) = hold_reply(&base_a.object_id, "write-a");
-            crate::runtime_host::request_daemon_dfs_maintenance_reconciliation(
-                &crate::runtime_host::DfsRuntimePaths::new(data),
-            )
-            .unwrap();
+            a.abort();
+            assert!(matches!(runtime.block_on(a), Err(error) if error.is_cancelled()));
             resumed
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("same-epoch recovery reached the member");
@@ -606,19 +602,35 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             // All holders are members. A second, ordinary stage would
             // wait on the same paused answer under global maintenance.
             assert_eq!(stage_calls(), previous);
+            let mut publications = scheduler.publications.subscribe();
             gate_a.add_permits(32);
             gate.add_permits(32);
+            // No retry or manual maintenance request drives recovery.
+            // Observe an actual durable commit before retrieving the reply.
+            loop {
+                let current = native
+                    .node_metadata(primary)
+                    .unwrap()
+                    .prepared_operation_record(&op_a)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(current.digest.prepare_sequence, seq);
+                if current.status == DfsPreparedOperationStatus::Committed {
+                    break;
+                }
+                runtime.block_on(async {
+                    tokio::time::timeout(
+                        deadline.saturating_duration_since(Instant::now()),
+                        publications.changed(),
+                    )
+                    .await
+                    .expect("the released prepare committed without its caller")
+                    .unwrap();
+                });
+            }
             let a = receipt(runtime.block_on(rpc(&replay_a)), "write-a");
             assert_eq!(a.object_id, base_a.object_id);
             assert_eq!(receipt(runtime.block_on(rpc(&replay_b)), "write-b"), b);
-            let resolved = native
-                .node_metadata(primary)
-                .unwrap()
-                .prepared_operation_record(&op_a)
-                .unwrap()
-                .unwrap();
-            assert_eq!(resolved.digest.prepare_sequence, seq);
-            assert_eq!(resolved.status, DfsPreparedOperationStatus::Committed);
             drop((client, scheduler));
             native.close().unwrap();
             return;

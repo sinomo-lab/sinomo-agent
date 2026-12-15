@@ -1744,10 +1744,17 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         &mut self,
         digest: &DfsPreparedOperationDigest,
     ) -> std::result::Result<DfsPreparedPublication, crate::DfsError> {
-        match self.commit_stored_prepared_operation_once(digest) {
+        let result = match self.commit_stored_prepared_operation_once(digest) {
             Ok(publication) => Ok(publication),
             Err(error) => self.settle_failed_prepared_commit(digest, error),
+        };
+        if result.is_ok()
+            && let crate::inline_preparation::InlineWrite::Exchanging(stored) =
+                &self.namespace_execution.inline_write
+        {
+            stored.published(digest);
         }
+        result
     }
 
     pub(crate) fn settle_failed_prepared_commit(
