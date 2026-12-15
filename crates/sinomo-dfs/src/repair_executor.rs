@@ -1127,6 +1127,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Err(crate::DfsError::PlacementPermitBusy { .. }) => {
                     DfsRepairDispatchResult::Outcome(DfsRepairAttemptOutcome::AwaitingAuthority)
                 }
+                Err(crate::DfsError::ReceiptPublicationReserved { .. }) => {
+                    DfsRepairDispatchResult::Outcome(DfsRepairAttemptOutcome::AwaitingWrite)
+                }
                 Err(error) => {
                     // A failed dispatch is that attempt's outcome: it backs
                     // off; other needs of the pass still dispatch.

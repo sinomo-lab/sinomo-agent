@@ -314,6 +314,9 @@ impl DfsMetadataTables {
             if let Some(prepared) = self.prepared_operations_v7.remove(&digest.operation_id) {
                 self.unindex_namespace_prepare_footprint(&prepared);
                 self.unindex_namespace_prepare_request(&prepared);
+                if let Some(intent) = &prepared.terminal_intent {
+                    self.refresh_receipt_reservations(&intent.object_id);
+                }
             }
             self.prepared_operation_evictions
                 .insert(digest.operation_id.clone(), outcome);

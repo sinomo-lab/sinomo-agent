@@ -585,6 +585,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // permit's release rather than fail: the release's publication wakes
         // the executor, whose repair records it.
         let published = match published {
+            Err(error @ DfsError::ReceiptPublicationReserved { .. }) => Ok((
+                crate::repair_executor::DfsRepairAttemptOutcome::AwaitingWrite,
+                rejected(&response, self.node_id.clone(), error.to_string()),
+            )),
             Err(DfsError::PlacementPermitBusy { .. }) => Ok((
                 crate::repair_executor::DfsRepairAttemptOutcome::AwaitingAuthority,
                 rejected(
@@ -601,7 +605,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // permit's release is a state, not a failure: it records no error.
         let (outcome, error) = match &published {
             Ok((
-                outcome @ crate::repair_executor::DfsRepairAttemptOutcome::AwaitingAuthority,
+                outcome @ (crate::repair_executor::DfsRepairAttemptOutcome::AwaitingAuthority
+                | crate::repair_executor::DfsRepairAttemptOutcome::AwaitingWrite),
                 _,
             )) => (*outcome, None),
             Ok((outcome, event)) => (*outcome, crate::repair_executor::repair_event_error(event)),

@@ -802,6 +802,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             })?;
         let mut matching = None;
         for record in backend.prepared_operation_reservations(proposed)? {
+            if crate::inline_preparation::reserves_earlier_receipt(
+                &record,
+                &incoming.receipt.object_id,
+                &incoming.receipt.committed_version,
+            ) {
+                return Err(DfsError::ReceiptPublicationReserved {
+                    object_id: incoming.receipt.object_id.clone(),
+                });
+            }
             let original = record.payload.as_ref();
             // prepare_payload_for_publication_with_file_system can append this captured row
             // after the producer's receipt/location payload was constructed.

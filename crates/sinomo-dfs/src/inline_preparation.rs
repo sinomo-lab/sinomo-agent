@@ -711,6 +711,23 @@ impl ContentWork {
     }
 }
 
+/// Publishing a late location for a preceding generation must not drive
+/// this hidden write's commit. The holder's confirmation remains scoped
+/// to the version it actually stored.
+pub(crate) fn reserves_earlier_receipt(
+    record: &crate::DfsPreparedOperationRecord,
+    object: &DfsObjectId,
+    version: &DfsVersion,
+) -> bool {
+    record.status == crate::DfsPreparedOperationStatus::Prepared
+        && record.completed_request_completion.is_some()
+        && record
+            .terminal_intent
+            .as_ref()
+            .is_some_and(|intent| intent.object_id == *object && intent.target_version != *version)
+        && independent_body(record)
+}
+
 /// Restrict independent publication to complete, simple file mutations.
 /// A create writes exactly one additional row, its direct parent.
 pub(crate) fn independent_body(record: &crate::DfsPreparedOperationRecord) -> bool {

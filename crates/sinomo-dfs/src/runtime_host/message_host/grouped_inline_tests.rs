@@ -119,6 +119,11 @@ fn concurrent_inline_w_one_releases_the_lane_with_an_outside_holder() {
     grouped_overwrites("inline-optional-one", Interrupt::OptionalOne);
 }
 
+#[test]
+fn concurrent_inline_late_repair_does_not_replicate_a_held_overwrite() {
+    grouped_overwrites("inline-late-repair", Interrupt::LateRepair);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interrupt {
     None,
@@ -143,6 +148,7 @@ enum Interrupt {
     Replies,
     Optional,
     OptionalOne,
+    LateRepair,
     Generation,
 }
 
@@ -170,21 +176,21 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     let primary = &shard.primary_node_id;
     let caller = &shard.replica_node_ids[0];
     let outside = matches!(interrupt, Interrupt::Outside | Interrupt::BelowW);
-    let optional = matches!(interrupt, Interrupt::Optional | Interrupt::OptionalOne);
+    let optional = matches!(
+        interrupt,
+        Interrupt::Optional | Interrupt::OptionalOne | Interrupt::LateRepair
+    );
+    let w_one = matches!(
+        interrupt,
+        Interrupt::WOne | Interrupt::OptionalOne | Interrupt::LateRepair
+    );
     if outside || optional {
         crate::control_plane::shrink(&native, &shard, caller, 2);
     }
     let mut placement = crate::DfsPlacementPolicy::new(
         sinomo_core::DfsObjectPolicy::ReplicatedEventual,
-        if matches!(interrupt, Interrupt::WOne | Interrupt::OptionalOne) {
-            1
-        } else {
-            2
-        },
-        if outside
-            || interrupt == Interrupt::Generation
-            || matches!(interrupt, Interrupt::WOne | Interrupt::OptionalOne)
-        {
+        if w_one { 1 } else { 2 },
+        if outside || interrupt == Interrupt::Generation || w_one {
             2
         } else {
             3
@@ -220,12 +226,57 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     }
     native.wait_published_configuration_current(caller).unwrap();
     let mut client = native.client(caller).unwrap();
-    let [base_a, base_b] = [A, B].map(|path| {
+    let late = (interrupt == Interrupt::LateRepair).then(|| {
+        // Force the optional copy to come from a real background repair.
+        // Pause the returned receipt before Main admits it.
+        let pause = deferred_work_test::install(native.data_dir(primary)).unwrap();
+        native.install_fault(crate::test_runtime::FaultRule {
+            source: Some(primary.clone()),
+            target: Some(caller.clone()),
+            route: Some(crate::DFS_DATA_STAGE_BLOB_ROUTE.into()),
+            call_id: None,
+            origin: None,
+            remaining_hits: 32,
+            action: crate::test_runtime::FaultAction::TransientRouteFailureBeforeDispatch,
+        });
+        pause
+    });
+    let mut create = |path: &str| {
         client
             .try_route_browser_write(path, path.as_bytes(), None)
             .unwrap()
             .unwrap()
+    };
+    let base_a = create(A);
+    let late = late.map(|pause| {
+        native.clear_faults();
+        let capture = pause
+            .wait(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
+            .unwrap();
+        let crate::DfsNetworkMessage::RepairReplicaResponse(response) =
+            capture.command.routed_message.message
+        else {
+            unreachable!()
+        };
+        assert_eq!(response.object_id.as_str(), base_a.object_id);
+        assert_eq!(response.version.as_str(), base_a.version);
+        assert_eq!(&response.replica_node_id, caller);
+        assert!(matches!(
+            response.result,
+            crate::DfsBlobTransferResult::Durable { .. }
+                | crate::DfsBlobTransferResult::Committed { .. }
+        ));
+        (
+            pause,
+            capture.command.request_id,
+            (
+                response.object_id,
+                response.version,
+                response.replica_node_id,
+            ),
+        )
     });
+    let base_b = create(B);
     assert_ne!(base_a.object_id, base_b.object_id);
     native
         .wait_published_configuration_current(primary)
@@ -574,6 +625,91 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("outside holder received A");
         }
+        let late_need = |key| {
+            native
+                .node_metadata(primary)
+                .unwrap()
+                .repair_index_needs(
+                    &crate::DfsMetadataShardId::new(shard.shard_id.clone()),
+                    &[key],
+                )
+                .unwrap()
+                .needs
+                .pop()
+                .map(|(_, need)| need)
+        };
+        let earlier = late.map(|(pause, id, key)| {
+            assert!(late_need(key.clone()).unwrap().publication_reserved);
+            {
+                // Exercise snapshot restoration and both terminal
+                // resolutions on a detached copy of the actual prepare.
+                use crate::metadata_table_store::{
+                    metadata_tables_from_snapshot, metadata_tables_snapshot,
+                };
+                use crate::metadata_tables::{
+                    DfsMetadataTableRollback, assert_repair_index_matches_rows,
+                };
+                let view = native.node_metadata(primary).unwrap();
+                let store = view
+                    .shard_backend(&crate::DfsMetadataShardId::new(shard.shard_id.clone()))
+                    .unwrap();
+                let snapshot = store.current_tables_snapshot().unwrap();
+                let mut restored =
+                    metadata_tables_from_snapshot(metadata_tables_snapshot(&snapshot)).unwrap();
+                assert_eq!(restored.repair_index(), snapshot.repair_index());
+                let record = view.prepared_operation_record(&op_a).unwrap().unwrap();
+                for status in [
+                    DfsPreparedOperationStatus::Aborted,
+                    DfsPreparedOperationStatus::Superseded,
+                ] {
+                    let mut rollback = DfsMetadataTableRollback::default();
+                    restored
+                        .apply_checked_with_rollback(
+                            crate::metadata_records::DfsMetadataTableOp::ResolvePreparedOperation {
+                                digest: record.digest.clone(),
+                                status,
+                            },
+                            &mut rollback,
+                        )
+                        .unwrap();
+                    assert!(
+                        !restored
+                            .repair_index()
+                            .get(&key)
+                            .unwrap()
+                            .publication_reserved
+                    );
+                    assert_repair_index_matches_rows(&restored, "resolution");
+                    rollback.rollback(&mut restored);
+                    assert_eq!(restored.repair_index(), snapshot.repair_index());
+                    assert!(restored.take_repair_index_changed().is_empty());
+                }
+            }
+            let (completed, report) = mpsc::channel();
+            let _hook = install_daemon_dfs_pre_dispatch_test_hook(
+                data,
+                Arc::new(move |point, cmd, _| {
+                    if let DaemonDfsPreDispatchTestPoint::AfterReport {
+                        succeeded,
+                        committed_work,
+                    } = point
+                        && cmd.is_some_and(|cmd| cmd.request_id == id)
+                    {
+                        let _ = completed.send((succeeded, committed_work));
+                    }
+                    Ok(())
+                }),
+            );
+            pause.release();
+            let (success, work) = report
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the prior repair returned without awaiting the held overwrite");
+            assert!(success);
+            assert!(!work.publish_metadata);
+            assert!(late_need(key.clone()).unwrap().publication_reserved);
+            assert_eq!(pending(&op_a), seq);
+            key
+        });
         if interrupt == Interrupt::Recovery {
             let stage_calls = || {
                 native
@@ -976,6 +1112,11 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             let entry = record.committed_entry.as_ref().unwrap();
             assert!(entry.unconfirmed_holders.contains(caller));
             gate.add_permits(32);
+        }
+        if let Some(key) = earlier {
+            // The old demand either retired with the head or survived
+            // because of retention. Neither case leaves a reservation.
+            assert!(late_need(key).is_none_or(|need| !need.publication_reserved));
         }
         if !duplicates.is_empty() {
             let identical = runtime.block_on(duplicates.pop().unwrap()).unwrap();

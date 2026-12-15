@@ -171,6 +171,7 @@ fn owned_need(object: &DfsObjectMetadata, intent_id: &str, generation: u64) -> D
         owner_root: Some(RepairRoot::Permanent),
         receipt_generation: generation,
         enrollment_blocked_by: None,
+        publication_reserved: false,
     }
 }
 

@@ -1060,6 +1060,11 @@ impl DfsMetadataTables {
                     root: demand.root,
                     receipt_generation,
                     enrollment_blocked_by,
+                    publication_reserved: self.receipt_publication_reserved(
+                        &object.file_system_id,
+                        object_id,
+                        &key.version,
+                    ),
                 },
             );
         }
@@ -1530,6 +1535,9 @@ impl DfsMetadataTables {
                     .expect("validated resolution")
                     .clone();
                 record.status = status;
+                if let Some(intent) = &record.terminal_intent {
+                    rollback.record_repair_index(self, intent.object_id.clone());
+                }
                 self.put_prepared_operation_indexed(record);
                 Ok(())
             }
@@ -1739,6 +1747,14 @@ impl DfsMetadataTables {
         }
         self.rebuild_namespace_prepare_footprint_indexes();
         self.rebuild_namespace_prepare_request_index();
+        let reserved = self
+            .namespace_prepare_object_owners
+            .values()
+            .flat_map(|index| index.keys().cloned())
+            .collect::<BTreeSet<_>>();
+        for object in reserved {
+            self.refresh_receipt_reservations(&object);
+        }
         Ok(())
     }
 
@@ -2045,6 +2061,10 @@ impl DfsMetadataTables {
     }
 
     pub(super) fn put_prepared_operation_indexed(&mut self, prepare: DfsPreparedOperationRecord) {
+        let object = prepare
+            .terminal_intent
+            .as_ref()
+            .map(|intent| intent.object_id.clone());
         if prepare.status != DfsPreparedOperationStatus::Prepared {
             let operation_id = prepare.operation_id.clone();
             if let Some(previous) = self.prepared_operations_v7.remove(&operation_id) {
@@ -2052,10 +2072,13 @@ impl DfsMetadataTables {
                 self.unindex_namespace_prepare_request(&previous);
             }
             self.prepared_operations_v7.insert(operation_id, prepare);
-            return;
+        } else {
+            let footprint = namespace_prepare_footprint(&prepare);
+            self.put_prepared_operation_indexed_with_footprint(prepare, footprint);
         }
-        let footprint = namespace_prepare_footprint(&prepare);
-        self.put_prepared_operation_indexed_with_footprint(prepare, footprint);
+        if let Some(object) = object {
+            self.refresh_receipt_reservations(&object);
+        }
     }
 
     fn namespace_request_order_key(
@@ -3015,17 +3038,22 @@ pub(crate) struct DfsMetadataTableRollback {
 }
 
 impl DfsMetadataTableRollback {
+    fn record_repair_index(&mut self, tables: &DfsMetadataTables, object_id: DfsObjectId) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.repair_index.entry(object_id)
+        {
+            let entries = tables.repair_index.object_entries(entry.key());
+            entry.insert(entries);
+        }
+    }
+
     fn record(&mut self, tables: &DfsMetadataTables, op: &DfsMetadataTableOp) {
         if self.status_index.is_none() {
             self.status_index = Some(tables.status_index.clone());
         }
         if let DfsMetadataStatusMutationEffect::Object(object_id) =
             DfsMetadataTables::status_mutation_effect(op)
-            && let std::collections::hash_map::Entry::Vacant(entry) =
-                self.repair_index.entry(object_id)
         {
-            let entries = tables.repair_index.object_entries(entry.key());
-            entry.insert(entries);
+            self.record_repair_index(tables, object_id);
         }
         match op {
             // Both leave an outcome in place of a body: an eviction always, a
