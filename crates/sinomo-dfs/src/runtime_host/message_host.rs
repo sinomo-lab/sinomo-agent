@@ -2817,7 +2817,9 @@ pub(crate) fn daemon_dfs_cached_resident_metadata_shard_handle(
         file_system_id: file_system_id.clone(),
         shard_id: shard_id.clone(),
     };
-    let handle = daemon_dfs_message_cache_exact_admission_handle(
+    // The blocking fixture already holds global admission. Do not
+    // interpret concurrent use of the cache mutex as a generation change.
+    let handle = daemon_dfs_message_cache_exact_admission_handle_waiting(
         data_dir,
         cluster_paths,
         peer_snapshot,
