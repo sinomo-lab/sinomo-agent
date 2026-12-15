@@ -131,6 +131,26 @@ class Batch(unittest.TestCase):
 
 
 class Placement(unittest.TestCase):
+    def test_slow_setup_retains_its_own_verdict(self):
+        case = {
+            "probe_status": "failed",
+            "probe_summary": "slow cold create",
+            "probe_diagnostics": {
+                "correctness_passed": True,
+                "max_p95_us": 100000,
+                "operation_latency_us": {
+                    "create": {"p95_us": 110000},
+                    "overwrite": {"p95_us": 20000},
+                },
+            },
+        }
+        setup = driver["fixture_probe_summary"]("setup", case)
+        self.assertEqual(setup["status"], "failed")
+        self.assertTrue(setup["correctness"])
+        self.assertEqual(setup["create_p95_us"], 110000)
+        self.assertEqual(setup["overwrite_p95_us"], 20000)
+        self.assertIsNone(driver["fixture_probe_summary"]("setup", {})["create_p95_us"])
+
     def test_shared_content_requires_an_observed_common_holder(self):
         layout = {
             "root": {"primary_node_id": "A", "write_set": ["A", "B", "C"]},

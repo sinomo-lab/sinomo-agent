@@ -199,6 +199,23 @@ def reduce_batch(job, cfg, nodes):
     )
 
 
+def fixture_probe_summary(label, case):
+    """Keep the latency verdict even when a correct setup supplies a usable directory."""
+    diag = case.get("probe_diagnostics") or {}
+    samples = diag.get("operation_latency_us") or {}
+    return {
+        "label": label,
+        "status": case.get("probe_status"),
+        "summary": case.get("probe_summary"),
+        "correctness": diag.get("correctness_passed"),
+        "warmup": diag.get("warmup_iterations"),
+        "iterations": diag.get("iterations"),
+        "create_p95_us": samples.get("create", {}).get("p95_us"),
+        "overwrite_p95_us": samples.get("overwrite", {}).get("p95_us"),
+        "target_us": diag.get("max_p95_us"),
+    }
+
+
 def placement_summary(samples, layout):
     by_shard = collections.defaultdict(set)
     locations = collections.Counter()
@@ -482,6 +499,7 @@ class Cluster:
         self.root.mkdir(exist_ok=True)
         self.nodes = {}
         self.retention = {}
+        self.setup_probes = []
         self.bases = {}
 
     def layout(self):
@@ -532,6 +550,7 @@ class Cluster:
             "project": self.project,
             "source": self.revision,
             "sha256": self.run.binary_hash,
+            "setup_probes": self.setup_probes,
         }
 
     def seed(self, policy, shards):
@@ -563,12 +582,13 @@ class Cluster:
                 raw = stem.with_suffix(".stdout").read_bytes()
             case = {"replication_scenario": policy, "origin": "node1", "shard": shard}
             probe = latency.record_probe_evidence(case, raw)
+            save(self.root / (label + ".json"), case)
+            self.setup_probes.append(fixture_probe_summary(label, case))
             require(
                 latency.probe_failure_allows_continuation(case, 1, 0),
                 f"no verified {policy}/{shard} fixture on {self.project}",
             )
             self.bases[shard] = case["base"]
-            save(self.root / (label + ".json"), case)
             print(self.project, label, probe["status"], flush=True)
         deadline = time.monotonic() + 120
         while True:
@@ -731,6 +751,33 @@ def render(root, result):
             ]
             for build, src in result["identity"].items()
             for node in NODES
+        ],
+    )
+    lines += [
+        "",
+        "## Fixture setup probes",
+        "",
+        (
+            "Each setup probe creates one file and overwrites it once with no warmup. "
+            "A correct directory remains usable when the setup probe misses its timing target. "
+            "The setup verdicts below are separate from the paired write and trace checks and the full serial matrix."
+        ),
+        "",
+    ]
+    lines += tables.table(
+        ["Build", "Fixture", "Correct", "Create µs", "Overwrite µs", "Target µs", "Setup verdict"],
+        [
+            [
+                build,
+                f"[{item['label']}]({build}/{item['label']}.json)",
+                item["correctness"],
+                item["create_p95_us"],
+                item["overwrite_p95_us"],
+                item["target_us"],
+                item["status"],
+            ]
+            for build, identity in result["identity"].items()
+            for item in identity.get("setup_probes", [])
         ],
     )
     lines += ["", "## Acceptance and throughput", ""]
