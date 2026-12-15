@@ -9,6 +9,7 @@ pub(crate) enum InlineExchange {
     #[default]
     Ready,
     Capacity(limits::CapacityWait),
+    Granted(limits::Reservation),
     Waiting(Box<DirectRound>),
     Answered(Box<DirectRound>),
     Consumed,
@@ -97,7 +98,7 @@ impl InlineExchange {
     pub(crate) async fn wait(&mut self, served: Option<&DfsServedRequestScope>) {
         let mut round = match std::mem::take(self) {
             Self::Capacity(wait) => {
-                wait.wait().await;
+                *self = wait.wait().await;
                 return;
             }
             Self::Waiting(round) => round,
@@ -193,6 +194,16 @@ impl InlineExchange {
             fanout: std::sync::Mutex::new(fanout),
             replies: Default::default(),
         }));
+    }
+
+    pub(super) fn take_grant(&mut self) -> Option<limits::Reservation> {
+        if !matches!(self, Self::Granted(_)) {
+            return None;
+        }
+        let Self::Granted(lease) = std::mem::take(self) else {
+            unreachable!()
+        };
+        Some(lease)
     }
 
     pub(super) fn take_answers(&mut self) -> Option<Box<DirectRound>> {

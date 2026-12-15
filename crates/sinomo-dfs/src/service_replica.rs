@@ -1399,6 +1399,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     })
                     .collect::<Vec<_>>();
             }
+            let mut granted = self
+                .namespace_execution
+                .inline_write
+                .exchange()
+                .and_then(InlineExchange::take_grant);
             let eligible = matches!(
                 self.namespace_execution.inline_write.exchange(),
                 Some(InlineExchange::Ready)
@@ -1429,6 +1434,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         scheduler,
                         &authority_groups,
                         &holders.as_deref().unwrap().outside,
+                        granted.take(),
                     ) {
                         Ok(lease) => {
                             detach = lease.is_some();
@@ -1444,6 +1450,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     detach = false;
                 }
             }
+            drop(granted);
             // Every target's prepare starts at once on the canonical metadata
             // route, each group encoded once. A call's network deadline is the
             // operation deadline: a prepare over a poor mobile link commonly
