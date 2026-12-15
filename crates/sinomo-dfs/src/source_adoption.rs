@@ -268,6 +268,8 @@ pub(crate) struct DfsSourceAdoptionActor {
         Mutex<BTreeMap<String, (DfsSourceAdoptionOffer, Option<DfsPreparedOperationDigest>)>>,
     completed_sources: Mutex<BTreeMap<String, CompletedSource>>,
     source_preparations: Mutex<BTreeMap<String, Arc<preparation::PendingSourcePreparation>>>,
+    #[cfg(test)]
+    pub(crate) refuse_source_preparations: std::sync::atomic::AtomicBool,
     predecessors: Vec<Arc<DfsSourceAdoptionActor>>,
     reconciling: std::sync::atomic::AtomicBool,
 }
@@ -359,6 +361,8 @@ impl DfsSourceAdoptionActor {
                 retired_jobs: Mutex::new(BTreeMap::new()),
                 completed_sources: Mutex::new(BTreeMap::new()),
                 source_preparations: Mutex::new(BTreeMap::new()),
+                #[cfg(test)]
+                refuse_source_preparations: std::sync::atomic::AtomicBool::new(false),
                 predecessors,
                 reconciling: std::sync::atomic::AtomicBool::new(false),
             });

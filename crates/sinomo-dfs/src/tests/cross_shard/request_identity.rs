@@ -302,3 +302,84 @@ fn a_same_id_retry_and_operations_without_identity_resume_a_running_move() {
     assert_eq!(moved.path, to);
     cluster.close();
 }
+
+/// A second attempt can lose the local source actor before that attempt has
+/// written any new job row. The original Running row still owns the request.
+#[test]
+fn a_refused_local_source_retry_keeps_its_running_move_pending() {
+    let mut cluster = sifs_two_primary_cluster("native-move-source-refusal");
+    let (from, to) = ("/users/source-refusal", "/services/source-refusal");
+    let written = write_source(&mut cluster, from, b"resume this move");
+    let operation = sinomo_core::Id::generate().to_string();
+    let (parked, carrier_fault) = park_move(&mut cluster, from, to, &operation);
+    let origin = parked.origin.as_ref().unwrap();
+    let node = cluster.users_primary_node.clone();
+
+    // Keep the carrier fault in place until the old actor stops. Only the
+    // source plan check is refused, including on maintenance retries.
+    crate::source_adoption::actor_for_root(&cluster._runtime.data_dir(&node).root())
+        .unwrap()
+        .refuse_source_preparations
+        .store(true, std::sync::atomic::Ordering::Release);
+    cluster.users_primary.single_attempt_for_test(true);
+    let refused = cluster
+        .users_primary
+        .posix_rename_with_operation_id(from, to, &operation)
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("source preparation lacks its actual source/coordinator plan"),
+        "the retry must reach the source actor: {refused:?}"
+    );
+
+    let current = move_job(&cluster, from, to);
+    assert_eq!(current.job_id, parked.job_id);
+    assert_eq!(current.status, DfsNamespaceJobStatus::Running);
+    assert_eq!(current.pending_frames, parked.pending_frames);
+    {
+        let backend = cluster._runtime.node_metadata(&node).unwrap();
+        let request = backend
+            .get_namespace_request(&origin.requester_node_id, &origin.request_id)
+            .unwrap()
+            .unwrap();
+        assert!(origin.matches_request(&request));
+        assert_eq!(
+            request.status,
+            DfsNamespaceRequestStatus::Pending,
+            "{request:?}"
+        );
+        assert!(request.result.is_none());
+        assert!(
+            backend
+                .get_namespace_request_receipt(&origin.requester_node_id, &origin.request_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    drop(cluster.users_primary);
+    cluster._runtime.stop_node(&node).unwrap();
+    drop(carrier_fault);
+    cluster._runtime.clear_faults();
+    cluster._runtime.reopen_node(node.clone()).unwrap();
+    cluster.users_primary = cluster._runtime.client(&node).unwrap();
+    for _ in 0..2 {
+        let moved = cluster
+            .users_primary
+            .posix_rename_with_operation_id(from, to, &operation)
+            .unwrap();
+        assert_eq!(moved.object_id, written.object_id);
+        assert_eq!(moved.path, to);
+    }
+    assert_finished(&cluster, &parked.job_id);
+    assert_eq!(
+        cluster.replica.posix_read_file_distributed(to).unwrap(),
+        b"resume this move"
+    );
+    assert!(matches!(
+        cluster.replica.posix_stat_distributed(from),
+        Err(DfsPosixError::NotFound { .. })
+    ));
+    cluster.close();
+}

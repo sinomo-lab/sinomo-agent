@@ -877,8 +877,13 @@ impl DfsSourceAdoptionActor {
         caller: &NodeId,
         plan: &SourcePreparationPlan,
     ) -> Result<()> {
-        if *self.shutdown.borrow()
-            || self.shutdown.has_changed().is_err()
+        let closed = *self.shutdown.borrow() || self.shutdown.has_changed().is_err();
+        #[cfg(test)]
+        let closed = closed
+            || self
+                .refuse_source_preparations
+                .load(std::sync::atomic::Ordering::Acquire);
+        if closed
             || caller != &plan.job_config.primary_node_id
             || self.node != plan.source_config.primary_node_id
             || plan.job.status != DfsNamespaceJobStatus::Running
