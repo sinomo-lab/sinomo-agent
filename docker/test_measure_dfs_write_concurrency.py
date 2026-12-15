@@ -70,6 +70,7 @@ class Batch(unittest.TestCase):
     def test_measure_last_finish_from_first_start_not_sum_of_latencies(self):
         result = self.reduce(self.create)
         self.assertEqual(result["batch_ns"], 15000)
+        self.assertEqual(result["peak_api_payload_bytes"], 8192)
         self.assertEqual(result["p95_us"], 10)
         self.assertEqual(result["count"], 2)
         self.assertAlmostEqual(result["writes_s"], 2e9 / 15000)

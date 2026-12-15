@@ -24,6 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = runpy.run_path(str(ROOT / "docker/profile-dfs-writes.py"))
+RESOURCES = runpy.run_path(str(ROOT / "docker/runtime_resources.py"))
 latency = PROFILE["latency"]
 reporter = PROFILE["reporter"]
 tables = latency.acceptance.verification_report
@@ -183,11 +184,13 @@ def reduce_batch(job, cfg, nodes):
     finishes = [c["end"] for c in calls if c["index"] == cfg["per_writer"] - 1]
     require(max(starts) < min(finishes), "writers did not overlap")
     elapsed = max(finishes) - min(starts)
+    api_peak = peak({"start_ns": c["begin"], "duration_ns": c["end"] - c["begin"]} for c in calls)
     summary = tables.latency_summary([c["elapsed_us"] for c in calls])
     del summary["serial_api_ops_per_second"]
     return dict(
         summary,
         writes_s=len(calls) * 1e9 / elapsed,
+        peak_api_payload_bytes=api_peak * 4096,
         average_in_flight=sum(c["end"] - c["begin"] for c in calls) / elapsed,
         batch_ns=elapsed,
         first_spread_us=(max(starts) - min(starts)) / 1000,
@@ -216,7 +219,7 @@ def placement_summary(samples, layout):
 
 
 def peak(rows):
-    """Each group belongs to one process incarnation."""
+    """Overlapping half-open intervals in one clock domain."""
     moments = sorted(
         (at, delta)
         for s in rows
@@ -350,7 +353,11 @@ def owner_intervals(report, expected, issues):
                 groups[s["stage"]].append(s)
         workers = groups["dfs.message.work"]
         scheduler = groups["dfs.admission/initial-scheduler"] + groups["dfs.write.reentry"]
-        other = groups["dfs.write.wait_turn"] + groups["dfs.write.parent_turn"]
+        other = (
+            groups["dfs.write.wait_turn"]
+            + groups["dfs.write.parent_turn"]
+            + groups["dfs.write.peer_capacity"]
+        )
         peer = groups["dfs.write.exchange"] or groups["dfs.metadata.authority"]
         storage = groups["dfs.write.prepare_content"]
         attributable = all(
@@ -461,12 +468,28 @@ class Cluster:
         return {s["lane"]: s for s in diag["shards"]}, errors + diag["pending_handoff_keys"]
 
     def identity(self, medium, client_hash):
+        self.resources = RESOURCES["sample_reused_nodes"](self.project)
+        save(self.root / "resources-before.json", self.resources)
         self.run.verify_processes("initial")
         self.run.verify_observe()
         for alias in NODES:
             container = f"{self.project}-{alias}-1"
             if alias in ("node1", "node2", "node5", "node6"):
-                raw = self.run.run(f"{alias}-client", ["docker", "exec", container, "sha256sum", CLIENT])
+                raw = self.run.run(
+                    f"{alias}-client",
+                    [
+                        "docker",
+                        "exec",
+                        container,
+                        "bash",
+                        "-o",
+                        "pipefail",
+                        "-c",
+                        'dd if="$1" bs=1M iflag=nocache status=none | sha256sum',
+                        "_",
+                        CLIENT,
+                    ],
+                )
                 require(raw.decode().split()[0] == client_hash, f"client mismatch on {alias}")
             mount = json.loads(
                 self.run.run(alias + "-volume", ["docker", "inspect", "-f", "{{json .Mounts}}", container])
@@ -655,6 +678,7 @@ def render(root, result):
             "The timed interval includes production retries through the browser's committed RPC reply. "
             "Throughput uses the earliest start through the last finish. All origins share a Docker host wall clock. "
             "Each client records monotonic durations with a wall-clock drift check. "
+            "Peak API bytes count the 4 KiB payloads of overlapping unreturned calls. "
             "Warmups and diagnostic captures appear as separate batches and are excluded from sustained samples. "
             "Each operation has separate readback and policy verification from the opposite segment. "
             "The serial 100 ms p95 gate is reported by the ordinary matrix. These paired samples measure throughput."
@@ -667,6 +691,26 @@ def render(root, result):
         lines += [
             f"* {build} uses `{source['source']}` and binary `{source['sha256']}` on {source['project']}."
         ]
+    lines += [
+        "",
+        "## Container memory",
+        "",
+        "Cgroup peaks include startup, daemons, file cache, client probes, and verification.",
+        "",
+    ]
+    lines += tables.table(
+        ["Build", "Node", "Peak MiB", "Limit MiB"],
+        [
+            [
+                build,
+                node,
+                src["peak_bytes"][node] / 2**20 if "peak_bytes" in src else None,
+                RESOURCES["NODE_LIMIT"] / 2**20,
+            ]
+            for build, src in result["identity"].items()
+            for node in NODES
+        ],
+    )
     lines += ["", "## Acceptance and throughput", ""]
     rows, coverage, waits, layouts, copies = [], [], [], [], []
     for row in result["rows"]:
@@ -684,6 +728,7 @@ def render(root, result):
                 row.get("timeouts"),
                 row.get("writes_s"),
                 row.get("average_in_flight"),
+                row.get("peak_api_payload_bytes"),
                 *[
                     row.get(key, 0) / 1000 if key in row else None
                     for key in ("p50_us", "p95_us", "p99_us", "max_us")
@@ -771,6 +816,7 @@ def render(root, result):
             "Timeouts",
             "Writes/s",
             "Mean in flight",
+            "Peak API payload B",
             "p50 ms",
             "p95 ms",
             "p99 ms",
@@ -914,6 +960,8 @@ def compare(args):
         ROOT / "scripts/debug/report-performance.py",
         ROOT / "scripts/debug/capture-performance.py",
         ROOT / "docker/verification_report.py",
+        ROOT / "docker/runtime_resources.py",
+        ROOT / "docker/test-file-history.py",
     ]:
         shutil.copyfile(source, root / source.name)
     (root / "source.patch").write_bytes(
@@ -999,11 +1047,15 @@ def compare(args):
                 pair.reverse()
         for cluster in pair:
             cluster.run.verify_processes("final")
-            for alias in NODES:
-                cluster.run.run(
-                    f"{alias}-memory",
-                    ["docker", "exec", f"{cluster.project}-{alias}-1", "cat", "/sys/fs/cgroup/memory.events"],
-                )
+            final = RESOURCES["sample_reused_nodes"](cluster.project)
+            save(cluster.root / "resources-after.json", final)
+            # Reuse the harness check of all six container IDs, start
+            # ticks and cgroup identities. No change of generation allowed.
+            RESOURCES["reused_anonymous_credit"](cluster.resources, final)
+            result["identity"][cluster.name]["peak_bytes"] = {
+                alias: int(node["effective_limits_and_events"]["memory.peak"])
+                for alias, node in final.items()
+            }
         result["passed"] = all(
             row.get("verified") and (row["kind"] != "trace" or row["trace"]["complete"])
             for row in result["rows"]
