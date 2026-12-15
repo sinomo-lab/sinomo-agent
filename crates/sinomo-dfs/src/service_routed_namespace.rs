@@ -2954,7 +2954,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             .iter()
                             .find(|shard| shard.primary_node_id != self.node_id)
                             .cloned();
-                        // The same admission covers the check and wake subscription.
                         // An old-epoch prepare may be the only surviving copy
                         // of a completed write. Never serve the preceding head.
                         if (read_only_lookup
@@ -2974,9 +2973,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                         && let Some((scheduler, configuration)) =
                                             self.recovery_read_wait()
                                     {
+                                        // A read may be using a separate backend projection.
+                                        // Close the check/subscribe race before parking it.
+                                        let publication = scheduler.publications.subscribe();
+                                        if !backend
+                                            .prior_write_blocks_read(shard, &command.operation)?
+                                        {
+                                            continue;
+                                        }
                                         self.namespace_execution.read_wait = Some(
                                             crate::inline_preparation::InlineWait::PriorEpoch {
-                                                publication: scheduler.publications.subscribe(),
+                                                publication,
                                                 configuration,
                                                 _scheduler: scheduler,
                                             },

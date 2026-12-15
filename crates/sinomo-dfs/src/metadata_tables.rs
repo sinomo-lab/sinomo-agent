@@ -2111,7 +2111,13 @@ impl DfsMetadataTables {
         let pending = |ids: &BTreeSet<String>| {
             ids.iter().any(|id| {
                 self.prepared_operations_v7.get(id).is_none_or(|record| {
+                    // The namespace owner has the entire write, including
+                    // the caller's reply. Its retry goes straight to that
+                    // owner. Requester-planned data writes have no namespace
+                    // completion. They must resolve their path to send the
+                    // missing content through the data-write protocol.
                     record.owner_epoch < epoch
+                        && record.completed_request_completion.is_some()
                         && record.terminal_intent.is_some()
                         && record.status == DfsPreparedOperationStatus::Prepared
                 })
