@@ -1451,3 +1451,153 @@ fn native_nested_source_refuses_a_coordinator_step_that_gives_no_claim_back() {
     );
     one_body_per_step(&at_n.bodies());
 }
+
+/// A directory move of `/users/dir` into services that A's maintenance
+/// alone drives, with no request: every object of [`TREE`] moves once, the
+/// nested root and its file through N's reservations.
+#[test]
+fn native_nested_directory_move_its_coordinators_maintenance_drives_moves_the_nested_child() {
+    let fixture = nested_source_cluster("native-nested-maintenance-move");
+    let cluster = &fixture.cluster;
+    let original = tree_at_primaries(&fixture);
+    let a_root = cluster.runtime.data_dir(&cluster.a).root();
+    cluster
+        .runtime
+        .with_main_maintenance_service(&cluster.a, |service| {
+            let _ = service.posix_rename("/users/dir", "/services/dir");
+        })
+        .unwrap();
+    crate::maintenance::job_triggers::request_jobs_turn(
+        &a_root,
+        [crate::DfsMetadataShardId::new("users")],
+    );
+    wait_until("the move ends", &cluster.runtime, &[&cluster.a], || {
+        directory_move_jobs(&fixture) == [DfsNamespaceJobStatus::Completed]
+    });
+    let left = TREE
+        .iter()
+        .filter(|path| {
+            let source = if shard_of(path) == "nested" {
+                &fixture.n
+            } else {
+                &cluster.a
+            };
+            !live(&fixture, source, path).is_empty()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        left,
+        Vec::<&&str>::new(),
+        "the move left these at their sources"
+    );
+    moved_once(&fixture, &original, &fixture.n, &cluster.b);
+}
+
+/// Start the directory move of `/users/dir` into services from A's
+/// maintenance alone, `rewrite` its durable job before any pass runs it,
+/// and let A's maintenance drive it to its end.
+fn move_with_rewritten_job(
+    fixture: &Nested,
+    rewrite: impl FnOnce(&mut crate::DfsNamespaceJobRecord),
+) {
+    let cluster = &fixture.cluster;
+    cluster
+        .runtime
+        .with_main_maintenance_service(&cluster.a, |service| {
+            let _ = service.posix_rename("/users/dir", "/services/dir");
+            let mut job = service
+                .metadata_backend
+                .as_ref()
+                .expect("A holds metadata")
+                .list_namespace_jobs()
+                .unwrap()
+                .into_iter()
+                .find(|job| {
+                    job.root_path == "/users/dir"
+                        && job.kind == DfsNamespaceJobKind::RenameDirectoryAcrossShardPrimaries
+                })
+                .expect("A runs the directory move");
+            rewrite(&mut job);
+            service.persist_namespace_job(&job).unwrap();
+        })
+        .unwrap();
+    crate::maintenance::job_triggers::request_jobs_turn(
+        &cluster.runtime.data_dir(&cluster.a).root(),
+        [crate::DfsMetadataShardId::new("users")],
+    );
+    wait_until("the move ends", &cluster.runtime, &[&cluster.a], || {
+        directory_move_jobs(fixture) == [DfsNamespaceJobStatus::Completed]
+    });
+}
+
+/// A recorded cursor of `/users/dir`'s scan after `f` that names `shard`.
+fn cursor_after_f(
+    original: &[crate::DfsObjectMetadata],
+    shard: Option<&str>,
+) -> crate::DfsDirectoryPageCursor {
+    crate::DfsDirectoryPageCursor {
+        path: TREE[1].to_owned(),
+        object_id: original[1].object_id.clone(),
+        dentry: None,
+        shard_id: shard.map(crate::DfsMetadataShardId::new),
+    }
+}
+
+/// A move whose scan of `/users/dir` recorded a cursor without a shard, as
+/// a listing of one node's metadata records it, scans the directory again
+/// from its start: every object of [`TREE`] moves once.
+#[test]
+fn native_nested_directory_scan_whose_cursor_names_no_shard_starts_again() {
+    let fixture = nested_source_cluster("native-nested-scan-shardless-cursor");
+    let original = tree_at_primaries(&fixture);
+    move_with_rewritten_job(&fixture, |job| {
+        let scan = job
+            .pending_frames
+            .iter_mut()
+            .find_map(|frame| match frame {
+                DfsNamespaceJobFrame::CrossShardDirScan {
+                    source_path,
+                    cursor,
+                    ..
+                } if source_path == TREE[0] => Some(cursor),
+                _ => None,
+            })
+            .expect("the move scans its root");
+        *scan = Some(cursor_after_f(&original, None));
+    });
+    moved_once(&fixture, &original, &fixture.n, &fixture.cluster.b);
+}
+
+/// A move of `/users/dir` whose first page moved every child and whose
+/// recorded next page names services, which owns no child of it, scans the
+/// directory again from its start: the children that moved have left their
+/// sources, so every object of [`TREE`] moves once.
+#[test]
+fn native_nested_directory_scan_whose_cursor_names_no_owner_starts_again_past_moved_children() {
+    let fixture = nested_source_cluster("native-nested-scan-unowned-cursor");
+    let original = tree_at_primaries(&fixture);
+    move_with_rewritten_job(&fixture, |job| {
+        let first_page = job
+            .pending_frames
+            .iter()
+            .position(|frame| {
+                matches!(
+                    frame,
+                    DfsNamespaceJobFrame::CrossShardDirScan { source_path, .. }
+                        if source_path == TREE[0]
+                )
+            })
+            .expect("the move scans its root");
+        // Below the first page's frame, as the next page a first page
+        // records runs after that page's children.
+        job.pending_frames.insert(
+            first_page,
+            DfsNamespaceJobFrame::CrossShardDirScan {
+                source_path: TREE[0].to_owned(),
+                target_path: destination(TREE[0]),
+                cursor: Some(cursor_after_f(&original, Some("services"))),
+            },
+        );
+    });
+    moved_once(&fixture, &original, &fixture.n, &fixture.cluster.b);
+}

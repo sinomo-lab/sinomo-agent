@@ -859,11 +859,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .map(|scheduled| scheduled.into_iter().collect())
     }
 
-    /// Pages one directory of a cross-primary subtree move: every child file
-    /// is adopted at its target path and evicted from the source shard;
-    /// child directories are adopted, evicted, and pushed as their own scan
-    /// frames (depth first). Already-moved children are skipped, so resumes
-    /// and re-sent adoptions stay idempotent.
+    /// Pages one directory of a cross-primary subtree move, read from every
+    /// shard that owns a child of it: every child file is adopted at its
+    /// target path and evicted from the source shard; child directories are
+    /// adopted, evicted, and pushed as their own scan frames (depth first).
+    /// Already-moved children are skipped, so resumes and re-sent adoptions
+    /// stay idempotent.
     fn run_cross_shard_dir_scan(
         &mut self,
         job: &mut DfsNamespaceJobRecord,
@@ -883,42 +884,27 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // Enumeration selects identities, not the original head of a nested
         // authority. Record only the owning shard's selected object below.
         let speculative = self.namespace_execution.begin_independent_planning();
-        let page = if let Some(source) = self.routed_namespace_shard_for_path(source_path)? {
-            match self.query_metadata_authority_impl(
-                &source,
-                crate::DfsMetadataSelection::DirectoryPageForNamespaceJob {
-                    job: Box::new(recorded_job.clone()),
-                    path: source_path.to_string(),
-                    after: cursor.cloned(),
-                    limit: POSIX_RECURSIVE_CLEAR_JOB_PAGE_SIZE,
-                },
-            )? {
-                crate::DfsMetadataQueryResult::DirectoryPage { entries, after } => {
-                    crate::DfsDirectoryPage {
-                        objects: entries.into_iter().map(|(object, _)| object).collect(),
-                        next_cursor: after,
-                    }
-                }
-                _ => {
-                    return Err(DfsPosixError::Dfs(DfsError::Metadata {
-                        message: "source directory authority returned another query kind".into(),
-                    }));
-                }
-            }
-        } else if let Some(owners) = self.directory_child_owners_outside_lease(source_path)? {
-            self.namespace_job_directory_page_from_owners(
-                &recorded_job,
-                source_path,
-                &owners,
-                cursor,
-                POSIX_RECURSIVE_CLEAR_JOB_PAGE_SIZE,
-            )?
-        } else {
-            self.child_objects_for_sifs_dir_page(
-                source_path,
-                cursor,
-                POSIX_RECURSIVE_CLEAR_JOB_PAGE_SIZE,
-            )?
+        let Some(page) = self.namespace_job_directory_page_from_owners(
+            &recorded_job,
+            source_path,
+            cursor,
+            POSIX_RECURSIVE_CLEAR_JOB_PAGE_SIZE,
+        )?
+        else {
+            // The recorded cursor names no shard that owns a child of the
+            // directory now: one recorded without a shard, or one whose shard
+            // no longer owns a child. The directory is scanned again from its
+            // start. Each owner checks a page against the job's recorded
+            // cursor, so the restart is recorded first, as this step. A child
+            // an earlier page scheduled finished its frames before this one
+            // ran, so it has left its source, and the rescan skips it.
+            job.pending_frames
+                .push(DfsNamespaceJobFrame::CrossShardDirScan {
+                    source_path: source_path.to_owned(),
+                    target_path: target_path.to_owned(),
+                    cursor: None,
+                });
+            return Ok(Vec::new());
         };
         drop(speculative);
         let mut resolved = Vec::new();
@@ -1001,58 +987,31 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(scheduled)
     }
 
-    /// The shards that own a child of `directory` when this service's
-    /// several-shard lease does not hold every one of them; `None` when the
-    /// service reads the whole directory from its own metadata.
-    fn directory_child_owners_outside_lease(
-        &mut self,
-        directory: &str,
-    ) -> Result<Option<Vec<crate::DfsMetadataShardConfig>>> {
-        if self
-            .metadata_backend
-            .as_ref()
-            .and_then(|backend| backend.resident_selected_shard_ids())
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let configs = self.metadata_shard_authorities(&sifs_file_system_id())?;
-        let owners = super::routing::directory_child_authority_shards(directory, &configs)?
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        Ok(owners
-            .iter()
-            .any(|shard| self.metadata_lease_omits_shard(&shard.shard_id))
-            .then_some(owners))
-    }
-
     /// One page of a moving directory's children read from each shard that
-    /// owns a child of it, in shard order, from that shard's primary: a shard
-    /// this node is primary of answers here, any other one remotely. Each
-    /// query carries the job and its shard's part of the job's recorded
-    /// cursor, which the answering primary checks. A page ends where a shard
-    /// has more children, so every cursor it records is one that shard gave.
+    /// owns a child of it by the shard authorities, in shard order, from
+    /// that shard's primary: a shard this node is primary of answers here,
+    /// any other one remotely. The owners are the same whatever metadata
+    /// this service holds, with or without a request. Each query carries the
+    /// job and its shard's part of the job's recorded cursor, which the
+    /// answering primary checks. A page ends where a shard has more
+    /// children, so every cursor it records is one that shard gave. `None`
+    /// when `cursor` names no shard that owns a child now.
     fn namespace_job_directory_page_from_owners(
         &mut self,
         job: &DfsNamespaceJobRecord,
         directory: &str,
-        owners: &[crate::DfsMetadataShardConfig],
         cursor: Option<&DfsDirectoryPageCursor>,
         limit: usize,
-    ) -> Result<crate::DfsDirectoryPage> {
+    ) -> Result<Option<crate::DfsDirectoryPage>> {
         let fs = sifs_file_system_id();
         let configs = self.metadata_shard_authorities(&fs)?;
-        let shards = owners
-            .iter()
+        let shards = super::routing::directory_child_authority_shards(directory, &configs)?
+            .into_iter()
             .map(|shard| (DfsMetadataShardId::new(shard.shard_id.clone()), shard))
             .collect::<std::collections::BTreeMap<_, _>>();
         let resume = cursor.and_then(|cursor| cursor.shard_id.as_ref());
         if cursor.is_some() && resume.is_none_or(|shard| !shards.contains_key(shard)) {
-            // The job keeps its frame rather than ending a move partway.
-            return Err(DfsPosixError::Dfs(DfsError::Metadata {
-                message: "moving directory's recorded cursor names no shard owning a child".into(),
-            }));
+            return Ok(None);
         }
         let changed = || {
             DfsPosixError::Dfs(DfsError::Metadata {
@@ -1138,10 +1097,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 break;
             }
         }
-        Ok(crate::DfsDirectoryPage {
+        Ok(Some(crate::DfsDirectoryPage {
             objects,
             next_cursor,
-        })
+        }))
     }
 
     fn namespace_job_source_object(
