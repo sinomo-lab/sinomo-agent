@@ -108,6 +108,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn recover_durable_namespace_prepares_pass_outside_pending_handoffs(
         &mut self,
         should_cancel: &(dyn Fn() -> bool + Sync),
+        can_yield: bool,
+        independent: &mut BTreeSet<(DfsObjectId, String, DfsVersion)>,
     ) -> Result<DfsPreparedRecoveryPass, DfsError> {
         let Some(backend) = self.metadata_backend.as_ref() else {
             return Ok(DfsPreparedRecoveryPass {
@@ -178,9 +180,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 {
                     continue;
                 }
-                match self.recover_browser_write_step(&record) {
+                match self.recover_browser_write_step(&record, can_yield) {
                     Ok(BrowserWriteRecovery::Ordinary) => {}
                     Ok(step) => {
+                        // The intent table also contains the opening of
+                        // each sealed write. Its projection pass must not
+                        // start a second recovery or staging driver.
+                        independent.insert((
+                            intent.object_id.clone(),
+                            intent.intent_id.clone(),
+                            intent.target_version.clone(),
+                        ));
                         pending |= matches!(step, BrowserWriteRecovery::Pending);
                         handled.insert(key);
                         continue;
@@ -214,6 +224,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn recover_browser_write_step(
         &mut self,
         record: &DfsPreparedOperationRecord,
+        can_yield: bool,
     ) -> Result<BrowserWriteRecovery, DfsError> {
         use crate::inline_preparation::InlineWrite;
         use tokio::sync::oneshot::{channel, error::TryRecvError};
@@ -234,9 +245,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         {
             return Ok(BrowserWriteRecovery::Handled);
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return Ok(BrowserWriteRecovery::Ordinary);
-        };
         if !crate::inline_preparation::independent_body(record)
             || !record
                 .completed_request_completion
@@ -261,6 +269,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         {
             return Ok(BrowserWriteRecovery::Ordinary);
         }
+        if !can_yield {
+            // A synchronous rebind must rebuild its complete visible
+            // projection now. Only the host maintenance turn can park
+            // an exchange and consume its wake. Reservations and old-
+            // epoch read fences remain in the durable tables throughout.
+            crate::runtime_host::request_daemon_dfs_maintenance_reconciliation(
+                &crate::runtime_host::DfsRuntimePaths::new(&data),
+            )
+            .map_err(|error| DfsError::Metadata {
+                message: error.to_string(),
+            })?;
+            return Ok(BrowserWriteRecovery::Handled);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(BrowserWriteRecovery::Ordinary);
+        };
         let id = (record.shard_id.clone(), intent.intent_id.clone());
         let pending = &mut self.replication.recovery_exchanges;
         if pending.len() >= 2 && !pending.contains_key(&id) {

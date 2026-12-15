@@ -517,8 +517,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             if !setup? {
                 return Ok(false);
             }
-            let recovery = self
-                .recover_durable_namespace_prepares_pass_outside_pending_handoffs(should_cancel)?;
+            // Only the resumable maintenance pass uses a try-writer.
+            // A synchronous rebind must finish projecting visible rows.
+            let mut independent = BTreeSet::new();
+            let recovery = self.recover_durable_namespace_prepares_pass_outside_pending_handoffs(
+                should_cancel,
+                try_writer,
+                &mut independent,
+            )?;
             if !recovery.completed {
                 // A live unknown prepare must be reported to the owner, not
                 // mistaken for callback cancellation (or a completed rebuild).
@@ -538,6 +544,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .hydrate_from_consistent_metadata_snapshot_with_promotion_recovery_until_cancelled(
                     reconstruct_commit_promotions,
                     should_cancel,
+                    &independent,
                 );
             self.metadata_backend
                 .as_deref_mut()
@@ -576,6 +583,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         reconstruct_commit_promotions: bool,
         should_cancel: &(dyn Fn() -> bool + Sync),
+        independent: &BTreeSet<(DfsObjectId, String, DfsVersion)>,
     ) -> Result<bool, DfsError> {
         // Only shards this node replicates are kept current; a local copy of
         // any other shard stays out of the service's view.
@@ -670,6 +678,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 self.coordinator
                     .observe_restored_intent_id(&intent_record.intent_id);
                 if !write_intent_status_requires_hydrate_restore(&intent_record.status) {
+                    continue;
+                }
+                if !independent.is_empty()
+                    && matches!(
+                        intent_record.status,
+                        DfsWriteIntentStatus::Staging | DfsWriteIntentStatus::ReceiptsPending
+                    )
+                    && independent.contains(&(
+                        intent_record.object_id.clone(),
+                        intent_record.intent_id.clone(),
+                        intent_record.target_version.clone(),
+                    ))
+                {
+                    // The durable prepare still owns this hidden intent.
+                    // Reconstruct only the visible head for this object.
                     continue;
                 }
                 if replicated.as_ref().is_some_and(|replicated| {

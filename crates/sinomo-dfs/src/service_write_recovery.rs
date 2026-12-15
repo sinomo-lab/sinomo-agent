@@ -86,7 +86,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             DfsPreparedOperationStatus::Prepared if !reject_if_unpublished => {
                 if !maintenance
                     || matches!(
-                        self.recover_browser_write_step(&record)?,
+                        self.recover_browser_write_step(&record, true)?,
                         crate::service_prepare_recovery::BrowserWriteRecovery::Ordinary
                     )
                 {

@@ -593,6 +593,29 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             resumed
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("same-epoch recovery reached the member");
+            // A synchronous reopen can rebuild the visible projection
+            // while recovery awaits its member. It must neither yield as
+            // cancelled nor drive the pending intent a second time.
+            crate::runtime_host::with_daemon_dfs_exact_shard_service(
+                data,
+                &runtime,
+                &shard,
+                "rebind-during-recovery",
+                |service| {
+                    service.set_transport_operation_deadline(Some(deadline));
+                    service.hydrate_from_metadata_backend().unwrap();
+                    let visible = service.lookup_sifs_path(A).unwrap().unwrap();
+                    assert_eq!(visible.version.as_str(), base_a.version);
+                    assert!(service.replication.recovery_exchanges.is_empty());
+                    assert!(
+                        !service
+                            .writes
+                            .pending_writes
+                            .contains_key(op_a.strip_prefix("write:").unwrap())
+                    );
+                },
+            )
+            .unwrap();
             let b = receipt(runtime.block_on(rpc(&second)), "write-b");
             assert_eq!(
                 client.posix_read_file_distributed(B).unwrap(),
