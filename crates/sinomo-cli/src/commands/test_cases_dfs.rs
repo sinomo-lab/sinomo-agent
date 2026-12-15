@@ -137,6 +137,7 @@ struct ScopedSifsTestNamespace {
 }
 
 mod attachments;
+mod concurrent_writes;
 mod partition_write;
 mod semantic_lost_reply;
 
@@ -342,6 +343,7 @@ pub fn register_dfs_cluster_test_cases(
         .register(dfs_write())
         .register(partition_write::dfs_partition_write())
         .register(dfs_write_latency())
+        .register(dfs_write_concurrency())
         .register(dfs_expect_file())
         .register(dfs_expect_absent())
         .register(dfs_expect_replicated())
@@ -714,6 +716,18 @@ sinomo_runtime::test::sinomo_test_case! {
         requirements: [SinomoTestRequirement::ClusterRuntime],
         run: {
             run_write_latency(ctx)
+        }
+    }
+}
+
+sinomo_runtime::test::sinomo_test_case! {
+    pub fn dfs_write_concurrency(ctx) {
+        id: "cluster.dfs.write-concurrency",
+        summary: "Run concurrent committed browser writes or verify them on the opposite segment",
+        tags: ["cluster-dfs", "probe", "performance"],
+        requirements: [SinomoTestRequirement::ClusterRuntime],
+        run: {
+            concurrent_writes::run(ctx)
         }
     }
 }
