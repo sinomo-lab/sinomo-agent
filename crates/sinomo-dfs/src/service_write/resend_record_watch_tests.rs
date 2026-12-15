@@ -11,7 +11,9 @@ const BOUND: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Publication {
-    record: Option<DfsMetadataShardConfig>,
+    /// The filesystem's shards; `None` before the first publication, when
+    /// the watch cannot tell.
+    shards: Option<Vec<DfsMetadataShardConfig>>,
     /// Advances on every publication.
     generation: u64,
     /// The publication the watch last read its record from.
@@ -38,8 +40,12 @@ impl Published {
     }
 
     fn publish(&self, record: DfsMetadataShardConfig) -> u64 {
+        self.publish_shards(vec![record])
+    }
+
+    fn publish_shards(&self, shards: Vec<DfsMetadataShardConfig>) -> u64 {
         let mut state = self.state();
-        state.record = Some(record);
+        state.shards = Some(shards);
         state.generation += 1;
         self.0.1.notify_all();
         state.generation
@@ -137,15 +143,17 @@ impl crate::DfsConfigurationChangeWatch for PublishedWatch {
         })
     }
 
-    fn held_shard_record(
+    fn held_shard_records(
         &self,
         file_system_id: &DfsFileSystemId,
-        shard_id: &str,
-    ) -> Option<DfsMetadataShardConfig> {
+    ) -> Option<Vec<DfsMetadataShardConfig>> {
         let mut state = self.published.state();
         state.read = state.generation;
-        state.record.clone().filter(|record| {
-            record.file_system_id == *file_system_id && record.shard_id == shard_id
+        state.shards.clone().map(|shards| {
+            shards
+                .into_iter()
+                .filter(|shard| shard.file_system_id == *file_system_id)
+                .collect()
         })
     }
 }
@@ -200,6 +208,49 @@ fn a_held_resend_ends_only_on_a_strictly_newer_record() {
     assert!(
         published.ended(),
         "a record at a higher epoch ends the send"
+    );
+    assert!(ended.is_cancelled());
+    drop(watch);
+}
+
+/// A send whose shard the requester's publication no longer holds, after a
+/// publication held it at or past the record the send was sent under, is
+/// ended, as one whose shard moved to a higher epoch. A watch that cannot
+/// tell, holding no publication yet, and a publication without the shard
+/// before any caught up with the record leave the send on.
+#[test]
+fn a_held_resend_ends_when_its_shard_is_gone_not_while_unknown() {
+    let sent_under = record(3, "resend-b", &["resend-a", "resend-c"]);
+    let published = Published::default();
+    let ended = crate::DfsCancellationFlag::new();
+    let on_end: crate::service_state::DfsCancellationWaker = {
+        let published = published.clone();
+        Arc::new(move || published.note_ended())
+    };
+    let _on_end = ended.register_waker(&on_end);
+    let watch = DfsResendRecordWatch::start(published.watch(), sent_under.clone(), ended.clone());
+    assert!(
+        published.decided(0),
+        "a watch that cannot tell does not end the send"
+    );
+    let other = DfsMetadataShardConfig {
+        shard_id: "resend-other".into(),
+        ..record(5, "resend-a", &[])
+    };
+    let behind = published.publish_shards(vec![other.clone()]);
+    assert!(
+        published.decided(behind),
+        "a publication without the shard before one caught up with the record does not end the send"
+    );
+    let kept = published.publish_shards(vec![other.clone(), sent_under]);
+    assert!(
+        published.decided(kept),
+        "a publication that keeps the shard's record does not end the send"
+    );
+    published.publish_shards(vec![other]);
+    assert!(
+        published.ended(),
+        "a publication without the shard ends the send"
     );
     assert!(ended.is_cancelled());
     drop(watch);

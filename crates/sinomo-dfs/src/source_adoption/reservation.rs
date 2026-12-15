@@ -114,7 +114,7 @@ pub(crate) struct SourceAdoptionCallPhase {
     /// carries the epoch of each of these and of [`Self::shard`] (see
     /// [`DfsSourceAdoptionCall`]). A job step whose call decided nothing
     /// runs again once this node's publication moves one of those shards
-    /// ([`crate::service_record_follow::shard_moved_in`]).
+    /// ([`crate::service_record_follow::DfsFollowedShardRecord`]).
     pub(crate) under: Vec<DfsMetadataShardConfig>,
     /// The call's identity within its work, the same on the re-run.
     pub(crate) key: String,

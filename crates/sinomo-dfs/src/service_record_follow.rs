@@ -102,18 +102,54 @@ pub(crate) fn record_moved_past(
     current.epoch > held.epoch
 }
 
-/// Whether a publication whose shards of `held`'s filesystem are `shards`
-/// moved the shard `held` is a record of: it holds that shard at a higher
-/// epoch ([`record_moved_past`]), or no longer holds it. A publication that
-/// lags the record, or whose record keeps its epoch, has not moved it.
-pub(crate) fn shard_moved_in(
-    held: &DfsMetadataShardConfig,
-    shards: &[DfsMetadataShardConfig],
-) -> bool {
-    shards
-        .iter()
-        .find(|shard| shard.shard_id == held.shard_id)
-        .is_none_or(|current| record_moved_past(held, current))
+/// A shard record that a held send, a wait or a parked job step follows
+/// through its node's publications, until a publication moves the shard.
+///
+/// The record may come from the requester's own client, ahead of the node's
+/// publication: a publication without the shard then says nothing about it,
+/// as one that lags the record says nothing. So the follower remembers once
+/// a publication has held the shard at or past the record's epoch. After
+/// that, a publication without the shard means the shard is gone, which
+/// moved it.
+#[derive(Clone, Debug)]
+pub(crate) struct DfsFollowedShardRecord {
+    record: DfsMetadataShardConfig,
+    /// A publication has held the shard at or past the record's epoch.
+    caught_up: bool,
+}
+
+impl DfsFollowedShardRecord {
+    pub(crate) fn new(record: DfsMetadataShardConfig) -> Self {
+        Self {
+            record,
+            caught_up: false,
+        }
+    }
+
+    pub(crate) fn record(&self) -> &DfsMetadataShardConfig {
+        &self.record
+    }
+
+    /// Whether a publication whose shards of the record's filesystem are
+    /// `shards` moved the shard: it holds the shard at a higher epoch
+    /// ([`record_moved_past`]), or no longer holds it after a publication
+    /// held it at or past the record's epoch. A publication that lags the
+    /// record, whose record keeps its epoch, or that lacks a shard no
+    /// publication has yet held that far has not moved it.
+    pub(crate) fn moved_in(&mut self, shards: &[DfsMetadataShardConfig]) -> bool {
+        match shards
+            .iter()
+            .find(|shard| shard.shard_id == self.record.shard_id)
+        {
+            Some(current) => {
+                if current.epoch >= self.record.epoch {
+                    self.caught_up = true;
+                }
+                record_moved_past(&self.record, current)
+            }
+            None => self.caught_up,
+        }
+    }
 }
 
 /// How one wait for a record change ended.
@@ -1568,12 +1604,8 @@ mod tests {
         assert_eq!(requester.hints.load(Ordering::SeqCst), 2);
     }
 
-    /// A publication moves a held shard record when it holds the shard at a
-    /// higher epoch or no longer holds it; one that keeps the epoch, such as
-    /// a new replica list, or lags the record does not.
-    #[test]
-    fn a_shard_moves_at_a_higher_epoch_or_out_of_the_list_only() {
-        let record = |shard_id: &str, epoch: u64, replicas: &[&str]| DfsMetadataShardConfig {
+    fn followed_record(shard_id: &str, epoch: u64, replicas: &[&str]) -> DfsMetadataShardConfig {
+        DfsMetadataShardConfig {
             file_system_id: crate::sifs_file_system_id(),
             shard_id: shard_id.into(),
             primary_node_id: NodeId::from_legacy_named("moved-primary").unwrap(),
@@ -1584,22 +1616,55 @@ mod tests {
             epoch,
             assignment: crate::DfsMetadataShardAssignment::Root,
             default_policy: sinomo_core::DfsObjectPolicy::ReplicatedEventual,
-        };
-        let held = record("moved", 7, &["moved-replica"]);
-        let other = record("other", 9, &[]);
-        assert!(shard_moved_in(
-            &held,
-            &[other.clone(), record("moved", 8, &[])]
-        ));
-        assert!(!shard_moved_in(
-            &held,
-            &[other.clone(), record("moved", 7, &["moved-new"])]
-        ));
-        assert!(!shard_moved_in(
-            &held,
-            &[other.clone(), record("moved", 6, &[])]
-        ));
-        assert!(shard_moved_in(&held, std::slice::from_ref(&other)));
+        }
+    }
+
+    /// A publication at a higher epoch moves a followed shard record; one
+    /// that keeps the epoch, such as a new replica list, or lags the record
+    /// does not.
+    #[test]
+    fn a_followed_shard_moves_at_a_newer_epoch_only() {
+        let other = followed_record("other", 9, &[]);
+        let mut followed = DfsFollowedShardRecord::new(followed_record("moved", 7, &["moved-a"]));
+        assert!(!followed.moved_in(&[other.clone(), followed_record("moved", 6, &[])]));
+        assert!(!followed.moved_in(&[other.clone(), followed_record("moved", 7, &["moved-b"])]));
+        assert!(followed.moved_in(&[other, followed_record("moved", 8, &[])]));
+        let mut followed = DfsFollowedShardRecord::new(followed_record("moved", 7, &[]));
+        assert!(
+            followed.moved_in(&[followed_record("moved", 8, &[])]),
+            "a newer epoch moves the shard before any publication caught up"
+        );
+    }
+
+    /// A shard missing from a publication before any publication held it at
+    /// or past the record's epoch is unknown: the publication may lag the
+    /// record.
+    #[test]
+    fn a_followed_shard_missing_before_its_publication_caught_up_is_unknown() {
+        let other = followed_record("other", 9, &[]);
+        let mut followed = DfsFollowedShardRecord::new(followed_record("moved", 7, &[]));
+        assert!(!followed.moved_in(std::slice::from_ref(&other)));
+        assert!(!followed.moved_in(&[]));
+        assert!(!followed.moved_in(&[other.clone(), followed_record("moved", 6, &[])]));
+        assert!(
+            !followed.moved_in(std::slice::from_ref(&other)),
+            "a lagging record does not catch the publication up"
+        );
+    }
+
+    /// Once a publication held the shard at or past the record's epoch, a
+    /// publication without the shard means the shard is gone: it moved.
+    #[test]
+    fn a_followed_shard_missing_after_its_publication_caught_up_is_gone() {
+        let other = followed_record("other", 9, &[]);
+        let mut followed = DfsFollowedShardRecord::new(followed_record("moved", 7, &[]));
+        assert!(!followed.moved_in(std::slice::from_ref(&other)));
+        assert!(!followed.moved_in(&[other.clone(), followed_record("moved", 7, &[])]));
+        assert!(followed.moved_in(std::slice::from_ref(&other)));
+        assert!(
+            followed.moved_in(&[]),
+            "the follower remembers that a publication caught up"
+        );
     }
 
     /// A hint is heard only from this node's own requesters and only about

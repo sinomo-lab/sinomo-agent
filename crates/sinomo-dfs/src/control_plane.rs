@@ -1354,16 +1354,19 @@ pub trait DfsConfigurationChangeWatch: Send {
     /// A handle that ends a wait in progress, or the next one, at once.
     fn waker(&self) -> Arc<dyn Fn() + Send + Sync>;
 
-    /// The record of `shard_id` in `file_system_id` that the publication
-    /// this watch observes holds now. `None` when the watch cannot tell, for
+    /// The records of `file_system_id`'s shards that the publication this
+    /// watch observes holds now. `None` when the watch cannot tell, for
     /// example while it holds no publication. The publication can lag a
-    /// record its requester read through its own client, so a caller counts
-    /// only a record at a higher epoch than the one it holds as a move.
-    fn held_shard_record(
+    /// record its requester read through its own client, so a caller that
+    /// follows a record counts as a move only the shard at a higher epoch
+    /// than the record it holds, or the shard missing once a publication
+    /// held it at or past that record's epoch: the shard is gone. A shard
+    /// missing before then may only be one the publication does not hold
+    /// yet.
+    fn held_shard_records(
         &self,
         _file_system_id: &DfsFileSystemId,
-        _shard_id: &str,
-    ) -> Option<DfsMetadataShardConfig> {
+    ) -> Option<Vec<DfsMetadataShardConfig>> {
         None
     }
 }

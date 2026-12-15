@@ -535,7 +535,8 @@ pub(crate) struct AwaitJobEndPhase {
     pub(crate) cancellation: Option<crate::DfsCancellationFlag>,
     /// The record of the shard that holds the job, as this node's projection
     /// showed it, and the watch on that projection: the wait also ends when
-    /// the projection shows the shard at a higher epoch.
+    /// the projection shows the shard at a higher epoch, or no longer shows
+    /// it after showing it at or past that record's epoch.
     pub(crate) record: Option<AwaitedShardRecord>,
 }
 /// The shard record a wait for a job's end watches.
@@ -551,16 +552,18 @@ impl std::fmt::Debug for AwaitedShardRecord {
             .finish_non_exhaustive()
     }
 }
-/// Whether the publication `watch` observes holds `shard` at a higher epoch.
-/// A publication that cannot tell, that lags the record, or whose record
-/// keeps its epoch has not moved it.
+/// Whether the publication `watch` observes moved the shard `followed`
+/// follows ([`crate::service_record_follow::DfsFollowedShardRecord`]): it
+/// holds the shard at a higher epoch, or no longer holds it after a
+/// publication caught up with the record. A publication that cannot tell,
+/// that lags the record, or whose record keeps its epoch has not moved it.
 fn shard_record_moved(
-    shard: &crate::DfsMetadataShardConfig,
+    followed: &mut crate::service_record_follow::DfsFollowedShardRecord,
     watch: &dyn crate::DfsConfigurationChangeWatch,
 ) -> bool {
     watch
-        .held_shard_record(&shard.file_system_id, &shard.shard_id)
-        .is_some_and(|current| crate::service_record_follow::record_moved_past(shard, &current))
+        .held_shard_records(&followed.record().file_system_id)
+        .is_some_and(|shards| followed.moved_in(&shards))
 }
 #[derive(Debug)]
 pub(crate) struct RemoteReadNamespacePhase {
@@ -744,13 +747,15 @@ impl RemoteNamespacePhase {
                 } = phase;
                 match record {
                     Some(AwaitedShardRecord { shard, mut watch }) => {
+                        let mut followed =
+                            crate::service_record_follow::DfsFollowedShardRecord::new(shard);
                         crate::maintenance::job_claims::wait_for_job_end_or_record_move(
                             &node_id,
                             seen,
                             deadline,
                             cancellation.as_ref(),
                             watch.as_mut(),
-                            |watch| shard_record_moved(&shard, watch),
+                            |watch| shard_record_moved(&mut followed, watch),
                         );
                     }
                     None => {
@@ -1145,16 +1150,20 @@ mod requester_departure_tests {
 mod record_move_tests {
     use super::shard_record_moved;
     use crate::maintenance::job_claims::{jobs_ended, wait_for_job_end_or_record_move};
+    use crate::service_record_follow::DfsFollowedShardRecord;
     use crate::{DfsFileSystemId, DfsMetadataShardConfig};
     use sinomo_core::node::NodeId;
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
+    /// The shards a projection holds; `None` when it cannot tell.
+    type Held = Option<Vec<DfsMetadataShardConfig>>;
+
     /// A projection that holds `held` and replaces it with each of `changes`
     /// in turn, one per wait; after the last one nothing changes.
     struct ScriptedProjection {
-        held: DfsMetadataShardConfig,
-        changes: VecDeque<DfsMetadataShardConfig>,
+        held: Held,
+        changes: VecDeque<Held>,
     }
 
     impl crate::DfsConfigurationChangeWatch for ScriptedProjection {
@@ -1176,13 +1185,16 @@ mod record_move_tests {
             std::sync::Arc::new(|| {})
         }
 
-        fn held_shard_record(
+        fn held_shard_records(
             &self,
             file_system_id: &DfsFileSystemId,
-            shard_id: &str,
-        ) -> Option<DfsMetadataShardConfig> {
-            (self.held.file_system_id == *file_system_id && self.held.shard_id == shard_id)
-                .then(|| self.held.clone())
+        ) -> Option<Vec<DfsMetadataShardConfig>> {
+            self.held.clone().map(|shards| {
+                shards
+                    .into_iter()
+                    .filter(|shard| shard.file_system_id == *file_system_id)
+                    .collect()
+            })
         }
     }
 
@@ -1204,11 +1216,7 @@ mod record_move_tests {
     /// Wait, until a short deadline, for a job's end on a node where none
     /// ends or for the shard holding the job to move past `shard`. Returns
     /// whether the wait woke before its deadline.
-    fn woken(
-        shard: &DfsMetadataShardConfig,
-        held: DfsMetadataShardConfig,
-        changes: Vec<DfsMetadataShardConfig>,
-    ) -> bool {
+    fn woken(shard: &DfsMetadataShardConfig, held: Held, changes: Vec<Held>) -> bool {
         let node = NodeId::from_legacy_named("job-end-record-node").unwrap();
         let mut projection = ScriptedProjection {
             held,
@@ -1216,36 +1224,60 @@ mod record_move_tests {
         };
         let seen = jobs_ended(&node);
         let deadline = Some(Instant::now() + Duration::from_millis(50));
+        let mut followed = DfsFollowedShardRecord::new(shard.clone());
         wait_for_job_end_or_record_move(&node, seen, deadline, None, &mut projection, |watch| {
-            shard_record_moved(shard, watch)
+            shard_record_moved(&mut followed, watch)
         })
     }
 
     /// The served request's wait for another request's job ends only when
-    /// the shard that holds the job moves to a higher epoch: not on a change
-    /// that keeps the epoch, and not on a projection that lags the record the
-    /// request read.
+    /// the shard that holds the job moves: to a higher epoch, or out of the
+    /// projection after the projection showed it at or past the record the
+    /// request read. Not on a change that keeps the epoch, not on a
+    /// projection that lags the record, not on one without the shard before
+    /// any caught up with the record, and not on one that cannot tell.
     #[test]
-    fn a_job_end_wait_wakes_only_when_the_shard_moves_to_a_higher_epoch() {
+    fn a_job_end_wait_wakes_only_when_the_shard_moves_or_goes() {
+        let holds = |record: &DfsMetadataShardConfig| Some(vec![record.clone()]);
         let shard = record(3, "job-end-b", &["job-end-a", "job-end-c"]);
         let same_epoch = record(3, "job-end-b", &["job-end-c", "job-end-d"]);
         let lagging = record(2, "job-end-a", &["job-end-b", "job-end-c"]);
         let moved = record(4, "job-end-c", &["job-end-b", "job-end-d"]);
+        let other = DfsMetadataShardConfig {
+            shard_id: "job-end-other".into(),
+            ..record(5, "job-end-a", &[])
+        };
         assert!(
-            !woken(&shard, shard.clone(), vec![same_epoch.clone()]),
+            !woken(&shard, holds(&shard), vec![holds(&same_epoch)]),
             "a change that keeps the epoch does not wake the wait"
         );
         assert!(
-            !woken(&shard, lagging.clone(), vec![shard.clone()]),
+            !woken(&shard, holds(&lagging), vec![holds(&shard)]),
             "a projection behind the record does not wake the wait"
         );
         assert!(
-            woken(&shard, shard.clone(), vec![same_epoch, moved.clone()]),
+            !woken(&shard, None, vec![None]),
+            "a projection that cannot tell does not wake the wait"
+        );
+        assert!(
+            woken(
+                &shard,
+                holds(&shard),
+                vec![holds(&same_epoch), holds(&moved)]
+            ),
             "a record at a higher epoch wakes the wait"
         );
         assert!(
-            woken(&shard, lagging, vec![moved]),
+            woken(&shard, holds(&lagging), vec![holds(&moved)]),
             "so does one that arrives after a lagging projection"
+        );
+        assert!(
+            !woken(&shard, holds(&lagging), vec![Some(vec![other.clone()])]),
+            "a projection without the shard before one caught up does not wake the wait"
+        );
+        assert!(
+            woken(&shard, holds(&shard), vec![Some(vec![other])]),
+            "a projection that no longer holds the shard after one caught up wakes it"
         );
     }
 }

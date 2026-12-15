@@ -4025,21 +4025,15 @@ impl crate::DfsConfigurationChangeWatch for MountedSifsConfigurationChangeWatch 
         })
     }
 
-    fn held_shard_record(
+    fn held_shard_records(
         &self,
         file_system_id: &crate::DfsFileSystemId,
-        shard_id: &str,
-    ) -> Option<crate::DfsMetadataShardConfig> {
+    ) -> Option<Vec<crate::DfsMetadataShardConfig>> {
         let state = self.configuration.shared.state.lock().ok()?;
         let MountedSifsConfiguration::Published(snapshot) = &state.0 else {
             return None;
         };
-        snapshot
-            .metadata_shards(file_system_id)
-            .ok()
-            .flatten()?
-            .into_iter()
-            .find(|shard| shard.shard_id == shard_id)
+        snapshot.metadata_shards(file_system_id).ok().flatten()
     }
 }
 
