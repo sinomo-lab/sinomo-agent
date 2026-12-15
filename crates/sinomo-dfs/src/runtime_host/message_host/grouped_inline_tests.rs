@@ -583,6 +583,15 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 .expect("outside holder received A");
         }
         if interrupt == Interrupt::Recovery {
+            let stage_calls = || {
+                native
+                    .rpc_observations()
+                    .into_iter()
+                    .filter(|c| c.source == *primary && c.route == crate::DFS_DATA_STAGE_BLOB_ROUTE)
+                    .map(|c| c.call_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let previous = stage_calls();
             a.abort();
             assert!(matches!(runtime.block_on(a), Err(error) if error.is_cancelled()));
             // Distinguish the post-departure recovery request from the
@@ -602,6 +611,9 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 vec![2; 4096]
             );
             assert_eq!(pending(&op_a), seq);
+            // All holders are members. A second, ordinary stage would
+            // wait on the same paused answer under global maintenance.
+            assert_eq!(stage_calls(), previous);
             gate_a.add_permits(32);
             gate.add_permits(32);
             let a = receipt(runtime.block_on(rpc(&replay_a)), "write-a");

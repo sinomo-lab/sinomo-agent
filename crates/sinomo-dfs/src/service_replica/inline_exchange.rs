@@ -43,6 +43,23 @@ pub(super) struct OutsideHolder {
     reply: Option<DfsStageBlobResponse>,
 }
 
+impl OutsideHolder {
+    /// A fanout abandoned at W will never drive a late stage callback.
+    /// Retire only its correlation, without confirming the missing copy.
+    fn retire<T: DfsMessageTransport>(
+        &self,
+        service: &mut NetworkedDfsService<T>,
+        intent: &str,
+        peer: &NodeId,
+    ) {
+        if let Some(pending) = service.writes.pending_writes.get_mut(intent)
+            && pending.stage_inflight_request_ids.get(peer) == Some(&self.request_id)
+        {
+            pending.stage_inflight_request_ids.remove(peer);
+        }
+    }
+}
+
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// All outside transfers run on this operation's own fanout. An
     /// unreachable holder cannot contribute a receipt and need not stop
@@ -73,6 +90,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Ok(None)
             ) {
                 asks.insert(target, holder);
+            } else {
+                holder.retire(self, &round.write.intent_id, &target);
             }
         }
         Ok(asks)
@@ -475,6 +494,7 @@ impl DirectRound {
             {
                 round.confirm_outside(node);
             }
+            ask.retire(service, &round.write.intent_id, node);
         }
     }
 

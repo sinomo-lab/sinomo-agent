@@ -192,6 +192,31 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(owner)
     }
 
+    /// An operation with a live authority exchange already has its
+    /// own holder transfers. A caller can also depart with that prepare
+    /// still open. Only its prepared recovery can then finish the round.
+    /// Pick up a terminal result published from the recovery lane so the
+    /// original lane does not retain an obsolete transfer indefinitely.
+    fn holder_round_owns_transfer(&mut self, intent_id: &str) -> Result<bool, DfsError> {
+        if !self
+            .writes
+            .pending_writes
+            .get(intent_id)
+            .is_some_and(|pending| pending.collecting_holder_confirmations)
+        {
+            return Ok(false);
+        }
+        self.refresh_committed_write_projection(intent_id)?;
+        if self
+            .coordinator
+            .intent(intent_id)
+            .is_some_and(|intent| intent.state == DfsWriteIntentState::Committed)
+        {
+            self.remove_pending_write_state(intent_id);
+        }
+        Ok(true)
+    }
+
     /// Number of new stage sends that may be reserved for this intent now.
     /// Background writes reserve only the exact W deficit; foreground writes
     /// may reserve every missing desired replica. A timed-out inflight request
@@ -807,6 +832,9 @@ where
             if budget.is_exhausted() {
                 break;
             }
+            if self.holder_round_owns_transfer(&intent_id)? {
+                continue;
+            }
             let Some(intent) = self.coordinator.intent(&intent_id).cloned() else {
                 continue;
             };
@@ -1413,6 +1441,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 break;
             }
             if intent_filter.is_some_and(|intent_ids| !intent_ids.contains(&intent_id)) {
+                continue;
+            }
+            if self.holder_round_owns_transfer(&intent_id)? {
                 continue;
             }
             let Some(intent) = self.coordinator.intent(&intent_id).cloned() else {

@@ -537,7 +537,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             holders.as_deref_mut(),
         );
         if let Some(round) = holders.as_deref() {
-            self.set_collecting_holder_confirmations(round, false);
+            // Yielding execution does not end the round. A separate
+            // unfinished-write turn must not stage this content again
+            // while the caller or prepared recovery owns the exchange.
+            let parked = self
+                .namespace_execution
+                .inline_write
+                .exchange()
+                .is_some_and(|exchange| exchange.waiting());
+            self.set_collecting_holder_confirmations(round, parked);
         }
         let acknowledged_node_ids = acknowledged_node_ids?;
         let trace_probe_ms = probe_started.elapsed().as_millis();
