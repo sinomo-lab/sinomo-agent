@@ -88,7 +88,11 @@ impl InlineExchange {
         level = "trace",
         name = "dfs.write.exchange",
         skip_all,
-        fields(stage = "dfs.write.exchange")
+        fields(stage = if matches!(self, Self::Capacity(_)) {
+            "dfs.write.peer_capacity"
+        } else {
+            "dfs.write.exchange"
+        })
     )]
     pub(crate) async fn wait(&mut self, served: Option<&DfsServedRequestScope>) {
         let mut round = match std::mem::take(self) {
@@ -301,9 +305,11 @@ impl DirectRound {
                             && self.write.file_system_id == reply.file_system_id
                             && self.write.version == reply.version
                             && match &reply.result {
-                                DfsBlobTransferResult::Durable {content_hash}
-                                | DfsBlobTransferResult::Committed {content_hash} => *content_hash == self.write.content_hash,
-                                DfsBlobTransferResult::Rejected {..} => true,
+                                DfsBlobTransferResult::Durable { content_hash }
+                                | DfsBlobTransferResult::Committed { content_hash } => {
+                                    *content_hash == self.write.content_hash
+                                }
+                                DfsBlobTransferResult::Rejected { .. } => true,
                             }
                         {
                             ask.reply = Some(reply);

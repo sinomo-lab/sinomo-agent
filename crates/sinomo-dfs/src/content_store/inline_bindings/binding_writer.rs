@@ -60,8 +60,18 @@ impl LocalContentStore {
         {
             return binding.single();
         }
+        let held = || {
+            tracing::trace_span!(target: "sinomo.perf", "dfs.inline.stream_held", stage = "dfs.inline.stream_held").entered()
+        };
+        let acquire = || {
+            tracing::trace_span!(target: "sinomo.perf", "dfs.inline.stream_wait", stage = "dfs.inline.stream_wait")
+            .in_scope(|| queue.turn.lock()).map_err(|_| inline_error("binding writer poisoned"))
+        };
         match queue.turn.try_lock() {
-            Ok(_turn) => return binding.single(),
+            Ok(_turn) => {
+                let _held = held();
+                return binding.single();
+            }
             Err(TryLockError::Poisoned(_)) => return Err(inline_error("binding writer poisoned")),
             Err(TryLockError::WouldBlock) => {}
         }
@@ -73,10 +83,8 @@ impl LocalContentStore {
                 .map_err(|_| inline_error("binding queue poisoned"))?;
             if ready.len() == MAX_READY {
                 drop(ready);
-                let _turn = queue
-                    .turn
-                    .lock()
-                    .map_err(|_| inline_error("binding writer poisoned"))?;
+                let _turn = acquire()?;
+                let _held = held();
                 return binding.single();
             }
             ready.push(QueuedBinding {
@@ -96,8 +104,8 @@ impl LocalContentStore {
                 notify();
             }
         });
-        let _turn = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.stream_wait", stage = "dfs.inline.stream_wait")
-            .in_scope(|| queue.turn.lock()).map_err(|_| inline_error("binding writer poisoned"))?;
+        let _turn = acquire()?;
+        let _held = held();
         if let Ok(answer) = response.try_recv() {
             return answer;
         }
@@ -302,7 +310,9 @@ fn persist(
     let owner = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.root_wait", stage = "dfs.inline.root_wait")
         .in_scope(|| store.content_guard(true))?;
     let _root = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.root_held", stage = "dfs.inline.root_held").entered();
-    if store.inline_sentinel_unlocked()?.is_none() { return Ok(()); }
+    if store.inline_sentinel_unlocked()?.is_none() {
+        return Ok(());
+    }
     if !store.content_reservation_writer_initialized {
         return Err(inline_error(
             "content reservation writes require LocalContentStore::new",
@@ -314,6 +324,7 @@ fn persist(
     let _reservation = tracing::trace_span!(target:"sinomo.perf", "dfs.inline.reservation_wait", stage="dfs.inline.reservation_wait")
         .in_scope(|| store.lock_content_reservations_for_read_if_present())?
         .ok_or_else(|| inline_error("missing reservation lock"))?;
+    let _reservation_held = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.reservation_held", stage = "dfs.inline.reservation_held").entered();
     let Some(sentinel) = store.inline_sentinel_unlocked()? else {
         return Ok(());
     };
@@ -330,9 +341,16 @@ fn persist(
     if inputs.is_empty() {
         return Ok(());
     }
+    let acquire_state = || {
+        tracing::trace_span!(target: "sinomo.perf", "dfs.inline.state_wait", stage = "dfs.inline.state_wait")
+        .in_scope(|| stream.state.lock()).map_err(|_| inline_error("resident binding mutex poisoned"))
+    };
+    let state_held = || {
+        tracing::trace_span!(target: "sinomo.perf", "dfs.inline.state_held", stage = "dfs.inline.state_held").entered()
+    };
     let mut append = {
-        let mut state = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.state_wait", stage = "dfs.inline.state_wait")
-            .in_scope(|| stream.state.lock()).map_err(|_| inline_error("resident binding mutex poisoned"))?;
+        let mut state = acquire_state()?;
+        let _held = state_held();
         let append = InlineAppend::prepare(&stream.root, &sentinel, &mut state, inputs)?;
         stream.appending.store(true, Ordering::Release);
         append
@@ -353,10 +371,8 @@ fn persist(
     });
     let tokens = append.sync()?;
     {
-        let mut state = stream
-            .state
-            .lock()
-            .map_err(|_| inline_error("resident binding mutex poisoned"))?;
+        let mut state = acquire_state()?;
+        let _held = state_held();
         append.finish(&stream.root, &mut state, tokens)?;
         drop(in_flight);
     }

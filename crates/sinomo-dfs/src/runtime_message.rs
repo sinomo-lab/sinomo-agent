@@ -1333,6 +1333,7 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
             message: "DFS runtime message lane lock poisoned".to_string(),
         })?;
     drop(lane_span);
+    let lane_held = tracing::trace_span!(target: "sinomo.perf", "dfs.write.lane_held", stage = "dfs.write.lane_held").entered();
     let lane_lock_wait = lane_lock_wait_started.elapsed();
     if is_verified_fetch
         && (service_lane.resident_metadata_scope.is_some()
@@ -1367,6 +1368,7 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
         service_lane.attach_metadata_scope(scope)?;
     }
     drop(checkout_span);
+    let checkout_held = resident_metadata_scope.as_ref().map(|_| tracing::trace_span!(target: "sinomo.perf", "dfs.write.checkout_held", stage = "dfs.write.checkout_held").entered());
     let backend_checkout = backend_checkout_started.elapsed();
     if let Some(completed) = completed_phase {
         service_lane
@@ -1699,8 +1701,10 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
     } else {
         None
     };
+    drop(checkout_held);
     let process = process_started.elapsed();
     drop(service_lane);
+    drop(lane_held);
     Ok(DfsRuntimeMessageExecution {
         prepared_write,
         read_wait,
