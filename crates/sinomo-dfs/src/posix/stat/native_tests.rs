@@ -369,6 +369,87 @@ fn existing_shard_boundary_mkdir_all_is_an_authoritative_noop() {
 }
 
 #[test]
+fn stat_replans_if_the_primary_changes_before_a_resend_is_stamped() {
+    let mut cluster = SplitAuthorities::new("stat-during-primary-change");
+    let path = "/services/observed-before-transfer";
+    let original = cluster
+        .caller
+        .try_route_browser_write(path, b"held", None)
+        .unwrap()
+        .unwrap();
+    let retired = cluster.services.clone();
+    let next = cluster.root.primary_node_id.clone();
+    let followers = vec![
+        retired.primary_node_id.clone(),
+        cluster.caller.node_id.clone(),
+    ];
+    let question = DfsMetadataSelection::StatAtPathV2 { path: path.into() };
+    let deadline = std::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    cluster
+        .caller
+        .set_transport_operation_deadline(Some(deadline));
+    let mut plans = 0;
+    let outcome = cluster
+        .caller
+        .replan_on_record_change(|service| {
+            plans += 1;
+            assert!(plans <= 2);
+            let snapshot = service
+                .metadata_shard_config_snapshot(&retired.file_system_id)?
+                .unwrap();
+            let planned = snapshot
+                .iter()
+                .find(|entry| entry.shard_id == retired.shard_id)
+                .unwrap();
+            if plans == 1 {
+                assert!(planned.same_namespace_authority(&retired));
+                // A resend has chosen the old record. Transfer the real shard
+                // before it reads the routing snapshot to dispatch the query.
+                let installed = cluster
+                    .runtime
+                    .reassign_metadata_shard(
+                        &retired.file_system_id,
+                        &retired.shard_id,
+                        next.clone(),
+                        followers.clone(),
+                    )
+                    .unwrap();
+                assert!(installed.epoch > retired.epoch);
+                cluster
+                    .runtime
+                    .wait_published_configuration_current(&service.node_id)
+                    .unwrap();
+            } else {
+                assert_eq!(planned.primary_node_id, next);
+            }
+            Ok(service.query_metadata_authority_impl(planned, question.clone())?)
+        })
+        .unwrap();
+    assert_eq!(plans, 2);
+    let DfsMetadataQueryResult::StatAtPathV2 {
+        object: Some(object),
+    } = outcome
+    else {
+        panic!("expected the committed file at its new owner")
+    };
+    assert_eq!(object.version.as_str(), original.version);
+    assert_eq!(object.object_id.as_str(), original.object_id);
+    assert_eq!(object.content_hash, original.content_hash);
+    assert_eq!(
+        cluster.caller.transport.operation_deadline(),
+        Some(deadline)
+    );
+    // A caller with a fixed plan still rejects the obsolete record.
+    assert!(matches!(
+        cluster
+            .caller
+            .query_metadata_authority_impl(&retired, question),
+        Err(DfsError::Metadata { .. })
+    ));
+    cluster.close();
+}
+
+#[test]
 fn file_stat_uses_maintained_count_without_global_alias_projection() {
     let mut cluster = SplitAuthorities::new("stat-file-alias-global-authorities");
     let path = "/stat-global-target";

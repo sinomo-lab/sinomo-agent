@@ -1602,21 +1602,34 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         undelivered: &mut bool,
     ) -> Result<PendingRoutedNamespaceResult, DfsError> {
         self.check_cancelled("metadata query")?;
+        let fresh_dispatch = snapshot.is_none();
         let snapshot = match snapshot {
             Some(snapshot) => snapshot.to_vec(),
             None => self
                 .metadata_shard_config_snapshot(&query.file_system_id)?
                 .unwrap_or_default(),
         };
+        let stale = || error("history query names a stale or foreign shard authority");
         let expected = snapshot
             .iter()
             .find(|shard| {
-                shard.file_system_id == query.file_system_id
-                    && shard.shard_id == query.shard_id.0
-                    && shard.epoch == query.epoch
+                shard.file_system_id == query.file_system_id && shard.shard_id == query.shard_id.0
             })
             .cloned()
-            .ok_or_else(|| error("history query names a stale or foreign shard authority"))?;
+            .ok_or_else(stale)?;
+        if expected.epoch != query.epoch {
+            // A takeover can land after a resend became due but before
+            // its stamp was read. Only a fresh, newer record can restart
+            // an attribute read. Never rebind a fixed query or page.
+            if fresh_dispatch && self.attribute_read_replans && expected.epoch > query.epoch {
+                return Err(DfsError::ShardRecordChanged {
+                    file_system_id: query.file_system_id.clone(),
+                    shard_id: query.shard_id.0.clone(),
+                    epoch: query.epoch,
+                });
+            }
+            return Err(stale());
+        }
         if !expected.same_namespace_authority(planned) {
             return Err(error("history query authority changed before dispatch"));
         }
