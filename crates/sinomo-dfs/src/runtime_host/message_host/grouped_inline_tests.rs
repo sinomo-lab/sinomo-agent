@@ -267,6 +267,9 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     let runtime = native.runtime_handle();
     let data = native.data_dir(primary);
     let scheduler = daemon_dfs_mutation_scheduler(data).unwrap();
+    if !concurrent {
+        scheduler.concurrent_inline.store(false, Ordering::Release);
+    }
     let scope = dfs_message_execution_scope(&first);
     assert!(matches!(scope, DfsMessageExecutionScope::ExactShard { .. }));
     assert_eq!(dfs_message_execution_scope(&second), scope);
@@ -331,7 +334,7 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
         receipt
     };
     if concurrent {
-        scheduler.concurrent_inline.store(true, Ordering::Release);
+        assert!(scheduler.concurrent_inline_enabled());
         if interrupt == Interrupt::Aliases {
             let alias = "/services/alias";
             client.posix_hardlink(A, alias).unwrap();
@@ -431,17 +434,6 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             });
             (gate, observed, operation_id)
         };
-        let _survivor_schedulers = (interrupt == Interrupt::Takeover).then(|| {
-            shard
-                .replica_node_ids
-                .iter()
-                .map(|node| {
-                    let scheduler = daemon_dfs_mutation_scheduler(native.data_dir(node)).unwrap();
-                    scheduler.concurrent_inline.store(true, Ordering::Release);
-                    scheduler
-                })
-                .collect::<Vec<_>>()
-        });
         let commit_gate = (interrupt == Interrupt::Takeover).then(|| {
             let object = crate::DfsObjectId::new(&base_b.object_id).unwrap();
             let intent = crate::intent::stable_write_intent_id(caller, &object, "write-b");

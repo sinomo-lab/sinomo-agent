@@ -254,6 +254,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .retained_metadata_replica_context(&record.file_system_id, &record.shard_id)?
             .is_some_and(|context| {
                 context.shard.primary_node_id == self.node_id
+                    && context.write_set.is_some()
+                    && context.pending_membership_handoff.is_none()
                     && context.shard.epoch >= record.owner_epoch
             })
         {

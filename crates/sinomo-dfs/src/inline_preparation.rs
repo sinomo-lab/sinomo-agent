@@ -132,6 +132,7 @@ impl crate::DfsMutationScheduler {
         self: &Arc<Self>,
         message: &DfsMessageCommand,
         candidate: Option<DfsMutationLaneKey>,
+        write_set: bool,
         slot: Option<PendingSlot>,
     ) -> Result<InlineWrite, InlineWait> {
         use DfsNetworkMessage as Message;
@@ -167,7 +168,8 @@ impl crate::DfsMutationScheduler {
             }
             _ => None,
         };
-        let concurrent = self.concurrent_inline_enabled() && candidate.is_some() && path.is_some();
+        let concurrent =
+            write_set && self.concurrent_inline_enabled() && candidate.is_some() && path.is_some();
         let mut claims = self
             .preparations
             .claims
@@ -1027,12 +1029,22 @@ mod tests {
             ),
         };
         let begin = |id: &str, path: &str| {
-            scheduler.begin_inline_preparation(&command(id, path), Some(key.clone()), None)
+            scheduler.begin_inline_preparation(&command(id, path), Some(key.clone()), true, None)
         };
+        // An unswitched idle shard has no independent peer round.
+        assert!(matches!(
+            scheduler.begin_inline_preparation(
+                &command("regular", "/regular"),
+                Some(key.clone()),
+                false,
+                None
+            ),
+            Ok(InlineWrite::Off)
+        ));
+        scheduler
+            .concurrent_inline
+            .store(concurrent, std::sync::atomic::Ordering::Release);
         if concurrent {
-            scheduler
-                .concurrent_inline
-                .store(true, std::sync::atomic::Ordering::Release);
             let a = begin("a", "/a").unwrap();
             let b = begin("b", "/b").unwrap();
             let cancelled = begin("cancelled", "/a").unwrap_err();
@@ -1080,7 +1092,7 @@ mod tests {
             })
             .await;
             let admitted = scheduler
-                .begin_inline_preparation(&command("d", "/d"), Some(key.clone()), Some(slot))
+                .begin_inline_preparation(&command("d", "/d"), Some(key.clone()), true, Some(slot))
                 .unwrap_err();
             assert!(matches!(admitted, InlineWait::Turn(_)));
             drop(c);

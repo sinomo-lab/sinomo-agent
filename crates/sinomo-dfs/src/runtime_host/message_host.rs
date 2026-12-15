@@ -4436,6 +4436,13 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
             Err(DaemonDfsAuthorityPreExecutionError::Failed(error)) => return Err(error),
         }
     }
+    // The same retained projection selects both the ordinary continuation
+    // and eligibility for the independent write window. A handoff or a
+    // shard on the all-member protocol retains its ordinary execution.
+    let write_set = metadata_authority_preflight
+        .as_ref()
+        .filter(|_| retain_write)
+        .and_then(|preflight| write_continuation::candidate(&preflight.authority, &command));
     // A queued claim, durable binding or exchange keeps the original
     // request across normal execution admission. None can grant authority.
     let slot = if matches!(stored, Some(InlineWrite::Reserved(_))) {
@@ -4460,7 +4467,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
                     if matches!(ns.authority_shards.as_slice(), [shard]
                         if shard.file_system_id == lane.file_system_id && shard.shard_id == lane.shard_id.0
                             && shard.primary_node_id == peer_snapshot.local_node_id)));
-        match scheduler.begin_inline_preparation(&command, lane, slot) {
+        match scheduler.begin_inline_preparation(&command, lane, write_set.is_some(), slot) {
             Ok(inline) => inline,
             Err(wait) => {
                 #[cfg(test)]
@@ -4523,14 +4530,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
             .map_err(sinomo_dfs::DfsError::from)
         })
         .transpose()?;
-    let write_attempt = retain_write
-        .then(|| {
-            metadata_authority_preflight
-                .as_ref()
-                .and_then(|preflight| write_continuation::candidate(&preflight.authority, &command))
-                .map(|write_set| (command.clone(), write_set))
-        })
-        .flatten();
+    let write_attempt = write_set.map(|write_set| (command.clone(), write_set));
     let original = (matches!(inline, InlineWrite::Candidate(_))
         || matches!(&inline, InlineWrite::Stored(s) if s.concurrent()))
     .then(|| command.clone());

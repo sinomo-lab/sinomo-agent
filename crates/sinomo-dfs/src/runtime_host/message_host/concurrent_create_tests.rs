@@ -78,9 +78,7 @@ fn creates(name: &str, siblings: bool) {
         }
     });
     let scheduler = daemon_dfs_mutation_scheduler(data).unwrap();
-    scheduler
-        .concurrent_inline
-        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(scheduler.concurrent_inline_enabled());
     let pause = |i: usize| {
         let (arrived, held) = mpsc::channel();
         let gate = Arc::new(tokio::sync::Semaphore::new(0));

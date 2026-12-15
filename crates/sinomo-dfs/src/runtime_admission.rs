@@ -221,7 +221,7 @@ impl DfsMutationScheduler {
             shard_gates: Mutex::new(BTreeMap::new()),
             shard_gate_limit,
             #[cfg(test)]
-            concurrent_inline: Default::default(),
+            concurrent_inline: std::sync::atomic::AtomicBool::new(true),
             preparations: Default::default(),
             probe_budget: Default::default(),
             maintenance_interest_count: AtomicUsize::new(0),
