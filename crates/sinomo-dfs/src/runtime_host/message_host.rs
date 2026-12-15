@@ -6866,7 +6866,7 @@ async fn handle_served_daemon_dfs_message(
                 command = original;
                 metadata_authority_preflight = preflight;
                 drop(_execution);
-                content.wait_for_parent().await;
+                content.wait_for_prepare().await;
                 stored_content = Some(InlineWrite::Stored(content));
                 continue;
             }

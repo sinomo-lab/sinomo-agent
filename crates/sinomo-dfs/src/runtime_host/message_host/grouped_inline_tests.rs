@@ -125,6 +125,11 @@ fn concurrent_inline_pairs_an_older_commit_after_an_intervening_publication() {
 }
 
 #[test]
+fn concurrent_inline_stages_only_content_until_a_commit_releases_a_position() {
+    grouped_overwrites("inline-staged", Interrupt::Staged);
+}
+
+#[test]
 fn concurrent_inline_skips_a_ready_prepare_if_a_move_reserved_its_source() {
     grouped_overwrites("inline-ready-reserved", Interrupt::ReadyReserved);
 }
@@ -180,6 +185,7 @@ enum Interrupt {
     Recovery,
     ReadyPair,
     Handoff,
+    Staged,
     ReadyReserved,
     Replies,
     Optional,
@@ -192,7 +198,8 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
     const A: &str = "/services/grouped-inline-a";
     const B: &str = "/services/grouped-inline-b";
     const C: &str = "/services/grouped-inline-c";
-    let handoff = interrupt == Interrupt::Handoff;
+    let staged = interrupt == Interrupt::Staged;
+    let handoff = staged || interrupt == Interrupt::Handoff;
     let (native, owner, shard) = if interrupt == Interrupt::Takeover {
         crate::test_support::current_native_metadata_service_with_kv_voters(name, 3, A)
     } else {
@@ -1237,25 +1244,13 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             }
             drop(guard);
         }
-        let b = simultaneous.unwrap_or_else(|| runtime.spawn(rpc(&second)));
-        if let Some((gate_b, held_b, op_b)) = hold_b {
-            held_b
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("B reached receiver");
-            let seq_b = pending(&op_b);
-            assert_ne!(seq_b, seq);
-            if interrupt != Interrupt::Simultaneous {
-                assert!(seq_b > seq);
-            }
-            assert!(!a.is_finished() && !b.is_finished());
+        let start_b = || simultaneous.unwrap_or_else(|| runtime.spawn(rpc(&second)));
+        let b = if let Some((gate_b, held_b, op_b)) = hold_b {
             if let Some(base_c) = base_c {
-                // B commits while A's original reply is still held. Stop
-                // C after content persistence so only A can append its prepare.
-                gate_b.add_permits(32);
-                let answer_b = receipt(runtime.block_on(b).unwrap(), "write-b");
-                assert_eq!(pending(&op_a), seq);
                 let (gate_c, held_c, op_c) = hold_reply(&base_c.object_id, "write-c");
-                let (stored_c, ready_c) = mpsc::channel();
+                let (stored, ready) = mpsc::channel();
+                let (release_b, resume_b) = mpsc::channel();
+                let resume_b = Mutex::new(resume_b);
                 let (release_c, resume_c) = mpsc::channel();
                 let resume_c = Mutex::new(resume_c);
                 let paired = Arc::new(AtomicBool::new(false));
@@ -1265,15 +1260,18 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                     Arc::new(move |point, command, _| {
                         use DaemonDfsPreDispatchTestPoint as Point;
                         match (command.map(|c| c.request_id.as_str()), point) {
-                            (Some("c"), Point::AfterInlineContentPersistence) => {
-                                stored_c.send(()).unwrap();
-                                resume_c
+                            (Some(id @ ("b" | "c")), Point::AfterInlineContentPersistence)
+                                if staged || id == "c" =>
+                            {
+                                stored.send(id.to_owned()).unwrap();
+                                let resume = if id == "b" { &resume_b } else { &resume_c };
+                                resume
                                     .lock()
                                     .unwrap()
                                     .recv_timeout(
                                         deadline.saturating_duration_since(Instant::now()),
                                     )
-                                    .expect("A committed while C was parked");
+                                    .expect("release after durable content");
                             }
                             (Some("a"), Point::BeforeExecute { .. }) => {
                                 let flag = Arc::clone(&synced);
@@ -1288,10 +1286,37 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                         Ok(())
                     }),
                 );
+                let stored_id = || {
+                    ready
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .expect("durable content")
+                };
+                let wait_for_b = || {
+                    held_b
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .expect("B reached receiver");
+                    assert_eq!(pending(&op_b), seq + 1);
+                };
+                let b = start_b();
+                // Either B publishes while A's reply is held, or B and C
+                // both reach storage with only one prepare position free.
+                let (answer_b, waiting_b) = if staged {
+                    assert_eq!(stored_id(), "b");
+                    (None, Some(b))
+                } else {
+                    wait_for_b();
+                    gate_b.add_permits(32);
+                    (Some(receipt(runtime.block_on(b).unwrap(), "write-b")), None)
+                };
+                assert_eq!(pending(&op_a), seq);
                 let c = runtime.spawn(rpc(&third));
-                ready_c
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .expect("C stored its own binding");
+                assert_eq!(stored_id(), "c");
+                if staged {
+                    release_b.send(()).unwrap();
+                    wait_for_b();
+                }
+                // A and B fill the window in the staged case. B cannot
+                // pair C with its own prepare. Only A's commit can do so.
                 assert!(
                     native
                         .node_metadata(primary)
@@ -1303,7 +1328,7 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 gate_a.add_permits(32);
                 let answer_a = receipt(runtime.block_on(a).unwrap(), "write-a");
                 assert!(paired.load(Ordering::Acquire));
-                assert_eq!(pending(&op_c), seq + 4);
+                assert_eq!(pending(&op_c), seq + if staged { 3 } else { 4 });
                 assert!(held_c.try_recv().is_err());
                 release_c.send(()).unwrap();
                 held_c
@@ -1325,11 +1350,26 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 drop(view);
                 gate_c.add_permits(32);
                 let answer_c = receipt(runtime.block_on(c).unwrap(), "write-c");
-                cuts.unwrap().check(
-                    seq,
-                    &[("write-a", 0, 3), ("write-b", 1, 2), ("write-c", 4, 5)],
-                    3,
-                );
+                let cuts = cuts.unwrap();
+                let answer_b = if let Some(b) = waiting_b {
+                    assert!(!b.is_finished());
+                    assert_eq!(pending(&op_b), seq + 1);
+                    gate_b.add_permits(32);
+                    let reply = receipt(runtime.block_on(b).unwrap(), "write-b");
+                    cuts.check(
+                        seq,
+                        &[("write-a", 0, 2), ("write-b", 1, 5), ("write-c", 3, 4)],
+                        2,
+                    );
+                    reply
+                } else {
+                    cuts.check(
+                        seq,
+                        &[("write-a", 0, 3), ("write-b", 1, 2), ("write-c", 4, 5)],
+                        3,
+                    );
+                    answer_b.unwrap()
+                };
                 for (id, original, retry, path, byte) in [
                     ("write-a", answer_a, replay_a, A, 1),
                     ("write-b", answer_b, replay_b, B, 2),
@@ -1345,8 +1385,21 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 native.close().unwrap();
                 return;
             }
+            let b = start_b();
+            held_b
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("B reached receiver");
+            let seq_b = pending(&op_b);
+            assert_ne!(seq_b, seq);
+            if interrupt != Interrupt::Simultaneous {
+                assert!(seq_b > seq);
+            }
+            assert!(!a.is_finished() && !b.is_finished());
             gate_b.add_permits(32);
-        }
+            b
+        } else {
+            start_b()
+        };
         if interrupt == Interrupt::Replies {
             assert!(runtime.block_on(b).unwrap().is_err());
             let original = |id: &str| {
