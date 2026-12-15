@@ -408,6 +408,94 @@ impl DaemonDefaultDfsReconciliationReactor {
     }
 }
 
+/// What each node's default DFS reconciliation did, by data root, for
+/// tests: how often its authority preflight found the local publication
+/// pending and waited for it, how often such a wait ended, and what each
+/// pass of the reactor returned.
+#[cfg(test)]
+pub(super) mod preflight_wait_test {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Observed {
+        /// Preflights that found the publication pending and waited for it.
+        pub(crate) waits: usize,
+        /// Those of the waits that ended.
+        pub(crate) ended: usize,
+        /// What each pass returned: `None` for success, else its error.
+        pub(crate) steps: Vec<Option<String>>,
+    }
+
+    static OBSERVED: Mutex<BTreeMap<PathBuf, Observed>> = Mutex::new(BTreeMap::new());
+    static CHANGED: Condvar = Condvar::new();
+
+    fn update(root: &Path, change: impl FnOnce(&mut Observed)) {
+        let mut observed = OBSERVED.lock().unwrap_or_else(|error| error.into_inner());
+        change(observed.entry(root.to_path_buf()).or_default());
+        CHANGED.notify_all();
+    }
+
+    pub(crate) fn observed(root: &Path) -> Observed {
+        OBSERVED
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(root)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Wait at most `bound` until `done` holds of what `root`'s
+    /// reconciliation did: `Ok` with it once it does, else `Err` with it.
+    pub(crate) fn wait_until(
+        root: &Path,
+        bound: Duration,
+        done: impl Fn(&Observed) -> bool,
+    ) -> Result<Observed, Observed> {
+        let end = Instant::now() + bound;
+        let mut observed = OBSERVED.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            let current = observed.get(root).cloned().unwrap_or_default();
+            if done(&current) {
+                return Ok(current);
+            }
+            let Some(left) = end.checked_duration_since(Instant::now()) else {
+                return Err(current);
+            };
+            observed = CHANGED
+                .wait_timeout(observed, left)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+    }
+
+    /// Await `preflight`, noting at `root` whether it found the publication
+    /// pending, and when that wait ended.
+    pub(super) async fn observe<F: std::future::Future>(root: PathBuf, preflight: F) -> F::Output {
+        let mut preflight = std::pin::pin!(preflight);
+        let mut waited = false;
+        let output = std::future::poll_fn(|context| {
+            let poll = preflight.as_mut().poll(context);
+            if poll.is_pending() && !waited {
+                waited = true;
+                update(&root, |observed| observed.waits += 1);
+            }
+            poll
+        })
+        .await;
+        if waited {
+            update(&root, |observed| observed.ended += 1);
+        }
+        output
+    }
+
+    pub(super) fn note_step(root: &Path, error: Option<String>) {
+        update(root, |observed| observed.steps.push(error));
+    }
+}
+
 #[cfg(test)]
 pub(super) fn observe_daemon_default_dfs_reconciliation(
     projection_tx: &tokio::sync::watch::Sender<DaemonDefaultDfsReconciliationProjection>,
@@ -524,6 +612,11 @@ pub(crate) async fn run_daemon_default_dfs_reconciliation_reactor(
                 foreground_preemptible,
             )
             .await;
+        #[cfg(test)]
+        preflight_wait_test::note_step(
+            &reactor.data_dir.root(),
+            result.as_ref().err().map(ToString::to_string),
+        );
         tracing::debug!(target: "sinomo.dfs.reconciliation",
             node = %expected_node_id, foreground_preemptible,
             attempted_local_generation = attempted_generation.local_generation,
@@ -753,15 +846,22 @@ async fn ensure_default_distributed_dfs_outcome_async_on_runtime(
         else {
             return Err(DaemonError::ClusterOrphan);
         };
+        // Reconciliation runs for no caller, so no budget bounds its wait for
+        // the local authority's publication: the wait ends when that
+        // publication arrives. The authority's refresh owner re-sends a
+        // failed refresh until one lands. Nothing is held while this waits,
+        // and the component's shutdown aborts the task that awaits it.
         let preflight = warm_daemon_dfs_metadata_authority_for_peer_snapshot_before(
             &lifecycle_cluster_paths,
             &peer_snapshot,
             &runtime,
-            peer_deadline,
+            None,
             #[cfg(test)]
             None,
-        )
-        .await?;
+        );
+        #[cfg(test)]
+        let preflight = preflight_wait_test::observe(lifecycle_data_dir.root(), preflight);
+        let preflight = preflight.await?;
         Some((peer_snapshot, preflight))
     } else {
         // A node which owns no authoritative metadata shard must not hydrate a
