@@ -810,14 +810,31 @@ fn native_routed_placement_reaches_intent_publication_entry_during_real_configur
 fn routed_placement_retries_on_release_of_a_live_remote_permit() {
     let fixture = RoutingFixture::new("native-placement-retry-on-release");
     let mut holder = fixture.native.client(&fixture.caller).unwrap();
-    let (_, _, mut permit) = holder
-        .acquire_authoritative_placement_reconciliation_for_path(
+    let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    // The automatic placement owner can still be releasing its
+    // permit. Subscribe before attempting the competing acquisition.
+    let key = crate::placement_authority_permit_key(&fixture.job.file_system_id);
+    let mut permit = loop {
+        let mut publication = fixture
+            .native
+            .authority_publication(&fixture.caller)
+            .unwrap();
+        let before = placement_permit_publication_revision(&publication.borrow_and_update(), &key);
+        match holder.acquire_authoritative_placement_reconciliation_for_path(
             &fixture.job.file_system_id,
             &fixture.job.job_id,
             &fixture.stat.path,
-        )
-        .unwrap()
-        .unwrap();
+        ) {
+            Ok(Some((_, _, permit))) => break permit,
+            Err(DfsError::PlacementPermitBusy { .. }) => assert!(
+                fixture
+                    .native
+                    .wait_for_placement_permit_release(publication, before, deadline),
+                "automatic placement did not release the permit"
+            ),
+            other => panic!("expected the live job's permit: {other:?}"),
+        }
+    };
     let (waiting, observed) = std::sync::mpsc::sync_channel(1);
     let job = fixture.job.job_id.clone();
     let caller = fixture.caller.clone();
@@ -831,7 +848,6 @@ fn routed_placement_retries_on_release_of_a_live_remote_permit() {
         }
         Ok(())
     }));
-    let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
     let worker = fixture.spawn_reconcile(deadline);
     let parked = observed.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     holder
