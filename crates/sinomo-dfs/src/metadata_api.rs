@@ -930,11 +930,14 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         ))
     }
     fn list_prepared_operations(&self) -> Result<Vec<crate::DfsPreparedOperationRecord>>;
-    /// Check the read footprint for outstanding writes of an earlier authority.
-    fn prior_write_blocks_read(
+    /// Check indexed write reservations before admitting a conflicting
+    /// namespace change, a sync or an observation on a newer authority.
+    /// A candidate may prepare content before its sibling's parent update.
+    fn prepared_write_blocks_namespace(
         &self,
         shard: &crate::DfsMetadataShardConfig,
-        operation: &crate::DfsNamespaceOperation,
+        command: &crate::DfsNamespaceCommand,
+        preparing_content: bool,
     ) -> Result<bool>;
 
     /// Read only the prepared bodies reserving this operation's footprint.

@@ -1286,7 +1286,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         );
     }
 
-    pub(crate) fn recovery_read_wait(
+    pub(crate) fn write_reservation_wait_sources(
         &self,
     ) -> Option<(
         Arc<crate::DfsMutationScheduler>,

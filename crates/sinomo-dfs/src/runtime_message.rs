@@ -1258,7 +1258,7 @@ pub(crate) struct DfsPreparedWriteContinuation {
 #[derive(Debug)]
 pub(crate) struct DfsRuntimeMessageExecution {
     pub prepared_write: Option<DfsPreparedWriteContinuation>,
-    pub read_wait: Option<(DfsMessageCommand, crate::inline_preparation::InlineWait)>,
+    pub reservation_wait: Option<(DfsMessageCommand, crate::inline_preparation::InlineWait)>,
     pub remote_namespace_phase: Option<(
         DfsMessageCommand,
         Box<crate::source_adoption::RemoteNamespacePhase>,
@@ -1567,17 +1567,17 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
                 }
                 _ => None,
             });
-    let read_wait = service_lane
+    let reservation_wait = service_lane
         .service
         .namespace_execution
-        .read_wait
+        .reservation_wait
         .take()
         .filter(|_| served.is_some())
         .map(|wait| {
             (
                 resume_command
                     .take()
-                    .expect("only namespace observations wait for recovery"),
+                    .expect("only namespace commands wait for recovery"),
                 wait,
             )
         });
@@ -1707,7 +1707,7 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
     drop(lane_held);
     Ok(DfsRuntimeMessageExecution {
         prepared_write,
-        read_wait,
+        reservation_wait,
         remote_namespace_phase,
         process_report,
         committed_work,

@@ -873,7 +873,70 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 },
             )
             .unwrap();
+            // The caller's live claim has gone. A conflicting operation
+            // must observe the surviving prepare and park outside the
+            // shard, rather than driving another peer round itself.
+            let (parked, observed) = mpsc::channel();
+            let conflict_hook = install_daemon_dfs_pre_dispatch_test_hook(
+                data,
+                Arc::new(move |point, cmd, _| {
+                    if let DaemonDfsPreDispatchTestPoint::InlineWriteClaimPending = point
+                        && let Some(cmd) = cmd
+                    {
+                        let _ = parked.send(cmd.request_id.clone());
+                    }
+                    Ok(())
+                }),
+            );
+            let mut rename = same.clone();
+            rename.request_id = "after-departure".into();
+            let crate::DfsNetworkMessage::NamespaceRequest(ns) = &mut rename.routed_message.message
+            else {
+                unreachable!()
+            };
+            ns.request_id = rename.request_id.clone();
+            ns.operation = crate::DfsNamespaceOperation::Rename {
+                from: A.into(),
+                to: "/services/after-departure".into(),
+            };
+            let waiting = runtime.spawn(rpc(&rename));
+            assert_eq!(
+                observed
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("rename waits for recovery"),
+                rename.request_id
+            );
+            let parent = client.posix_stat_distributed("/services").unwrap();
+            let target = crate::DfsPosixDirectorySyncTarget {
+                file_system_id: shard.file_system_id.clone(),
+                object_id: parent.object_id,
+                path: "/services".into(),
+                version: parent.version,
+            };
+            let mut sync = rename.clone();
+            sync.request_id = "sync-after-departure".into();
+            sync.routed_message.frame_id = 17;
+            sync.routed_message.message_id = 17;
+            let crate::DfsNetworkMessage::NamespaceRequest(ns) = &mut sync.routed_message.message
+            else {
+                unreachable!()
+            };
+            ns.request_id = sync.request_id.clone();
+            ns.operation = crate::DfsNamespaceOperation::DirectorySync {
+                path: target.path.clone(),
+                target: target.clone(),
+            };
+            let barrier = runtime.spawn(rpc(&sync));
+            while observed
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("sync waits for recovery")
+                != sync.request_id
+            {}
             let b = receipt(runtime.block_on(rpc(&second)), "write-b");
+            assert!(!waiting.is_finished() && !barrier.is_finished());
+            waiting.abort();
+            assert!(matches!(runtime.block_on(waiting), Err(e) if e.is_cancelled()));
+            drop(conflict_hook);
             assert_eq!(
                 client.posix_read_file_distributed(B).unwrap(),
                 vec![2; 4096]
@@ -908,6 +971,17 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                     .unwrap();
                 });
             }
+            let result = runtime.block_on(barrier).unwrap().unwrap();
+            let response: crate::DfsMessageResponse = runtime
+                .block_on(result.into_materialized_value_response(64 * 1024))
+                .unwrap()
+                .decode_body()
+                .unwrap();
+            assert!(response.outbound_messages.iter().any(|m| matches!(&m.message,
+                crate::DfsNetworkMessage::NamespaceResponse(answer)
+                if answer.request_id == sync.request_id
+                    && matches!(&answer.posix_coordination_result, Some(crate::DfsPosixCoordinationResult::DirectorySync(certificate)) if certificate.target == target)
+            )), "the pending sync must certify its own target: {response:?}");
             let a = receipt(runtime.block_on(rpc(&replay_a)), "write-a");
             assert_eq!(a.object_id, base_a.object_id);
             assert_eq!(receipt(runtime.block_on(rpc(&replay_b)), "write-b"), b);

@@ -273,7 +273,7 @@ pub(crate) enum InlineWait {
     Capacity(Arc<crate::DfsMutationScheduler>, Arc<Semaphore>),
     Conflict(watch::Receiver<Progress>),
     Turn(Arc<Claim>),
-    PriorEpoch {
+    Reservation {
         _scheduler: Arc<crate::DfsMutationScheduler>,
         publication: watch::Receiver<()>,
         configuration: watch::Receiver<Arc<crate::DfsConfigurationSnapshot>>,
@@ -295,7 +295,7 @@ impl InlineWait {
             while progress.changed().await.is_ok() {}
         }
         match self {
-            Self::PriorEpoch {
+            Self::Reservation {
                 _scheduler,
                 mut publication,
                 mut configuration,
@@ -526,6 +526,32 @@ impl Drop for Claim {
     }
 }
 
+/// Namespace operations that also mutate the containing directory.
+/// For a hard link only the new name changes its parent's entries.
+pub(crate) fn changes_parent_entry(op: &DfsNamespaceOperation, path: &str) -> bool {
+    use DfsNamespaceOperation as Op;
+    match op {
+        Op::Mkdir { .. }
+        | Op::MkdirWithAttrs { .. }
+        | Op::MkdirAtNoLinks { .. }
+        | Op::MkdirAtNoLinksWithAttrs(_)
+        | Op::MkdirAll { .. }
+        | Op::Rmdir { .. }
+        | Op::ConditionalRmdir { .. }
+        | Op::Unlink { .. }
+        | Op::ConditionalUnlink { .. }
+        | Op::Rename { .. }
+        | Op::ConditionalRename { .. }
+        | Op::RenameSingleNamespaceAtomic { .. }
+        | Op::RenameDirectoryBounded { .. }
+        | Op::AdoptHardlinkAlias { .. }
+        | Op::AdoptObjectAtPath { .. }
+        | Op::BeginContentCopy { .. } => true,
+        Op::Hardlink { link_path, .. } => path == link_path.trim_end_matches('/'),
+        _ => false,
+    }
+}
+
 impl Claim {
     fn register_parent(&self, id: &DfsObjectId) {
         let claims = self
@@ -619,27 +645,7 @@ impl Claim {
                     op => op.involved_paths().into_iter().any(|path| {
                         let path = path.trim_end_matches('/');
                         self.path == path
-                            || (matches!(
-                                op,
-                                Op::Mkdir { .. }
-                                    | Op::MkdirWithAttrs { .. }
-                                    | Op::MkdirAtNoLinks { .. }
-                                    | Op::MkdirAtNoLinksWithAttrs(_)
-                                    | Op::MkdirAll { .. }
-                                    | Op::Rmdir { .. }
-                                    | Op::ConditionalRmdir { .. }
-                                    | Op::Unlink { .. }
-                                    | Op::ConditionalUnlink { .. }
-                                    | Op::Rename { .. }
-                                    | Op::ConditionalRename { .. }
-                                    | Op::RenameSingleNamespaceAtomic { .. }
-                                    | Op::RenameDirectoryBounded { .. }
-                                    | Op::AdoptHardlinkAlias { .. }
-                                    | Op::AdoptObjectAtPath { .. }
-                                    | Op::BeginContentCopy { .. }
-                            ) && self.changes_claimed_parent(path))
-                            || (matches!(op, Op::Hardlink {link_path, ..} if path == link_path)
-                                && self.changes_claimed_parent(path))
+                            || (changes_parent_entry(op, path) && self.changes_claimed_parent(path))
                             || self
                                 .path
                                 .strip_prefix(path)

@@ -2118,19 +2118,28 @@ impl DfsMetadataTables {
             .collect();
     }
 
-    /// A prior primary may have answered a write before its commit was
-    /// replicated. Fence only the rows that this observation could expose.
-    /// The reservation indexes are rebuilt from the actual prepared bodies.
-    pub(crate) fn prior_write_blocks_read(
+    /// A prior primary may have answered a write before replicating
+    /// its commit. A live write can also outlast the caller's claim.
+    /// Both cases rely on the same indexed durable reservations.
+    pub(crate) fn prepared_write_blocks_namespace(
         &self,
         fs: &DfsFileSystemId,
         epoch: u64,
-        operation: &crate::DfsNamespaceOperation,
+        command: &crate::DfsNamespaceCommand,
+        preparing_content: bool,
     ) -> bool {
         use crate::{DfsMetadataSelection as Q, DfsNamespaceOperation as Op};
         let Some(paths) = self.namespace_prepare_path_owners.get(fs) else {
             return false;
         };
+        let operation = &command.operation;
+        let observing = matches!(
+            operation,
+            Op::LookupPath { .. }
+                | Op::LookupPaths { .. }
+                | Op::MetadataQuery { .. }
+                | Op::PollNamespaceChanges { .. }
+        );
         let pending = |ids: &BTreeSet<String>| {
             ids.iter().any(|id| {
                 self.prepared_operations_v7.get(id).is_none_or(|record| {
@@ -2139,10 +2148,27 @@ impl DfsMetadataTables {
                     // owner. Requester-planned data writes have no namespace
                     // completion. They must resolve their path to send the
                     // missing content through the data-write protocol.
+                    let Some(completion) = record.completed_request_completion.as_ref() else {
+                        return false;
+                    };
+                    if record.status != DfsPreparedOperationStatus::Prepared
+                        || record.terminal_intent.is_none()
+                    {
+                        return false;
+                    }
+                    if observing {
+                        return record.owner_epoch < epoch;
+                    }
+                    // Rejoining the owner still compares the original
+                    // command digest before it can use the preparation.
+                    if matches!(operation, Op::WriteFile { .. })
+                        && completion.requester_node_id == command.requesting_node_id
+                        && completion.request_id == command.request_id
+                    {
+                        return false;
+                    }
                     record.owner_epoch < epoch
-                        && record.completed_request_completion.is_some()
-                        && record.terminal_intent.is_some()
-                        && record.status == DfsPreparedOperationStatus::Prepared
+                        || crate::inline_preparation::independent_body(record)
                 })
             })
         };
@@ -2176,6 +2202,21 @@ impl DfsMetadataTables {
                     })
         };
         match operation {
+            Op::WriteFile { path, expected, .. } => {
+                // A different existing file does not update its parent.
+                // Creates can store first, then must observe the preceding
+                // parent's publication before preparing their changes.
+                by_path(path)
+                    || expected
+                        .as_ref()
+                        .is_some_and(|target| by_object(&target.object_id))
+                    || (!preparing_content
+                        && expected.is_none()
+                        && !self.paths.contains_key(&(fs.clone(), normalize_path(path)))
+                        && path
+                            .rsplit_once('/')
+                            .is_some_and(|(parent, _)| by_path(parent)))
+            }
             Op::LookupPath { path, .. } => by_path(path),
             Op::LookupPaths { paths } => paths.iter().any(|p| by_path(p)),
             Op::FileSync { path, target } => by_object(&target.object_id) || by_path(path),
@@ -2209,7 +2250,27 @@ impl DfsMetadataTables {
                 } => by_object(&identity.object_id),
                 _ => false,
             },
-            _ => false,
+            _ => operation.involved_paths().into_iter().any(|path| {
+                let path = path.trim_end_matches('/');
+                let recursive = matches!(
+                    operation,
+                    Op::Rename { .. }
+                        | Op::ConditionalRename { .. }
+                        | Op::RenameSingleNamespaceAtomic { .. }
+                        | Op::RenameDirectoryBounded { .. }
+                        | Op::Rmdir { .. }
+                        | Op::ConditionalRmdir { .. }
+                        | Op::ClearDirRecursive { .. }
+                );
+                (if recursive {
+                    below(path, true)
+                } else {
+                    by_path(path)
+                }) || (crate::inline_preparation::changes_parent_entry(operation, path)
+                    && path
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, _)| by_path(parent)))
+            }),
         }
     }
 

@@ -4559,7 +4559,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     drop(publication_scope);
     let sinomo_dfs::DfsRuntimeMessageExecution {
         prepared_write,
-        read_wait,
+        reservation_wait,
         remote_namespace_phase,
         process_report,
         committed_work,
@@ -4697,7 +4697,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
         Ok(None) => None,
         Err(error) => Some(error),
     };
-    if let Some((command, wait)) = read_wait {
+    if let Some((command, wait)) = reservation_wait {
         if let Some(error) = deferred_work_error
             .or(resident_backend_release_error)
             .or(exact_projection_release_error)

@@ -4889,13 +4889,14 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         self.shard_backend(shard_id)?
             .prepared_operation_read_context(shard_id, file_system_id, operation_id)
     }
-    fn prior_write_blocks_read(
+    fn prepared_write_blocks_namespace(
         &self,
         shard: &crate::DfsMetadataShardConfig,
-        operation: &crate::DfsNamespaceOperation,
+        command: &crate::DfsNamespaceCommand,
+        preparing_content: bool,
     ) -> Result<bool> {
         self.shard_backend(&DfsMetadataShardId::new(shard.shard_id.clone()))?
-            .prior_write_blocks_read(shard, operation)
+            .prepared_write_blocks_namespace(shard, command, preparing_content)
     }
 
     fn prepared_operation_reservations(
