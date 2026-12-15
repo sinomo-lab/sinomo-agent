@@ -307,10 +307,25 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if let InlineWrite::Recovering(mut exchange) = active
             && exchange.waiting()
         {
+            // The new task can run before this maintenance pass returns.
+            // It retains only a release receiver, never the admission itself.
+            let mut released = self
+                .publication_execution
+                .current()
+                .and_then(|owner| owner.recovery_release())
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "prepared write recovery lost its execution admission".into(),
+                })?;
             let (mut tx, rx) = channel();
             self.replication.recovery_exchanges.insert(id, rx);
             runtime.spawn(async move {
                 tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = released.changed() => {}
+                }
+                tokio::select! {
+                    biased;
                     _ = tx.closed() => return,
                     _ = exchange.wait(None) => {}
                 }

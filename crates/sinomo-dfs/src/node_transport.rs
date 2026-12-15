@@ -4969,6 +4969,47 @@ fn send_direct_metadata_journal_fanout_blocking(
 struct DfsNodeMetadataAuthorityFanoutWorkers {
     connect_timeout: Duration,
     mode: DfsNodeMetadataAuthorityFanoutMode,
+    dispatch: AuthorityDispatch,
+}
+
+// Direct probes and routed transfers use the same launch boundary. A
+// captured call owns its original completion, deadline and any worker slot.
+// Dropping the fan-out before dispatch simply releases those resources.
+type AuthorityLaunch = Box<dyn FnOnce() -> Option<tokio::task::AbortHandle> + Send>;
+
+#[derive(Default)]
+struct AuthorityDispatch {
+    pending: Option<Vec<AuthorityLaunch>>,
+    running: Vec<tokio::task::AbortHandle>,
+}
+
+impl AuthorityDispatch {
+    fn submit(
+        &mut self,
+        launch: impl FnOnce() -> Option<tokio::task::AbortHandle> + Send + 'static,
+    ) {
+        if let Some(pending) = &mut self.pending {
+            pending.push(Box::new(launch));
+        } else {
+            self.running.extend(launch());
+        }
+    }
+
+    fn task(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        call: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let runtime = runtime.clone();
+        self.submit(move || Some(runtime.spawn(call.in_current_span()).abort_handle()));
+    }
+
+    fn blocking(&mut self, call: impl FnOnce() + Send + 'static) {
+        self.submit(move || {
+            spawn_metadata_authority_fanout_thread(call);
+            None
+        });
+    }
 }
 
 enum DfsNodeMetadataAuthorityFanoutMode {
@@ -4977,7 +5018,6 @@ enum DfsNodeMetadataAuthorityFanoutMode {
         peer_transport: Arc<dyn AsyncDfsPeerTransport>,
         sender: Option<AsyncDfsMessageSender>,
         direct_slots: Arc<tokio::sync::Semaphore>,
-        tasks: Vec<tokio::task::AbortHandle>,
     },
     Blocking {
         peer_transport: Arc<dyn DfsPeerTransport>,
@@ -5066,11 +5106,10 @@ fn spawn_metadata_authority_fanout_thread(task: impl FnOnce() + Send + 'static) 
 }
 
 impl DfsNodeMetadataAuthorityFanoutWorkers {
-    /// Start one direct call. Returns `false` when no blocking worker slot is
+    /// Submit one direct call. Returns `false` when no blocking worker slot is
     /// free, leaving that target without a direct route for this round.
-    /// Start one direct call. With a caller deadline the call's whole network
-    /// time is bounded by it; without one only the network layer's own
-    /// connect and no-progress limits apply.
+    /// The caller deadline bounds the entire call. With no deadline, the
+    /// network layer's own connect and no-progress limits apply.
     fn start_direct(
         &mut self,
         mut prepared: DfsPreparedMetadataJournalBatchRpc,
@@ -5083,50 +5122,44 @@ impl DfsNodeMetadataAuthorityFanoutWorkers {
                 runtime,
                 peer_transport,
                 direct_slots,
-                tasks,
                 ..
             } => {
                 let completion =
                     DfsMetadataAuthorityFanoutCompletion::new(events, target_node_id, false);
                 let peer_transport = Arc::clone(peer_transport);
                 let direct_slots = Arc::clone(direct_slots);
-                let task = runtime.spawn(
-                    async move {
-                        let call = async {
-                            let _slot = direct_slots.acquire_owned().await.map_err(|_| {
-                                metadata_authority_fanout_deadline_error(&prepared.target_node_id)
-                            })?;
-                            if let Some(deadline) = deadline {
-                                let remaining = deadline
-                                    .checked_duration_since(Instant::now())
-                                    .filter(|remaining| !remaining.is_zero())
-                                    .ok_or_else(|| {
-                                        metadata_authority_fanout_deadline_error(
-                                            &prepared.target_node_id,
-                                        )
-                                    })?;
-                                prepared.options.overall_timeout = Some(remaining);
-                            }
-                            call_direct_metadata_journal_rpc_async(peer_transport, prepared).await
-                        };
-                        let result = match deadline {
-                            Some(deadline) => tokio::time::timeout_at(
-                                tokio::time::Instant::from_std(deadline),
-                                call,
-                            )
-                            .await
-                            .unwrap_or_else(|_| {
-                                Err(metadata_authority_fanout_deadline_error(
-                                    &completion.target_node_id,
-                                ))
-                            }),
-                            None => call.await,
-                        };
-                        completion.direct(result.map(|(_, response)| response));
-                    }
-                    .in_current_span(),
-                );
-                tasks.push(task.abort_handle());
+                self.dispatch.task(runtime, async move {
+                    let call = async {
+                        let _slot = direct_slots.acquire_owned().await.map_err(|_| {
+                            metadata_authority_fanout_deadline_error(&prepared.target_node_id)
+                        })?;
+                        if let Some(deadline) = deadline {
+                            let remaining = deadline
+                                .checked_duration_since(Instant::now())
+                                .filter(|remaining| !remaining.is_zero())
+                                .ok_or_else(|| {
+                                    metadata_authority_fanout_deadline_error(
+                                        &prepared.target_node_id,
+                                    )
+                                })?;
+                            prepared.options.overall_timeout = Some(remaining);
+                        }
+                        call_direct_metadata_journal_rpc_async(peer_transport, prepared).await
+                    };
+                    let result = match deadline {
+                        Some(deadline) => {
+                            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), call)
+                                .await
+                                .unwrap_or_else(|_| {
+                                    Err(metadata_authority_fanout_deadline_error(
+                                        &completion.target_node_id,
+                                    ))
+                                })
+                        }
+                        None => call.await,
+                    };
+                    completion.direct(result.map(|(_, response)| response));
+                });
                 true
             }
             DfsNodeMetadataAuthorityFanoutMode::Blocking {
@@ -5147,7 +5180,7 @@ impl DfsNodeMetadataAuthorityFanoutWorkers {
                 let completion =
                     DfsMetadataAuthorityFanoutCompletion::new(events, target_node_id, false);
                 let peer_transport = Arc::clone(peer_transport);
-                spawn_metadata_authority_fanout_thread(move || {
+                self.dispatch.blocking(move || {
                     let _worker_slot = worker_slot;
                     let remaining = deadline.map(|deadline| {
                         deadline
@@ -5186,49 +5219,40 @@ impl DfsMetadataAuthorityFanoutWorkers for DfsNodeMetadataAuthorityFanoutWorkers
         let options = DfsObjectRpcSendOptions::new(self.connect_timeout);
         match &mut self.mode {
             DfsNodeMetadataAuthorityFanoutMode::Async {
-                runtime,
-                sender,
-                tasks,
-                ..
+                runtime, sender, ..
             } => {
                 let Some(sender) = sender.clone() else {
                     return Err(message);
                 };
                 let completion =
                     DfsMetadataAuthorityFanoutCompletion::new(events, target_node_id, true);
-                let task = runtime.spawn(
-                    async move {
-                        let call = async {
-                            let options =
-                                DfsNodeTransport::clamp_send_options_to_operation_deadline(
-                                    options, deadline, operation,
-                                )?;
-                            send_dfs_routed_message_to_peer_async(
-                                sender,
-                                options,
-                                message.target_node_id.clone(),
-                                message,
-                            )
-                            .await
-                        };
-                        let result = match deadline {
-                            Some(deadline) => tokio::time::timeout_at(
-                                tokio::time::Instant::from_std(deadline),
-                                call,
-                            )
-                            .await
-                            .unwrap_or_else(|_| {
-                                Err(metadata_authority_fanout_deadline_error(
-                                    &completion.target_node_id,
-                                ))
-                            }),
-                            None => call.await,
-                        };
-                        completion.routed(result);
-                    }
-                    .in_current_span(),
-                );
-                tasks.push(task.abort_handle());
+                self.dispatch.task(runtime, async move {
+                    let call = async {
+                        let options = DfsNodeTransport::clamp_send_options_to_operation_deadline(
+                            options, deadline, operation,
+                        )?;
+                        send_dfs_routed_message_to_peer_async(
+                            sender,
+                            options,
+                            message.target_node_id.clone(),
+                            message,
+                        )
+                        .await
+                    };
+                    let result = match deadline {
+                        Some(deadline) => {
+                            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), call)
+                                .await
+                                .unwrap_or_else(|_| {
+                                    Err(metadata_authority_fanout_deadline_error(
+                                        &completion.target_node_id,
+                                    ))
+                                })
+                        }
+                        None => call.await,
+                    };
+                    completion.routed(result);
+                });
                 Ok(())
             }
             DfsNodeMetadataAuthorityFanoutMode::Blocking {
@@ -5255,7 +5279,7 @@ impl DfsMetadataAuthorityFanoutWorkers for DfsNodeMetadataAuthorityFanoutWorkers
                 // thread; carry the caller's observation interest to the worker.
                 #[cfg(any(test, feature = "test-support"))]
                 let native_context = crate::native_shard_trace::rpc_attempt_context();
-                spawn_metadata_authority_fanout_thread(move || {
+                self.dispatch.blocking(move || {
                     let _worker_slot = worker_slot;
                     #[cfg(any(test, feature = "test-support"))]
                     let _native_context =
@@ -5278,11 +5302,20 @@ impl DfsMetadataAuthorityFanoutWorkers for DfsNodeMetadataAuthorityFanoutWorkers
         }
     }
 
+    fn dispatch_captured(&mut self) -> usize {
+        let Some(pending) = &mut self.dispatch.pending else {
+            return 0;
+        };
+        let count = pending.len();
+        self.dispatch
+            .running
+            .extend(pending.drain(..).filter_map(|launch| launch()));
+        count
+    }
+
     fn abort(&mut self) {
-        if let DfsNodeMetadataAuthorityFanoutMode::Async { tasks, .. } = &mut self.mode {
-            for task in tasks.drain(..) {
-                task.abort();
-            }
+        for task in self.dispatch.running.drain(..) {
+            task.abort();
         }
     }
 }
@@ -5766,10 +5799,11 @@ impl DfsNodeTransport {
         Ok(Some(responses))
     }
 
-    fn start_metadata_authority_fanout_inner(
+    fn metadata_authority_fanout(
         &mut self,
         groups: &[DfsMetadataJournalBatchDirectGroup],
         deadline: Option<Instant>,
+        capture: bool,
     ) -> Result<Option<DfsMetadataAuthorityFanout>, NetworkError> {
         let mode = match (
             self.async_peer_transport.as_ref(),
@@ -5788,7 +5822,6 @@ impl DfsNodeTransport {
                     direct_slots: Arc::new(tokio::sync::Semaphore::new(
                         DFS_METADATA_AUTHORITY_DIRECT_MAX_INFLIGHT,
                     )),
-                    tasks: Vec::new(),
                 }
             }
             _ => {
@@ -5815,6 +5848,10 @@ impl DfsNodeTransport {
         let mut workers = DfsNodeMetadataAuthorityFanoutWorkers {
             connect_timeout: self.connect_timeout,
             mode,
+            dispatch: AuthorityDispatch {
+                pending: capture.then(Vec::new),
+                ..Default::default()
+            },
         };
         let mut direct_calls = BTreeMap::new();
         // An expired preparation starts no call; the caller's deadline check
@@ -6196,7 +6233,14 @@ impl DfsMessageTransport for DfsNodeTransport {
         groups: &[DfsMetadataJournalBatchDirectGroup],
         deadline: Option<Instant>,
     ) -> Result<Option<DfsMetadataAuthorityFanout>, NetworkError> {
-        self.start_metadata_authority_fanout_inner(groups, deadline)
+        self.metadata_authority_fanout(groups, deadline, false)
+    }
+    fn capture_metadata_authority_fanout(
+        &mut self,
+        groups: &[DfsMetadataJournalBatchDirectGroup],
+        deadline: Option<Instant>,
+    ) -> Result<Option<DfsMetadataAuthorityFanout>, NetworkError> {
+        self.metadata_authority_fanout(groups, deadline, true)
     }
     fn send_routed_message_on_metadata_authority_fanout(
         &mut self,
@@ -7890,6 +7934,124 @@ mod tests {
                 "{target} network deadline must be the operation deadline: {timeout:?}"
             );
         }
+    }
+
+    fn check_authority_fanout_capture(asynchronous: bool) {
+        let local = node_id("node_capture_local");
+        let target = node_id("node_capture_target");
+        let peer = AuthorityFanoutPeer::new(vec![], vec![]);
+        let sync_peer: Arc<dyn DfsPeerTransport> = peer.clone();
+        let mut transport = if asynchronous {
+            let async_peer: Arc<dyn AsyncDfsPeerTransport> = peer.clone();
+            DfsNodeTransport::new_with_peer_transports_for_nodes(
+                local.clone(),
+                [target.clone()],
+                sync_peer,
+                async_peer,
+                Duration::from_secs(2),
+            )
+        } else {
+            DfsNodeTransport::new_with_peer_transport_for_nodes(
+                local.clone(),
+                [target.clone()],
+                sync_peer,
+                Duration::from_secs(2),
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        transport.set_operation_deadline(Some(deadline));
+        let groups = authority_fanout_groups(&local, std::slice::from_ref(&target));
+        let routed = |id| DfsRoutedMessage {
+            source_node_id: local.clone(),
+            target_node_id: target.clone(),
+            frame_id: id,
+            message_id: id,
+            message: DfsNetworkMessage::MetadataJournalBatch(groups[0].command.clone()),
+        };
+        // Cancellation before the handoff releases reserved capacity
+        // without dispatching either kind of call.
+        let mut abandoned = transport
+            .capture_metadata_authority_fanout(&groups, Some(deadline))
+            .unwrap()
+            .unwrap();
+        assert!(
+            transport
+                .send_routed_message_on_metadata_authority_fanout(&mut abandoned, routed(12))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(abandoned.in_flight(), 2);
+        if !asynchronous {
+            assert_eq!(
+                transport
+                    .blocking_metadata_fanout_workers
+                    .load(AtomicOrdering::Acquire),
+                2
+            );
+        }
+        drop(abandoned);
+        assert_eq!(
+            transport
+                .blocking_metadata_fanout_workers
+                .load(AtomicOrdering::Acquire),
+            0
+        );
+        let mut fanout = transport
+            .capture_metadata_authority_fanout(&groups, Some(deadline))
+            .unwrap()
+            .unwrap();
+        assert!(
+            transport
+                .send_routed_message_on_metadata_authority_fanout(&mut fanout, routed(13))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fanout.deadline(), Some(deadline));
+        assert_eq!(peer.active.load(Ordering::SeqCst), 0);
+        assert!(peer.direct_timeouts.lock().unwrap().is_empty());
+        assert!(peer.routed_targets.lock().unwrap().is_empty());
+
+        assert_eq!(fanout.dispatch_captured(), 2);
+        assert_eq!(fanout.dispatch_captured(), 0);
+        let mut counts = (0, 0);
+        while fanout.in_flight() > 0 {
+            match fanout.next_event(Some(deadline)) {
+                Some(DfsMetadataAuthorityFanoutEvent::Direct { result: Ok(_), .. }) => {
+                    counts.0 += 1
+                }
+                Some(DfsMetadataAuthorityFanoutEvent::Routed { result: Ok(_), .. }) => {
+                    counts.1 += 1
+                }
+                event => panic!("unexpected captured call outcome: {event:?}"),
+            }
+        }
+        assert_eq!(counts, (1, 1));
+        // A routed retry added by a later admission is also deferred.
+        assert!(
+            transport
+                .send_routed_message_on_metadata_authority_fanout(&mut fanout, routed(14))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(peer.routed_targets.lock().unwrap().len(), 1);
+        assert_eq!(fanout.dispatch_captured(), 1);
+        assert!(matches!(
+            fanout.next_event(Some(deadline)),
+            Some(DfsMetadataAuthorityFanoutEvent::Routed { result: Ok(_), .. })
+        ));
+        assert_eq!(peer.direct_timeouts.lock().unwrap().len(), 1);
+        assert_eq!(peer.routed_targets.lock().unwrap().len(), 2);
+        assert_eq!(fanout.in_flight(), 0);
+    }
+
+    #[test]
+    fn blocking_authority_fanout_defers_all_captured_calls() {
+        check_authority_fanout_capture(false);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_authority_fanout_defers_all_captured_calls() {
+        check_authority_fanout_capture(true);
     }
 
     #[test]

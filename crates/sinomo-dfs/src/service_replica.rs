@@ -1548,25 +1548,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
             }
             drop(granted);
-            // Every target's prepare starts at once on the canonical metadata
-            // route, each group encoded once. A call's network deadline is the
-            // operation deadline: a prepare over a poor mobile link commonly
-            // needs a few hundred milliseconds, so `hedge_after` only decides
-            // when a still-silent target also gets an empty routed confirmation.
-            let mut fanout = self
-                .transport
-                .start_metadata_authority_fanout(&authority_groups, operation_deadline)
-                // The direct route is an accelerator. Without it every target
-                // receives its prepare over the ordinary routed path below.
-                .unwrap_or(None);
+            // Encode each group once. The host launches a captured round
+            // after returning the lane. Each call keeps the operation deadline.
+            // A mobile upload can take hundreds of milliseconds, so
+            // `hedge_after` only schedules a routed confirmation.
             if detach
                 && !authority_groups.is_empty()
                 && let Some(round) = holders.as_deref_mut()
             {
-                let Some(mut fanout) = fanout.take() else {
+                let Some(mut fanout) = self
+                    .transport
+                    .capture_metadata_authority_fanout(&authority_groups, operation_deadline)
+                    .unwrap_or(None)
+                else {
                     return Ok(acknowledged_node_ids);
                 };
-                let outside = self.start_outside_holders(round, &mut fanout)?;
+                let outside = self.capture_outside_holders(round, &mut fanout)?;
                 let exchange = self
                     .namespace_execution
                     .inline_write
@@ -1583,6 +1580,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 );
                 return Err(inline_exchange_pending(shard, operation));
             }
+            // Ordinary rounds keep their eager direct fan-out and routed fallback.
+            let mut fanout = self
+                .transport
+                .start_metadata_authority_fanout(&authority_groups, operation_deadline)
+                .unwrap_or(None);
             // Hedges and routed re-sends back off to the network's own
             // liveness interval; neither ends a call.
             let mut hedge_interval = hedge_after;

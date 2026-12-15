@@ -201,6 +201,9 @@ pub(crate) trait DfsMetadataAuthorityFanoutWorkers: Send {
         events: &AuthorityEventSender,
     ) -> Result<(), DfsRoutedMessage>;
 
+    /// Start the calls owned by a detached continuation, exactly once.
+    fn dispatch_captured(&mut self) -> usize;
+
     /// Stop every call still in flight.
     fn abort(&mut self);
 }
@@ -221,7 +224,7 @@ pub struct DfsMetadataAuthorityFanout {
 }
 
 impl DfsMetadataAuthorityFanout {
-    /// `direct_calls` names the direct calls already started with senders
+    /// `direct_calls` names the direct calls owned by this round with senders
     /// cloned from `events_tx`, each with the progress of its request upload.
     pub(crate) fn new(
         deadline: Option<Instant>,
@@ -245,7 +248,14 @@ impl DfsMetadataAuthorityFanout {
         self.deadline
     }
 
-    /// Whether a direct call to `target_node_id` was started.
+    /// Start this round's captured direct and routed calls. Only the owner
+    /// outside the service lane dispatches them. A later hedge needs another
+    /// dispatch. Ordinary, immediately started rounds have no queued calls.
+    pub fn dispatch_captured(&mut self) -> usize {
+        self.workers.dispatch_captured()
+    }
+
+    /// Whether this round owns a direct call to `target_node_id`.
     pub fn has_direct_call(&self, target_node_id: &NodeId) -> bool {
         self.direct_calls.contains_key(target_node_id)
     }
@@ -266,7 +276,7 @@ impl DfsMetadataAuthorityFanout {
         })
     }
 
-    /// Calls whose completion event has not been returned yet.
+    /// Owned calls whose completion event has not been returned yet, including captured calls.
     pub fn in_flight(&self) -> usize {
         self.in_flight
     }
@@ -598,7 +608,19 @@ pub trait DfsMessageTransport: DfsTransportIdentity {
         Ok(None)
     }
 
-    /// Start one routed DFS message call on `fanout`, so its reply arrives as a
+    /// Capture a prepare round without starting any call. The fan-out owns
+    /// the senders, work and absolute deadline after the service gives back
+    /// its lane. Routed calls added to this fan-out are also deferred until
+    /// [`DfsMetadataAuthorityFanout::dispatch_captured`].
+    fn capture_metadata_authority_fanout(
+        &mut self,
+        _groups: &[DfsMetadataJournalBatchDirectGroup],
+        _deadline: Option<Instant>,
+    ) -> Result<Option<DfsMetadataAuthorityFanout>, NetworkError> {
+        Ok(None)
+    }
+
+    /// Submit one routed DFS message call on `fanout`, so its reply arrives as a
     /// fan-out event bounded by the fan-out's deadline. Returns the message
     /// when this transport cannot run it there; the caller then uses its
     /// ordinary routed send.

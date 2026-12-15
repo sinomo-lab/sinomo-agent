@@ -49,7 +49,7 @@ pub(crate) struct DirectRound {
     last_upload: BTreeMap<NodeId, u64>,
     hedge: BTreeMap<NodeId, Option<u64>>,
     retry: BTreeSet<NodeId>,
-    hedge_at: Instant,
+    hedge_at: Option<Instant>,
     interval: Duration,
     supporting: BTreeSet<NodeId>,
     _reservation: Option<limits::Reservation>,
@@ -83,7 +83,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// All outside transfers run on this operation's own fanout. An
     /// unreachable holder cannot contribute a receipt and need not stop
     /// another holder from satisfying W.
-    pub(super) fn start_outside_holders(
+    pub(super) fn capture_outside_holders(
         &mut self,
         round: &mut crate::service_single_round::DfsHolderRound,
         fanout: &mut DfsMetadataAuthorityFanout,
@@ -125,6 +125,24 @@ impl InlineExchange {
         )
     }
 
+    /// Foreground work reaches here after the host returns the worker,
+    /// service, checkout and admission. Recovery waits on its own release.
+    pub(crate) async fn wait(&mut self, served: Option<&DfsServedRequestScope>) {
+        if let Phase::Waiting(round) = &mut self.phase
+            && !served.is_some_and(|caller| caller.cancellation().is_cancelled())
+        {
+            // Peer tasks inherit the server context. Keep both timers
+            // independent of the lifetimes of those tasks.
+            // Start the hedge clock at dispatch without extending the caller.
+            let _dispatch = tracing::trace_span!(target: "sinomo.perf", "dfs.write.dispatch", stage = "dfs.write.dispatch");
+            round
+                .hedge_at
+                .get_or_insert_with(|| Instant::now() + round.interval);
+            round.fanout.get_mut().unwrap().dispatch_captured();
+        }
+        self.wait_for_replies(served).await;
+    }
+
     #[tracing::instrument(
         target = "sinomo.perf",
         level = "trace",
@@ -136,7 +154,7 @@ impl InlineExchange {
             _ => "dfs.write.exchange",
         })
     )]
-    pub(crate) async fn wait(&mut self, served: Option<&DfsServedRequestScope>) {
+    async fn wait_for_replies(&mut self, served: Option<&DfsServedRequestScope>) {
         let mut round = match std::mem::take(&mut self.phase) {
             Phase::Capacity(wait) => {
                 if let Some(lease) = wait.wait().await {
@@ -188,6 +206,7 @@ impl InlineExchange {
                 .iter()
                 .any(|t| !round.routed.contains_key(t) && !round.routed_bodies.contains(t))
                 .then_some(round.hedge_at)
+                .flatten()
                 .into_iter()
                 .chain(until)
                 .min();
@@ -271,7 +290,7 @@ impl InlineExchange {
             _reservation: reservation,
             supporting,
             interval,
-            hedge_at: Instant::now() + interval,
+            hedge_at: None,
             routed: Default::default(),
             routed_bodies: Default::default(),
             last_upload: Default::default(),
@@ -589,7 +608,7 @@ impl DirectRound {
         }
     }
 
-    /// Issue sends only through the service. Send a body on failure or
+    /// Create routed calls through the service. Send a body on failure or
     /// confirmed lack of upload progress. A slow direct call stays live.
     pub(super) fn continue_calls<T: DfsMessageTransport>(
         &mut self,
@@ -597,10 +616,10 @@ impl DirectRound {
     ) -> bool {
         let full = std::mem::take(&mut self.retry);
         let mut peers = full.clone();
-        if Instant::now() >= self.hedge_at {
+        if self.hedge_at.is_some_and(|due| Instant::now() >= due) {
             peers.extend(self.direct.iter().cloned());
             self.interval = metadata_authority_next_resend_interval(self.interval);
-            self.hedge_at = Instant::now() + self.interval;
+            self.hedge_at = Some(Instant::now() + self.interval);
         }
         for peer in peers {
             if self.routed.contains_key(&peer)

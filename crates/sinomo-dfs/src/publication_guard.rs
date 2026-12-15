@@ -796,6 +796,10 @@ impl DfsPublicationExecutionOwners {
             .map(DfsMutationAdmission::scheduler)
     }
 
+    pub(crate) fn recovery_release(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.admission.lock().ok()?.as_mut()?.recovery_release()
+    }
+
     pub(crate) fn serves_prepare(&self, digest: &crate::DfsPreparedOperationDigest) -> bool {
         self.admission.lock().is_ok_and(|admission| {
             admission
