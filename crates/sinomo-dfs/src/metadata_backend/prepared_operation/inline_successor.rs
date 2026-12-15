@@ -28,8 +28,7 @@ impl LocalSobjMetadataBackend {
         if slot == u64::MAX
             || journal_segment_id(self.next_sequence) != journal_segment_id(slot)
             || self.materialized_through_sequence.checked_add(1) != Some(self.next_sequence)
-            || !(current.digest.prepare_sequence == self.materialized_through_sequence
-                || current.digest.prepare_sequence == self.next_sequence)
+            || current.digest.prepare_sequence > self.next_sequence
             || current.status != DfsPreparedOperationStatus::Prepared
             || next.owner_epoch == 0
             || self.instance_authority_epoch != Some(next.owner_epoch)
@@ -67,6 +66,16 @@ impl LocalSobjMetadataBackend {
         else {
             return false;
         };
+        // A commit already owns the exact live prepare and its row reservations.
+        // An independent append can advance the tail without touching either
+        // overwrite. Both still match their live base and path above, and the
+        // projector checks the new prepare again against the post-commit rows.
+        // Keep the adjacent-slot rule for creates, which also change a parent.
+        if current.digest.prepare_sequence < self.materialized_through_sequence
+            && (first.touch_parent_on_create || second.touch_parent_on_create)
+        {
+            return false;
+        }
         let key = request.request_key();
         let tables = &self.tables;
         first.object_id != second.object_id
