@@ -227,13 +227,22 @@ impl Service for DfsSourceAdoptionService {
         Box::pin(async move {
             let route = crate::source_adoption::SOURCE_ADOPTION_ROUTE;
             let target = authenticated_dfs_cluster_source_node_id(&ctx, route)?;
-            let request: crate::source_adoption::DfsSourceAdoptionRequest = ctx
+            // The caller's budget is measured from here, and this future's
+            // drop is its departure.
+            let (served, _departure) = crate::DfsServedRequestScope::at_arrival(
+                crate::routes::dfs_request_budget(&request),
+            );
+            let call: crate::source_adoption::DfsSourceAdoptionCall = ctx
                 .decode_request_body_bounded(&request, 4 * 1024 * 1024)
                 .await?;
+            // A budget that ends first leaves the call to be answered as this
+            // node's projection holds it.
+            let _ = served.until_budget(actor.await_projection_for(&call)).await;
             // Each call takes its own shard's exact mutation admission, so it
             // stays reachable while the caller's own continuation is parked
             // with its lanes released.
-            let response = tokio::task::spawn_blocking(move || actor.handle_rpc(&target, request))
+            let response =
+                tokio::task::spawn_blocking(move || actor.handle_rpc(&target, call.request))
                 .await
                 .map_err(|error| {
                     ServiceError::Service(format!("source adoption task failed: {error}"))

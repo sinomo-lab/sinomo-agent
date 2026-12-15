@@ -27,6 +27,39 @@ fn error(reason: impl std::fmt::Display) -> MetadataBackendError {
     MetadataBackendError::Serde(format!("source adoption: {reason}"))
 }
 
+/// A call on the source adoption route: `request`, sent to the primary of
+/// the shard it calls as the sender's record of that shard names it, with
+/// the epoch of each record the sender sent it under: that shard's, and
+/// those of the other shards in the request's filesystem the receiver
+/// checks it against. A receiver whose own record of one of them is at an
+/// older epoch waits for its configuration projection to reach the
+/// stamped epoch before it answers, as the receiver of a stamped namespace
+/// request does; then it checks the call against its own records as
+/// before.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DfsSourceAdoptionCall {
+    pub(crate) stamps: Vec<DfsShardEpochStamp>,
+    pub(crate) request: DfsSourceAdoptionRequest,
+}
+
+/// One shard's epoch in the record a call was sent under.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DfsShardEpochStamp {
+    pub(crate) shard_id: crate::DfsMetadataShardId,
+    pub(crate) epoch: u64,
+}
+
+impl DfsShardEpochStamp {
+    pub(crate) fn of(record: &DfsMetadataShardConfig) -> Self {
+        Self {
+            shard_id: crate::DfsMetadataShardId::new(record.shard_id.clone()),
+            epoch: record.epoch,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum DfsSourceAdoptionRequest {
@@ -80,6 +113,22 @@ pub(crate) enum DfsSourceAdoptionRequest {
     SettleReservation {
         address: reservation::DfsReservationAddress,
     },
+}
+
+impl DfsSourceAdoptionRequest {
+    /// The filesystem of every shard the request names.
+    pub(crate) fn file_system_id(&self) -> &crate::DfsFileSystemId {
+        match self {
+            Self::ClaimReservation { target_scope, .. }
+            | Self::WitnessReservation { target_scope, .. }
+            | Self::InspectAdoption { target_scope } => &target_scope.file_system_id,
+            Self::CaptureReservation { capture } => &capture.address.file_system_id,
+            Self::InspectReservation { address }
+            | Self::StepReservation { address, .. }
+            | Self::CompleteReservation { address, .. }
+            | Self::SettleReservation { address } => &address.file_system_id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -270,6 +319,27 @@ impl DfsSourceAdoptionActor {
         }
     }
 
+    /// Wait while this node's projection holds one of the shards `call` is
+    /// stamped with at an older epoch than the one its sender sent it under:
+    /// the sender saw only committed records, so the wait is on a local
+    /// publication, never on the sender. The caller bounds the wait by the
+    /// call's budget and its sender's departure, and runs it before the call
+    /// takes admission.
+    pub(crate) async fn await_projection_for(&self, call: &DfsSourceAdoptionCall) {
+        let file_system_id = call.request.file_system_id();
+        crate::runtime_host::await_dfs_projection_reaching(
+            &self.authority,
+            &self.node,
+            |_| false,
+            |snapshot| {
+                call.stamps.iter().any(|stamp| {
+                    snapshot.holds_shard_below_epoch(file_system_id, &stamp.shard_id.0, stamp.epoch)
+                })
+            },
+        )
+        .await;
+    }
+
     pub(crate) fn handle_rpc(
         self: &Arc<Self>,
         authenticated_source: &NodeId,
@@ -325,7 +395,7 @@ impl DfsSourceAdoptionActor {
     fn call_rpc_before(
         &self,
         target: &NodeId,
-        request: &DfsSourceAdoptionRequest,
+        call: &DfsSourceAdoptionCall,
         deadline: Option<std::time::Instant>,
     ) -> Result<DfsSourceAdoptionRpcResponse> {
         // Shadow hosts deliberately have no DFS routes or source custody.
@@ -333,21 +403,23 @@ impl DfsSourceAdoptionActor {
             .with_destination_process_affinity(
                 sinomo_core::network::DestinationProcessAffinity::MainDaemon,
             );
+        let mut request = sinomo_core::network::ObjectRpcRequest::encode_body(
+            SOURCE_ADOPTION_ROUTE,
+            crate::DFS_RPC_CATEGORY,
+            call,
+        )
+        .map_err(error)?;
         let options = if let Some(deadline) = deadline {
             let remaining = deadline
                 .checked_duration_since(std::time::Instant::now())
                 .filter(|remaining| !remaining.is_zero())
                 .ok_or_else(|| error("native source phase deadline elapsed before dispatch"))?;
+            // The receiver bounds its wait for its projection by it.
+            request = crate::routes::with_dfs_request_budget(request, remaining);
             options.with_overall_timeout(remaining)
         } else {
             options
         };
-        let request = sinomo_core::network::ObjectRpcRequest::encode_body(
-            SOURCE_ADOPTION_ROUTE,
-            crate::DFS_RPC_CATEGORY,
-            request,
-        )
-        .map_err(error)?;
         let mut result = self
             .transport
             .call(
@@ -591,24 +663,35 @@ impl RemoteNamespacePhase {
         }
     }
 
-    /// The node an owned target phase goes to, with the coordinator-shard and
-    /// receiver records it is sent under; `None` for any other phase.
-    pub(crate) fn target_records(
-        &self,
-    ) -> Option<(NodeId, Vec<crate::DfsMetadataShardConfig>)> {
-        let Self::PublishTarget(phase) = self else {
-            return None;
-        };
-        Some((
-            phase.pending.primary_node_id.clone(),
-            phase
-                .command
-                .coordinator_shard
-                .iter()
-                .chain(phase.command.authority_shards.iter())
-                .cloned()
-                .collect(),
-        ))
+    /// The node a phase that can come back undecided goes to, with the
+    /// records it is sent under: an owned target phase's coordinator-shard
+    /// and receiver records, a source adoption call's records of the shard
+    /// whose primary it calls and of the other shards that primary checks
+    /// it against. `None` for any other phase.
+    pub(crate) fn target_records(&self) -> Option<(NodeId, Vec<crate::DfsMetadataShardConfig>)> {
+        match self {
+            Self::PublishTarget(phase) => Some((
+                phase.pending.primary_node_id.clone(),
+                phase
+                    .command
+                    .coordinator_shard
+                    .iter()
+                    .chain(phase.command.authority_shards.iter())
+                    .cloned()
+                    .collect(),
+            )),
+            Self::SourceAdoptionCall(phase) => Some((
+                phase.shard.primary_node_id.clone(),
+                std::iter::once(&phase.shard)
+                    .chain(&phase.under)
+                    .cloned()
+                    .collect(),
+            )),
+            Self::AwaitRepairProgress(_)
+            | Self::ReadAtPrimary(_)
+            | Self::AwaitJobStepClaim(_)
+            | Self::AwaitJobEnd(_) => None,
+        }
     }
     /// Runs after the normal host releases its mutation/service lane. The
     /// actor registry continues to own the actual physical source fences.

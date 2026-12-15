@@ -102,6 +102,20 @@ pub(crate) fn record_moved_past(
     current.epoch > held.epoch
 }
 
+/// Whether a publication whose shards of `held`'s filesystem are `shards`
+/// moved the shard `held` is a record of: it holds that shard at a higher
+/// epoch ([`record_moved_past`]), or no longer holds it. A publication that
+/// lags the record, or whose record keeps its epoch, has not moved it.
+pub(crate) fn shard_moved_in(
+    held: &DfsMetadataShardConfig,
+    shards: &[DfsMetadataShardConfig],
+) -> bool {
+    shards
+        .iter()
+        .find(|shard| shard.shard_id == held.shard_id)
+        .is_none_or(|current| record_moved_past(held, current))
+}
+
 /// How one wait for a record change ended.
 #[derive(Clone, Debug)]
 pub(crate) enum DfsRecordFollowed {
@@ -1552,6 +1566,40 @@ mod tests {
         assert!(matches!(resent, Ok(true)), "{resent:?}");
         assert!(replay.take_record_wait().is_none());
         assert_eq!(requester.hints.load(Ordering::SeqCst), 2);
+    }
+
+    /// A publication moves a held shard record when it holds the shard at a
+    /// higher epoch or no longer holds it; one that keeps the epoch, such as
+    /// a new replica list, or lags the record does not.
+    #[test]
+    fn a_shard_moves_at_a_higher_epoch_or_out_of_the_list_only() {
+        let record = |shard_id: &str, epoch: u64, replicas: &[&str]| DfsMetadataShardConfig {
+            file_system_id: crate::sifs_file_system_id(),
+            shard_id: shard_id.into(),
+            primary_node_id: NodeId::from_legacy_named("moved-primary").unwrap(),
+            replica_node_ids: replicas
+                .iter()
+                .map(|name| NodeId::from_legacy_named(*name).unwrap())
+                .collect(),
+            epoch,
+            assignment: crate::DfsMetadataShardAssignment::Root,
+            default_policy: sinomo_core::DfsObjectPolicy::ReplicatedEventual,
+        };
+        let held = record("moved", 7, &["moved-replica"]);
+        let other = record("other", 9, &[]);
+        assert!(shard_moved_in(
+            &held,
+            &[other.clone(), record("moved", 8, &[])]
+        ));
+        assert!(!shard_moved_in(
+            &held,
+            &[other.clone(), record("moved", 7, &["moved-new"])]
+        ));
+        assert!(!shard_moved_in(
+            &held,
+            &[other.clone(), record("moved", 6, &[])]
+        ));
+        assert!(shard_moved_in(&held, std::slice::from_ref(&other)));
     }
 
     /// A hint is heard only from this node's own requesters and only about

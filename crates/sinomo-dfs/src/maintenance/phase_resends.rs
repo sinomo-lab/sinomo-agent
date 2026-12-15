@@ -68,9 +68,9 @@ struct Parked {
     /// The request whose job the step belongs to, when it has one: request
     /// recovery leaves it to the step's events too.
     origin: Option<DfsReadOwner>,
-    /// For a phase whose answer decided nothing: the coordinator-shard and
-    /// receiver records it was sent under. A publication that changes one
-    /// makes the step due.
+    /// For a phase whose answer decided nothing: the records it was sent
+    /// under (see `park_undecided`). A publication that moves the shard of
+    /// one (see `records_moved`) makes the step due.
     records: Vec<crate::DfsMetadataShardConfig>,
     /// For a phase whose answer decided nothing: the watch of its receiver's
     /// path, whose return makes the step due.
@@ -267,8 +267,10 @@ pub(crate) fn park_refused(
 /// `owner`'s phase was answered deciding nothing, or its delivery failed:
 /// park the step. Failure is paced: the step runs again on its re-send
 /// timer, or on an event that can end the uncertainty, the return of the
-/// receiver's path or a publication that changes the coordinator-shard or
-/// receiver record the phase was sent under (`target`).
+/// receiver's path or a publication that moves a shard whose record the
+/// phase was sent under (`target`): an owned target phase's coordinator
+/// shard or receiver, the shard whose primary a source adoption call
+/// calls.
 pub(crate) fn park_undecided(
     root: &Path,
     owner: DfsReadOwner,
@@ -320,7 +322,10 @@ fn make_due(root: &Path, owner: &DfsReadOwner) {
     }
 }
 
-/// Whether `snapshot` holds one of `records` other than as recorded.
+/// Whether `snapshot` moved the shard of one of `records`
+/// ([`crate::service_record_follow::shard_moved_in`]): it holds the shard
+/// at a higher epoch, or no longer holds it. A publication that lags a
+/// record, keeps its epoch, or cannot be read has not moved the shard.
 fn records_moved(
     snapshot: &crate::DfsConfigurationSnapshot,
     records: &[crate::DfsMetadataShardConfig],
@@ -330,17 +335,12 @@ fn records_moved(
             .metadata_shards(&record.file_system_id)
             .ok()
             .flatten()
-            .is_some_and(|shards| {
-                shards
-                    .iter()
-                    .find(|shard| shard.shard_id == record.shard_id)
-                    != Some(record)
-            })
+            .is_some_and(|shards| crate::service_record_follow::shard_moved_in(record, &shards))
     })
 }
 
 /// The node at `root` published `snapshot`: a step parked on an undecided
-/// phase whose coordinator-shard or receiver record it changes is due.
+/// phase is due once a shard whose record it was sent under moved.
 pub(crate) fn records_published(root: &Path, snapshot: &crate::DfsConfigurationSnapshot) {
     let now = Instant::now();
     let moved = with_root(root, |steps| {

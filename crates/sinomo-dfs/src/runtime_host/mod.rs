@@ -2410,8 +2410,8 @@ pub(crate) async fn watch_dfs_primary_assignments(
             &local_node_id,
             &current,
         );
-        // A step parked on an undecided phase whose coordinator-shard or
-        // receiver record this changes runs again.
+        // A step parked on an undecided phase runs again once this moves a
+        // shard whose record the phase was sent under.
         crate::maintenance::phase_resends::records_published(&data_root, &current);
         let unreadable =
             crate::maintenance::job_triggers::take_configuration_unreadable(&local_node_id);

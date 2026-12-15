@@ -970,18 +970,7 @@ fn native_nested_file_written_between_its_scan_and_its_capture_is_refused_as_bus
 /// Send `request` to N as A, the coordinator shard's primary, and return
 /// the reservation as N's answer gives it.
 fn call_as_coordinator(fixture: &Nested, request: &Request) -> DfsReservationView {
-    let cluster = &fixture.cluster;
-    let request = sinomo_core::network::ObjectRpcRequest::encode_body(
-        crate::source_adoption::SOURCE_ADOPTION_ROUTE,
-        crate::DFS_RPC_CATEGORY,
-        request,
-    )
-    .unwrap();
-    let response = cluster
-        .runtime
-        .rpc_request(&cluster.a, &fixture.n, request, EVENT_BOUND)
-        .unwrap();
-    match response.decode_body::<Response>().unwrap() {
+    match answer_as_coordinator(fixture, request) {
         Response::ReservationView(view) => view,
         other => panic!("a reservation call answers its reservation: {other:?}"),
     }
@@ -1384,12 +1373,25 @@ fn native_nested_reservation_row_alone_refuses_a_body_on_its_family_at_the_succe
     );
 }
 
-/// N's answer to `request`, sent as A, the coordinator shard's primary.
+/// N's answer to `request`, sent as A, the coordinator shard's primary,
+/// under A's records of the nested and the users shards.
 fn answer_as_coordinator(fixture: &Nested, request: &Request) -> Response {
+    let cluster = &fixture.cluster;
+    let call = crate::source_adoption::DfsSourceAdoptionCall {
+        stamps: [&fixture.nested, &cluster.users]
+            .into_iter()
+            .map(|shard| {
+                crate::source_adoption::DfsShardEpochStamp::of(
+                    &record_from(&cluster.runtime, shard, &cluster.a).shard,
+                )
+            })
+            .collect(),
+        request: request.clone(),
+    };
     let request = sinomo_core::network::ObjectRpcRequest::encode_body(
         crate::source_adoption::SOURCE_ADOPTION_ROUTE,
         crate::DFS_RPC_CATEGORY,
-        request,
+        &call,
     )
     .unwrap();
     fixture
@@ -1711,4 +1713,248 @@ fn native_nested_source_behind_a_new_coordinator_waits_for_its_projection_on_a_j
     });
     let Nested { cluster, n, .. } = &fixture;
     moved_once_at(&fixture, &original, &cluster.c, n, &cluster.b);
+}
+
+/// The id of the directory move of `/users/dir` in A's copy of the users
+/// shard.
+fn directory_move_job_id(fixture: &Nested) -> String {
+    snapshot(&fixture.cluster.runtime, &fixture.cluster.a, "users")
+        .tables
+        .namespace_jobs
+        .iter()
+        .find(|row| {
+            row.root_path == "/users/dir"
+                && row.kind == DfsNamespaceJobKind::RenameDirectoryAcrossShardPrimaries
+        })
+        .map(|row| row.job_id.clone())
+        .expect("A runs the directory move")
+}
+
+/// A directory move of `/users/dir` into services that A's maintenance
+/// alone drives, with no request whose caller could send it again. Its
+/// capture of `/users/dir/sub/g` at N loses its answer, as does every later
+/// answer N gives A: A's step parks on the undecided call. A's re-send
+/// timer is set past the test, so only an event can run the step again,
+/// and N's path never comes back. N is lost and C takes the nested shard
+/// over: A's publication of the nested shard at C's epoch runs the step
+/// again, which finishes the move through C from the reservation N
+/// captured.
+#[test]
+fn native_nested_call_undecided_at_a_lost_source_runs_again_at_the_takeover() {
+    undecided_call_runs_again_at_the_takeover("native-nested-source-wake", false);
+}
+
+/// As [`native_nested_call_undecided_at_a_lost_source_runs_again_at_the_takeover`],
+/// with C's configuration projection held where it was before the
+/// takeover: A's step, run again at A's publication of C's epoch, calls C
+/// while C still holds the nested shard at N's. C waits for its own
+/// projection instead of refusing the call, and answers once released.
+#[test]
+fn native_nested_call_at_a_takeover_source_behind_its_caller_waits_for_its_projection() {
+    undecided_call_runs_again_at_the_takeover("native-nested-source-behind", true);
+}
+
+fn undecided_call_runs_again_at_the_takeover(name: &str, c_behind: bool) {
+    let fixture = nested_source_cluster(name);
+    let Nested {
+        cluster, n, nested, ..
+    } = &fixture;
+    let c = &cluster.c;
+    let g = TREE[3];
+    let original = tree_at_primaries(&fixture);
+    let a_root = cluster.runtime.data_dir(&cluster.a).root();
+    let gate = answer_gate(cluster, &cluster.a, n);
+    let at_n = watch(&cluster.runtime, n, g, |body| {
+        body.step == Some((0, State::Bound))
+    });
+    cluster
+        .runtime
+        .with_main_maintenance_service(&cluster.a, |service| {
+            // The move's first step yields a remote phase, which this
+            // checkout drops: the job is Running with nothing sent.
+            let _ = service.posix_rename("/users/dir", "/services/dir");
+        })
+        .unwrap();
+    let job_id = directory_move_job_id(&fixture);
+    crate::maintenance::job_triggers::request_jobs_turn(
+        &a_root,
+        [crate::DfsMetadataShardId::new("users")],
+    );
+    at_n.stopped("N captures g");
+    // From here on no timer sends the step again. (The timer's re-send
+    // count, `timer_resends_for_test`, sees refused steps only, not one
+    // whose call decided nothing.)
+    crate::maintenance::phase_resends::set_first_backoff_for_test(
+        &a_root,
+        std::time::Duration::from_secs(3_600),
+    );
+    gate.close();
+    at_n.go_on();
+    let job = crate::read_handoff::DfsReadOwner::Job(job_id);
+    wait_until(
+        "A parks the move on its undecided call",
+        &cluster.runtime,
+        &[&cluster.a],
+        || crate::maintenance::phase_resends::parked_owners(&a_root).get(&job) == Some(&false),
+    );
+    let row = nested_reservation(&fixture, n, g).expect("N captured g");
+    assert_eq!((row.attempt, &row.state), (0, &State::Bound));
+    let at_c = watch(&cluster.runtime, c, g, |_| false);
+    if c_behind {
+        let held = cluster.runtime.hold_configuration_projection(c).unwrap();
+        let waits = || crate::service_routed_namespace::stamp_ahead_test::waits(c);
+        let before = waits();
+        cluster.runtime.partition_node(
+            n,
+            Partition {
+                kv: true,
+                dfs: true,
+            },
+        );
+        lose(
+            &cluster.runtime,
+            &[c, &cluster.x, &cluster.a, &cluster.b],
+            n,
+        );
+        wait_until(
+            "C waits on its projection for A's call",
+            &cluster.runtime,
+            &[&cluster.a, c],
+            || waits() > before,
+        );
+        assert_eq!(
+            &record_from(&cluster.runtime, nested, &cluster.a)
+                .shard
+                .primary_node_id,
+            c,
+            "A called C under C's record"
+        );
+        held.release_held_publication();
+    } else {
+        c_takes_the_nested_shard_over(&fixture);
+    }
+    wait_until(
+        "the takeover's publication runs the parked step again",
+        &cluster.runtime,
+        &[&cluster.a, c],
+        || directory_move_jobs(&fixture) == [DfsNamespaceJobStatus::Completed],
+    );
+    remove_gate(cluster, &gate);
+    moved_once(&fixture, &original, c, &cluster.b);
+    assert!(crate::maintenance::phase_resends::parked_owners(&a_root).is_empty());
+    let steps = at_c.steps();
+    assert!(
+        matches!(
+            steps.as_slice(),
+            [
+                (0, State::Claimed { .. }),
+                (
+                    0,
+                    State::Released {
+                        outcome: crate::DfsSourceFamilyReservationOutcome::Committed { .. }
+                    }
+                )
+            ]
+        ),
+        "C takes the reservation N captured on: {steps:?}"
+    );
+}
+
+/// The services shard is handed from B to C. N, whose projection still
+/// holds B's record of it, gets C's claim of a nested reservation as the
+/// destination's primary: it waits for its projection to reach C's record,
+/// then answers. Every object moves once.
+#[test]
+fn native_nested_source_behind_a_new_destination_waits_for_its_projection_on_its_claim() {
+    let fixture = nested_source_cluster("native-nested-claim-behind-destination");
+    let original = tree_at_primaries(&fixture);
+    source_behind_a_new_primary_waits(&fixture, |fixture| {
+        let Cluster {
+            runtime, a, b, c, ..
+        } = &fixture.cluster;
+        let services = runtime
+            .metadata_shards()
+            .unwrap()
+            .into_iter()
+            .find(|shard| shard.shard_id == "services")
+            .expect("the services shard");
+        // B stays a member: once C leads the shard, C's keeper switches it
+        // to the write-set protocol, which changes members only by recruit
+        // and remove.
+        runtime
+            .reassign_metadata_shard(
+                &services.file_system_id,
+                "services",
+                c.clone(),
+                vec![b.clone()],
+            )
+            .unwrap();
+        (services, a.clone())
+    });
+    let Nested { cluster, n, .. } = &fixture;
+    moved_once_at(&fixture, &original, &cluster.a, n, &cluster.c);
+}
+
+/// A directory move that A coordinates through B's client: N captures
+/// `/users/dir/sub/g`, and A is lost before N's answer reaches it. N's
+/// projection is held from before A's loss, so N still holds A's record of
+/// the users shard when C takes it over. B's call follows the users shard's
+/// record to C, which resumes the move at g's adopt step: its first call to
+/// N is the inspection of g's reservation, under C's record of the job's
+/// coordinator shard. C's re-send timer is set past the test. N waits for
+/// its projection instead of refusing C as not the coordinator, answers
+/// once the projection is released, and the move finishes through C from
+/// the reservation N captured.
+#[test]
+fn native_nested_source_behind_a_new_coordinator_waits_for_its_projection_on_its_reservation() {
+    let fixture = nested_source_cluster("native-nested-call-behind-coordinator");
+    let Nested { cluster, n, .. } = &fixture;
+    let Cluster {
+        runtime,
+        users,
+        a,
+        b,
+        c,
+        x,
+    } = cluster;
+    let g = TREE[3];
+    let original = tree_at_primaries(&fixture);
+    crate::maintenance::phase_resends::set_first_backoff_for_test(
+        &runtime.data_dir(c).root(),
+        std::time::Duration::from_secs(3_600),
+    );
+    let at_n = watch(runtime, n, g, |body| body.step == Some((0, State::Bound)));
+    let moving = move_dir_through(cluster, b);
+    at_n.stopped("N captures g");
+    let held = runtime.hold_configuration_projection(n).unwrap();
+    let waits = || crate::service_routed_namespace::stamp_ahead_test::waits(n);
+    let before = waits();
+    runtime.partition_node(
+        a,
+        Partition {
+            kv: true,
+            dfs: true,
+        },
+    );
+    lose(runtime, &[x, b, n, c], a);
+    wait_until(
+        "C takes the users shard over and activates",
+        runtime,
+        &[c],
+        || !shard_events(runtime, c, users, DfsMetadataTakeoverEvent::ACTIVATED).is_empty(),
+    );
+    at_n.go_on();
+    drop(at_n);
+    wait_until(
+        "N waits on its projection for C's call",
+        runtime,
+        &[c],
+        || waits() > before,
+    );
+    held.release_held_publication();
+    moving
+        .recv_timeout(EVENT_BOUND)
+        .expect("the move ends")
+        .unwrap();
+    moved_once_at(&fixture, &original, c, n, b);
 }
