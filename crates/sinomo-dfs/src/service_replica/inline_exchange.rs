@@ -5,14 +5,28 @@ use super::*;
 pub(super) mod limits;
 
 #[derive(Debug, Default)]
-pub(crate) enum InlineExchange {
+pub(crate) struct InlineExchange {
+    pub(crate) configuration:
+        Option<tokio::sync::watch::Receiver<std::sync::Arc<crate::DfsConfigurationSnapshot>>>,
+    pub(super) phase: Phase,
+    // Only for deciding whether ordinary replication made progress.
+    // The original prepare still needs fresh, operation-bound answers.
+    pub(super) catch_up: BTreeMap<NodeId, u64>,
+}
+
+#[derive(Debug, Default)]
+pub(super) enum Phase {
     #[default]
     Ready,
+    Publishing {
+        _lane: std::sync::Arc<crate::DfsMetadataPublishScheduler>,
+        next: tokio::sync::watch::Receiver<()>,
+        deadline: Option<Instant>,
+    },
     Capacity(limits::CapacityWait),
     Granted(limits::Reservation),
     Waiting(Box<DirectRound>),
     Answered(Box<DirectRound>),
-    Consumed,
 }
 
 #[derive(Debug)]
@@ -105,7 +119,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
 impl InlineExchange {
     pub(crate) fn waiting(&self) -> bool {
-        matches!(self, Self::Waiting(_) | Self::Capacity(_))
+        matches!(
+            self.phase,
+            Phase::Waiting(_) | Phase::Capacity(_) | Phase::Publishing { .. }
+        )
     }
 
     #[tracing::instrument(
@@ -113,19 +130,38 @@ impl InlineExchange {
         level = "trace",
         name = "dfs.write.exchange",
         skip_all,
-        fields(stage = if matches!(self, Self::Capacity(_)) {
-            "dfs.write.peer_capacity"
-        } else {
-            "dfs.write.exchange"
+        fields(stage = match self.phase {
+            Phase::Capacity(_) => "dfs.write.peer_capacity",
+            Phase::Publishing {..} => "dfs.write.catch_up",
+            _ => "dfs.write.exchange",
         })
     )]
     pub(crate) async fn wait(&mut self, served: Option<&DfsServedRequestScope>) {
-        let mut round = match std::mem::take(self) {
-            Self::Capacity(wait) => {
-                *self = wait.wait().await;
+        let mut round = match std::mem::take(&mut self.phase) {
+            Phase::Capacity(wait) => {
+                if let Some(lease) = wait.wait().await {
+                    self.phase = Phase::Granted(lease);
+                }
                 return;
             }
-            Self::Waiting(round) => round,
+            Phase::Publishing {
+                _lane,
+                mut next,
+                deadline,
+            } => {
+                // The served future owns the original caller deadline.
+                // Maintenance may also have its own operation deadline.
+                match deadline {
+                    Some(end) => {
+                        let _ = tokio::time::timeout_at(end.into(), next.changed()).await;
+                    }
+                    None => {
+                        let _ = next.changed().await;
+                    }
+                }
+                return;
+            }
+            Phase::Waiting(round) => round,
             _ => unreachable!(),
         };
         let until = round
@@ -165,16 +201,35 @@ impl InlineExchange {
                     std::future::pending::<()>().await;
                 }
             };
+            let change = async {
+                match self.configuration.as_mut() {
+                    Some(rx) => rx
+                        .changed()
+                        .await
+                        .ok()
+                        .map(|()| std::sync::Arc::clone(&rx.borrow_and_update())),
+                    None => std::future::pending().await,
+                }
+            };
             let event = tokio::select! {
                 biased;
                 _ = &mut cancelled => break,
+                current = change => {
+                    if current.is_some_and(|snapshot| round.authority_changed(&snapshot)) {
+                        break;
+                    }
+                    if self.configuration.as_ref().is_some_and(|c| c.has_changed().is_err()) {
+                        self.configuration = None;
+                    }
+                    continue;
+                }
                 event = round.fanout.get_mut().unwrap().next_event_async() => event,
                 _ = timer => break,
             };
             let Some(event) = event else { break };
             round.observe(event);
         }
-        *self = Self::Answered(round);
+        self.phase = Phase::Answered(round);
     }
 
     pub(super) fn capture(
@@ -191,6 +246,12 @@ impl InlineExchange {
             .iter()
             .flat_map(|g| g.target_node_ids.iter().cloned())
             .collect::<BTreeSet<_>>();
+        let mut direct = direct;
+        let retry = direct
+            .iter()
+            .filter(|t| !fanout.has_direct_call(t))
+            .cloned()
+            .collect();
         let supporting = direct
             .iter()
             .filter(|t| holders.carries_content_to(t))
@@ -201,7 +262,8 @@ impl InlineExchange {
             .into_iter()
             .collect::<BTreeSet<_>>();
         let confirmed = holders.write.holders.len() - missing.len();
-        *self = Self::Waiting(Box::new(DirectRound {
+        direct.retain(|t| fanout.has_direct_call(t));
+        self.phase = Phase::Waiting(Box::new(DirectRound {
             needed: holders.write.min_commit_replicas.saturating_sub(confirmed),
             write: holders.write.clone(),
             missing,
@@ -214,7 +276,7 @@ impl InlineExchange {
             routed_bodies: Default::default(),
             last_upload: Default::default(),
             hedge: Default::default(),
-            retry: Default::default(),
+            retry,
             requirement: requirement.clone(),
             groups,
             outside,
@@ -224,20 +286,20 @@ impl InlineExchange {
     }
 
     pub(super) fn take_grant(&mut self) -> Option<limits::Reservation> {
-        if !matches!(self, Self::Granted(_)) {
+        if !matches!(self.phase, Phase::Granted(_)) {
             return None;
         }
-        let Self::Granted(lease) = std::mem::take(self) else {
+        let Phase::Granted(lease) = std::mem::take(&mut self.phase) else {
             unreachable!()
         };
         Some(lease)
     }
 
     pub(super) fn take_answers(&mut self) -> Option<Box<DirectRound>> {
-        if !matches!(self, Self::Answered(_)) {
+        if !matches!(self.phase, Phase::Answered(_)) {
             return None;
         }
-        let Self::Answered(round) = std::mem::replace(self, Self::Consumed) else {
+        let Phase::Answered(round) = std::mem::take(&mut self.phase) else {
             unreachable!()
         };
         Some(round)
@@ -245,6 +307,39 @@ impl InlineExchange {
 }
 
 impl DirectRound {
+    /// Only a change of this assignment gives the waiter work. Re-entry
+    /// recomputes the full requirement under current admission.
+    fn authority_changed(&self, snapshot: &crate::DfsConfigurationSnapshot) -> bool {
+        let Some(probe) = self
+            .groups
+            .first()
+            .and_then(|g| g.command.authority_probe.as_ref())
+        else {
+            return false;
+        };
+        let Some(entries) =
+            snapshot.entries(crate::metadata_authority_runtime::DFS_METADATA_AUTHORITY_PREFIX)
+        else {
+            return false;
+        };
+        let shard = &probe.expected_shard;
+        let current = crate::metadata_replica_context_from_authority_entries(
+            entries,
+            &shard.primary_node_id,
+            &shard.file_system_id,
+            &DfsMetadataShardId::new(shard.shard_id.clone()),
+        );
+        match current {
+            Ok(Some(context)) => {
+                context.shard != *shard
+                    || context.pending_membership_handoff.is_some()
+                    || matches!(&self.requirement, DfsMetadataCommitRequirement::WriteSet { write_set, .. } if context.write_set.as_ref() != Some(write_set))
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
     fn command(&self, target: &NodeId) -> Option<&DfsMetadataJournalBatchCommand> {
         self.groups
             .iter()
@@ -457,6 +552,41 @@ impl DirectRound {
                         )
                     })
             })
+    }
+
+    /// A negative answer has the same correlation checks as a positive
+    /// one. Pass the member's actual refusal to the existing keeper.
+    pub(super) fn rejections(
+        &self,
+        rejected: &mut BTreeSet<NodeId>,
+        refusals: &mut BTreeMap<NodeId, crate::DfsMetadataMemberRecordView>,
+        unaligned: &mut BTreeSet<NodeId>,
+    ) {
+        for (peer, reply) in &self.replies {
+            let Some(cmd) = self
+                .routed
+                .get(peer)
+                .filter(|cmd| cmd.request_id == reply.request_id)
+                .or_else(|| self.command(peer))
+            else {
+                continue;
+            };
+            if !matches!(
+                metadata_authority_direct_reply(cmd, reply),
+                MetadataAuthorityDirectReply::Rejected
+            ) {
+                continue;
+            }
+            if let Some(record) = reply.refusing_member_record() {
+                refusals.insert(peer.clone(), record.clone());
+            }
+            if reply.result.rejection_code()
+                == Some(DfsMetadataRejectionCode::EpochAlignmentRequired)
+            {
+                unaligned.insert(peer.clone());
+            }
+            rejected.insert(peer.clone());
+        }
     }
 
     /// Issue sends only through the service. Send a body on failure or

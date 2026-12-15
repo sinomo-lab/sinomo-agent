@@ -2218,6 +2218,14 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         let (authorization, unrecorded_holders) = if recorded_receipt.is_some() {
             (None, Vec::new())
         } else if self.control_plane.is_some() {
+            // Subscribe before sampling the write set. A shrinking set
+            // can release a wait even if a removed member never replies.
+            if let Some(exchange) = self.namespace_execution.inline_write.exchange() {
+                exchange.configuration = self
+                    .publication_provider
+                    .current()
+                    .map(|provider| provider.authority.subscribe_configuration_snapshot());
+            }
             let context = self
                 .retained_metadata_replica_context(&digest.file_system_id, &digest.shard_id)?
                 .ok_or_else(|| crate::DfsError::Metadata {
@@ -2466,7 +2474,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                         || floor != commit_floor
                         || required.iter().ne(required_node_ids.iter()))
                 {
-                    *exchange = crate::service_replica::InlineExchange::Ready;
+                    *exchange = Default::default();
                     return Ok(None);
                 }
                 if write_set.write_set.len() < floor || !required.is_subset(&acknowledged) {

@@ -154,6 +154,23 @@ fn metadata_authority_hedge_command(
     }
 }
 
+fn inline_exchange_pending(
+    shard: &DfsMetadataShardConfig,
+    operation: &DfsMetadataAuthorityOperation,
+) -> DfsError {
+    let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } = operation;
+    DfsError::MetadataCommitOutcomeUnknown {
+        file_system_id: shard.file_system_id.clone(),
+        shard_id: shard.shard_id.clone(),
+        epoch: shard.epoch,
+        operation_id: operation_id.clone(),
+        cause: crate::DfsCommitOutcomeUnknownCause::Interrupted {
+            detail: "inline authority exchange pending".into(),
+        },
+        current_primary_node_id: None,
+    }
+}
+
 /// One named holder outside the required members that an authority round
 /// has asked to confirm its holding.
 #[derive(Clone, Copy, Debug)]
@@ -835,6 +852,55 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if behind.is_empty() && !unaligned.is_empty() {
             return Ok(acknowledged);
         }
+        if self.namespace_execution.inline_write.exchange().is_some() {
+            // Ordinary publication already owns bounded catch-up, snapshot
+            // repair and cursor durability. Ask for its next pass and wait
+            // outside admission. Only a new probe can establish authority.
+            let before = behind
+                .iter()
+                .map(|peer| {
+                    let cursor = self.metadata_replicated_through_sequence_for_target(
+                        peer,
+                        &prepared_batch.shard_id,
+                    )?;
+                    Ok((peer.clone(), cursor))
+                })
+                .collect::<Result<BTreeMap<_, _>, DfsError>>()?;
+            let Some(owner) = self.publication_execution.current() else {
+                return Ok(acknowledged);
+            };
+            let data = sinomo_core::local::SinomoDataDir::new(owner.data_root());
+            let lane = crate::runtime_host::daemon_dfs_metadata_publish_lane_scheduler(
+                &data,
+                &shard.file_system_id,
+                &prepared_batch.shard_id,
+            )
+            .map_err(|error| DfsError::Metadata {
+                message: error.to_string(),
+            })?;
+            let exchange = self
+                .namespace_execution
+                .inline_write
+                .exchange()
+                .expect("admitted exchange");
+            if before
+                .iter()
+                .all(|(peer, cursor)| exchange.catch_up.get(peer).is_some_and(|old| cursor <= old))
+            {
+                return Ok(acknowledged);
+            }
+            exchange.catch_up = before;
+            exchange.phase = inline_exchange::Phase::Publishing {
+                next: lane.subscribe_next_pass(),
+                _lane: lane,
+                deadline,
+            };
+            self.record_message_committed_work(DfsMessageCommittedWork {
+                publish_metadata: true,
+                ..Default::default()
+            });
+            return Err(inline_exchange_pending(shard, operation));
+        }
         for member in behind {
             if !self.catch_up_metadata_authority_member(
                 shard,
@@ -1183,19 +1249,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // cannot authorize publication.
             return Ok(acknowledged_node_ids);
         };
-        let parked = || {
-            let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } = operation;
-            DfsError::MetadataCommitOutcomeUnknown {
-                file_system_id: shard.file_system_id.clone(),
-                shard_id: shard.shard_id.clone(),
-                epoch: shard.epoch,
-                operation_id: operation_id.clone(),
-                cause: crate::DfsCommitOutcomeUnknownCause::Interrupted {
-                    detail: "inline authority exchange pending".into(),
-                },
-                current_primary_node_id: None,
-            }
-        };
         if let Some(mut answers) = self
             .namespace_execution
             .inline_write
@@ -1243,17 +1296,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     return Ok(acknowledged_node_ids);
                 }
                 if !advanced && answers.continue_calls(self) {
-                    *self.namespace_execution.inline_write.exchange().unwrap() =
-                        InlineExchange::Waiting(answers);
-                    return Err(parked());
+                    self.namespace_execution
+                        .inline_write
+                        .exchange()
+                        .unwrap()
+                        .phase = inline_exchange::Phase::Waiting(answers);
+                    return Err(inline_exchange_pending(shard, operation));
                 }
             }
-            // A newer cut can arrive first. Start again at today's certified
-            // prefix with fresh nonces for the unchanged original operation.
-            // A same-cut refusal still uses the ordinary catch-up machinery.
-            if advanced {
-                *self.namespace_execution.inline_write.exchange().unwrap() = InlineExchange::Ready;
+            if !advanced {
+                // Every call ended without complete proof. A refusal
+                // belongs to the normal record, alignment or catch-up
+                // owner. Never start a blocking round on this lane.
+                answers.rejections(rejected_node_ids, refusals, unaligned);
+                return Ok(acknowledged_node_ids);
             }
+            // Re-probe an extending prefix with fresh nonces. The
+            // preparation's original slot and digest remain unchanged.
         }
         let result = (|| {
             let mut targets_by_replicated_through_sequence = BTreeMap::<u64, Vec<NodeId>>::new();
@@ -1284,8 +1343,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Vec::with_capacity(targets_by_replicated_through_sequence.len());
             // A member the change names a holder gets the content of a new
             // write in the same message as the frames.
+            // A restarted inline write may only have the durable binding.
+            // Include it on the first fresh exchange, as on the live path.
+            // A successor without bytes can only ask for holder statements.
+            let inline = self.namespace_execution.inline_write.exchange().is_some();
             let carried_content = match holders.as_deref_mut() {
-                Some(round) if round.carry_content => self.holder_round_carried_content(round),
+                Some(round) if round.carry_content || inline => {
+                    self.holder_round_carried_content(round)
+                }
                 _ => None,
             };
             for (replicated_through_sequence, target_node_ids) in
@@ -1299,6 +1364,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 if metadata_authority_deadline_passed(operation_deadline) {
                     return Ok(acknowledged_node_ids);
                 }
+                #[cfg(test)]
+                let target_batch = target_batch.filter(|_| {
+                    let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
+                        operation;
+                    !crate::inline_preparation::WITHHOLD_AUTHORITY_SUFFIX.with(|slot| {
+                        slot.borrow().as_ref().is_some_and(|(id, withheld)| {
+                            id == operation_id
+                                && !withheld.swap(true, std::sync::atomic::Ordering::AcqRel)
+                        })
+                    })
+                });
                 let Some(target_batch) = target_batch else {
                     #[cfg(any(test, feature = "test-support"))]
                     if diagnostic_root.is_some() {
@@ -1412,17 +1488,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .inline_write
                 .exchange()
                 .and_then(InlineExchange::take_grant);
-            let eligible = matches!(
-                self.namespace_execution.inline_write.exchange(),
-                Some(InlineExchange::Ready)
-            ) && matches!(
-                requirement,
-                DfsMetadataCommitRequirement::WriteSet {
-                    intent_w: 1 | 2,
-                    ..
-                }
-            ) && lagging_node_ids.is_empty()
+            let eligible = self.namespace_execution.inline_write.exchange().is_some()
+                && matches!(
+                    requirement,
+                    DfsMetadataCommitRequirement::WriteSet {
+                        intent_w: 1 | 2,
+                        ..
+                    }
+                )
                 && holders.is_some();
+            if eligible && !lagging_node_ids.is_empty() {
+                // The bounded suffix cannot reach this member. Let the
+                // ordinary publisher advance it before probing everybody.
+                return Ok(acknowledged_node_ids);
+            }
             // Charge the whole foreign set before starting even one call.
             // Recovery is separately bounded and never queues behind clients.
             let mut detach = eligible;
@@ -1445,13 +1524,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         granted.take(),
                     ) {
                         Ok(lease) => {
-                            detach = lease.is_some();
+                            if lease.is_none() {
+                                lagging_node_ids.extend(
+                                    authority_groups
+                                        .iter()
+                                        .flat_map(|g| g.target_node_ids.iter().cloned()),
+                                );
+                                return Ok(acknowledged_node_ids);
+                            }
                             reservation = lease;
                         }
                         Err(wait) => {
-                            *self.namespace_execution.inline_write.exchange().unwrap() =
-                                InlineExchange::Capacity(wait);
-                            return Err(parked());
+                            self.namespace_execution
+                                .inline_write
+                                .exchange()
+                                .unwrap()
+                                .phase = inline_exchange::Phase::Capacity(wait);
+                            return Err(inline_exchange_pending(shard, operation));
                         }
                     }
                 } else {
@@ -1471,16 +1560,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 // receives its prepare over the ordinary routed path below.
                 .unwrap_or(None);
             if detach
+                && !authority_groups.is_empty()
                 && let Some(round) = holders.as_deref_mut()
-                && fanout.as_ref().is_some_and(|f| {
-                    f.in_flight() > 0
-                        && authority_groups
-                            .iter()
-                            .flat_map(|g| &g.target_node_ids)
-                            .all(|t| f.has_direct_call(t))
-                })
             {
-                let mut fanout = fanout.take().expect("all direct calls started");
+                let Some(mut fanout) = fanout.take() else {
+                    return Ok(acknowledged_node_ids);
+                };
                 let outside = self.start_outside_holders(round, &mut fanout)?;
                 let exchange = self
                     .namespace_execution
@@ -1496,7 +1581,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     hedge_after,
                     reservation,
                 );
-                return Err(parked());
+                return Err(inline_exchange_pending(shard, operation));
             }
             // Hedges and routed re-sends back off to the network's own
             // liveness interval; neither ends a call.

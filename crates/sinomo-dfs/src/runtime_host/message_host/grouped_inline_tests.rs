@@ -80,6 +80,11 @@ fn concurrent_inline_conflicts_wait_without_blocking_unrelated_work() {
 }
 
 #[test]
+fn concurrent_inline_reprobes_after_an_ordinary_publisher_pass() {
+    grouped_overwrites("inline-catch-up", Interrupt::CatchUp);
+}
+
+#[test]
 fn concurrent_inline_direct_silence_allows_an_exact_routed_answer() {
     grouped_overwrites("inline-hedge", Interrupt::Hedge);
 }
@@ -152,6 +157,7 @@ enum Interrupt {
     Conflicts,
     Aliases,
     Hedge,
+    CatchUp,
     LostRound,
     Stalled,
     Budget,
@@ -525,26 +531,29 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             });
             (gate, observed)
         });
-        let mut before_delivery = matches!(interrupt, Interrupt::Delivery | Interrupt::Stalled)
-            .then(|| {
-                let gate = Arc::new(tokio::sync::Semaphore::new(0));
-                let (reached, observed) = mpsc::channel();
-                native.install_fault(crate::test_runtime::FaultRule {
-                    source: Some(primary.clone()),
-                    target: Some(member.clone()),
-                    route: (interrupt == Interrupt::Stalled)
-                        .then(|| crate::DFS_METADATA_JOURNAL_BATCH_ROUTE.into()),
-                    call_id: None,
-                    origin: None,
-                    remaining_hits: 32,
-                    action: crate::test_runtime::FaultAction::PauseAuthorityDelivery {
-                        operation_id: op_a.clone(),
-                        reached,
-                        gate: gate.clone(),
-                    },
-                });
-                (gate, observed)
+        let mut before_delivery = matches!(
+            interrupt,
+            Interrupt::Delivery | Interrupt::Stalled | Interrupt::CatchUp
+        )
+        .then(|| {
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let (reached, observed) = mpsc::channel();
+            native.install_fault(crate::test_runtime::FaultRule {
+                source: Some(primary.clone()),
+                target: Some(member.clone()),
+                route: (interrupt == Interrupt::Stalled)
+                    .then(|| crate::DFS_METADATA_JOURNAL_BATCH_ROUTE.into()),
+                call_id: None,
+                origin: None,
+                remaining_hits: 32,
+                action: crate::test_runtime::FaultAction::PauseAuthorityDelivery {
+                    operation_id: op_a.clone(),
+                    reached,
+                    gate: gate.clone(),
+                },
             });
+            (gate, observed)
+        });
         let hold_b = matches!(interrupt, Interrupt::HoldBoth | Interrupt::Simultaneous)
             .then(|| hold_reply(&base_b.object_id, "write-b"));
         let pending = |id: &str| {
@@ -598,6 +607,33 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 action: crate::test_runtime::FaultAction::LoseReplyAfterDispatch,
             });
         }
+        let withheld = Arc::new(AtomicBool::new(false));
+        let publisher = (interrupt == Interrupt::CatchUp).then(|| {
+            let operation_id = op_a.clone();
+            let withheld = Arc::clone(&withheld);
+            install_daemon_dfs_pre_dispatch_test_hook(
+                data,
+                Arc::new(move |point, cmd, _| {
+                    use crate::inline_preparation::WITHHOLD_AUTHORITY_SUFFIX;
+                    match point {
+                        DaemonDfsPreDispatchTestPoint::BeforeExecute { .. }
+                            if cmd.is_some_and(|cmd| cmd.request_id == "a") =>
+                        {
+                            // Withhold the foreground suffix once. The ordinary
+                            // publisher must use actual frames and its own ACKs.
+                            WITHHOLD_AUTHORITY_SUFFIX.with(|slot| {
+                                *slot.borrow_mut() = Some((operation_id.clone(), withheld.clone()))
+                            });
+                        }
+                        DaemonDfsPreDispatchTestPoint::AfterReport { .. } => {
+                            WITHHOLD_AUTHORITY_SUFFIX.with(|slot| slot.borrow_mut().take());
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                }),
+            )
+        });
         let a = if interrupt == Interrupt::Budget {
             let request = crate::routes::with_dfs_request_budget(
                 crate::dfs_message_rpc_request(&first).unwrap(),
@@ -638,6 +674,32 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("A reached receiver");
         let seq = pending(&op_a);
+        if let Some(publisher) = publisher {
+            assert!(withheld.load(Ordering::Acquire));
+            // No authority probe has reached the member. Its copy of
+            // this prepare came through ordinary journal replication.
+            let held = native
+                .node_metadata(member)
+                .unwrap()
+                .prepared_operation_record(&op_a)
+                .unwrap()
+                .expect("the publisher sent A's hidden frame");
+            assert_eq!(held.digest.prepare_sequence, seq);
+            assert_eq!(held.status, DfsPreparedOperationStatus::Prepared);
+            drop(publisher);
+            let (gate, _) = before_delivery.take().unwrap();
+            gate.add_permits(32);
+            held_a
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the member certified the fresh probe");
+        }
+        if interrupt == Interrupt::Generation {
+            // Occupy both return paths before any later prefix can
+            // trigger a retry. Only a change of authority can wake A.
+            held_a
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the alternate route reached the old generation");
+        }
         if interrupt == Interrupt::LostRound {
             // The direct call and its routed confirmation have both
             // reached the receiver. Lose both actual replies. Withhold

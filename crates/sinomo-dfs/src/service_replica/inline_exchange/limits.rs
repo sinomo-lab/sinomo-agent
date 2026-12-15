@@ -67,11 +67,8 @@ pub(crate) struct CapacityWait {
 }
 
 impl CapacityWait {
-    pub(super) async fn wait(self) -> InlineExchange {
-        match self.granted.await {
-            Ok(reservation) => InlineExchange::Granted(reservation),
-            Err(_) => InlineExchange::Ready,
-        }
+    pub(super) async fn wait(self) -> Option<Reservation> {
+        self.granted.await.ok()
     }
 }
 
@@ -233,9 +230,7 @@ mod tests {
             // even before it resumes. Losing that waiter returns the grant.
             assert!(reserve(&[&free], limit).is_err());
             drop(blocked);
-            let InlineExchange::Granted(slot) = next.wait().await else {
-                panic!("no grant")
-            };
+            let slot = next.wait().await.expect("granted");
             assert!(reserve(&[&full], limit).is_err());
             drop(slot);
             drop(reserve(&[&full, &free], limit).unwrap());

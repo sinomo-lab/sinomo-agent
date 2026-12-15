@@ -19,6 +19,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 #[cfg(test)]
 thread_local! {
     pub(crate) static AFTER_INLINE_FANOUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static WITHHOLD_AUTHORITY_SUFFIX: std::cell::RefCell<Option<(String, Arc<AtomicBool>)>> = const { std::cell::RefCell::new(None) };
     pub(crate) static AFTER_GROUP_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -778,7 +779,14 @@ pub(crate) fn independent_body(record: &crate::DfsPreparedOperationRecord) -> bo
     else {
         return false;
     };
-    if record.expected_journal_sequence.is_some()
+    // Recovery derives the same bounded window from the durable body.
+    // A compact namespace completion alone says nothing about payload size.
+    if !matches!(intent.policy.min_commit_replicas, 1 | 2)
+        || !intent
+            .content_size_bytes
+            .is_some_and(|size| (1..=INLINE_BLOB_SMALL_LIMIT_BYTES).contains(&size))
+        || target.content_size_bytes != intent.content_size_bytes
+        || record.expected_journal_sequence.is_some()
         || record.journal_operation_id.is_some()
         || record.transaction.file_version_pins.is_some()
         || !record.transaction.extension_expectations.is_empty()
