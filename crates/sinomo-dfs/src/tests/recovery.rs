@@ -241,14 +241,22 @@ fn recovery_hydration_skips_fully_repaired_committed_pending_write() {
     );
     assert!(owner_dfs.writes.pending_writes.is_empty());
     assert!(owner_dfs.coordinator().repair_jobs().is_empty());
+    // The registered primary sends the notification after commit.
+    // Its caller can already observe both receipts while that RPC runs.
+    let lost = runtime
+        .wait_for_lost_rpc(
+            &owner,
+            &replica,
+            crate::DFS_DATA_COMMIT_VERSION_ROUTE,
+            sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+        )
+        .expect("the primary's promotion lost its reply");
     assert!(
         runtime
             .rpc_observations()
             .iter()
-            .any(|event| event.source == owner
-                && event.target == replica
-                && event.route == crate::DFS_DATA_COMMIT_VERSION_ROUTE
-                && event.phase == crate::test_support::DfsTestRpcPhase::EndedWithoutResponse),
+            .any(|event| event.call_id == lost
+                && event.phase == crate::test_support::DfsTestRpcPhase::AfterDispatch),
         "the lost response must follow actual native receiver execution"
     );
     let peer = runtime.client(&replica).unwrap();

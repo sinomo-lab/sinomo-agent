@@ -200,6 +200,8 @@ impl DfsTestRuntime {
                 nodes: Mutex::new(BTreeMap::new()),
                 faults: Mutex::new(Vec::new()),
                 observations: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                rpc_ended_without_response: std::sync::Condvar::new(),
                 observation_checkpoints: Mutex::new(Vec::new()),
                 transfers: Mutex::new(Vec::new()),
                 partitions: Mutex::new(BTreeMap::new()),
