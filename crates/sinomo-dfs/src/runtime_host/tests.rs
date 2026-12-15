@@ -2322,6 +2322,8 @@ impl NativeOwnedBackgroundRepairFixture {
                 "ordinary empty placement Apply must settle within the original setup budget"
             );
             remaining_maintenance_turns -= 1;
+            let deadline =
+                std::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
             let tick = match native
                 .maintenance_tick(&source, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
             {
@@ -2334,6 +2336,23 @@ impl NativeOwnedBackgroundRepairFixture {
                 tick.outcome
             );
             assert_eq!(tick.omitted_kv_event_count, 0);
+            // The component also drives this job. A limited turn may
+            // return with its continuation still running. Observe its
+            // publication within this turn's budget before asking again.
+            if matches!(
+                tick.outcome,
+                Ok(DaemonDfsMaintenanceTickOutcome::Completed {
+                    reached_limit: true
+                })
+            ) {
+                native
+                    .wait_placement_job_finished(
+                        &source,
+                        &placement,
+                        deadline.saturating_duration_since(std::time::Instant::now()),
+                    )
+                    .unwrap();
+            }
         }
         let captured = native
             .capture_checkpointed_background_repairs(&source, 32)
@@ -9522,6 +9541,9 @@ fn daemon_dfs_peer_membership_refresh_reuses_resident_lane() {
     assert!(!withdrawn.peer_node_ids.contains(&added));
     held_projection.release_held_publication();
     drop(held_projection);
+    // Finish the delayed withdrawal before checking whether a subsequent
+    // provider addition keeps this particular service lane resident.
+    native.wait_published_configuration_current(&local).unwrap();
     assert!(evict_daemon_dfs_message_service_cache(&data_dir).unwrap());
     let lookup =
         |native: &crate::test_runtime::DfsTestRuntime, request_id: &str, frame_id, path: &str| {

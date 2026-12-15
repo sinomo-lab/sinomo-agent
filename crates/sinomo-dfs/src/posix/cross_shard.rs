@@ -2933,11 +2933,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     })),
                 };
             }
-            if let Some(current) = self.namespace_job(&job.job_id)?
-                && current.status != DfsNamespaceJobStatus::Running
-            {
-                return Ok(current);
-            }
+            let running_origin = match self.namespace_job(&job.job_id)? {
+                Some(current) if current.status != DfsNamespaceJobStatus::Running => {
+                    return Ok(current);
+                }
+                Some(current) => current.origin,
+                None => None,
+            };
             match outcome {
                 Ok(()) => {
                     self.keep_job_answers(&mut job);
@@ -2988,6 +2990,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Err(error @ (DfsPosixError::Dfs(_) | DfsPosixError::Metadata(_))) => {
                     // Transport or internal failure: the saga stays running
                     // (and the path stays locked) so maintenance resumes it.
+                    // Even a retry refused before source capture still owns
+                    // its original frame. Keep that request Pending when the
+                    // step leaves no new job row to record this ownership.
+                    if let (Some(origin), Some(request)) =
+                        (running_origin, self.namespace_execution.request())
+                        && origin.matches_request(request)
+                    {
+                        self.namespace_execution.record_job();
+                    }
                     job.pending_frames.push(frame.clone());
                     // Child adoption and finalization leave their original
                     // frame durable until success. Rewriting it here would

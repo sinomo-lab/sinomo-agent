@@ -930,6 +930,16 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         ))
     }
     fn list_prepared_operations(&self) -> Result<Vec<crate::DfsPreparedOperationRecord>>;
+    /// Check indexed write reservations before admitting a conflicting
+    /// namespace change, a sync or an observation on a newer authority.
+    /// A candidate may prepare content before its sibling's parent update.
+    fn prepared_write_blocks_namespace(
+        &self,
+        shard: &crate::DfsMetadataShardConfig,
+        command: &crate::DfsNamespaceCommand,
+        preparing_content: bool,
+    ) -> Result<bool>;
+
     /// Read only the prepared bodies reserving this operation's footprint.
     /// This grants no authority to resolve them; the native author must use
     /// the existing guarded recovery path with the original body/readset.
@@ -982,6 +992,16 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         _payload: crate::metadata_records::DfsPreparedOperationPayload,
         _source: Option<&crate::source_adoption::DfsSourceAdoptionWitness>,
     ) -> Result<crate::metadata_records::DfsPreparedOperationDigest>;
+
+    /// A backend without a paired writer prepares only the first
+    /// operation. The other admitted caller continues independently.
+    fn prepare_with_inline_successor(
+        &mut self,
+        payload: crate::DfsPreparedOperationPayload,
+        _successor: Box<crate::publication_guard::InlineSuccessor>,
+    ) -> Result<crate::DfsPreparedOperationDigest> {
+        self.prepare_operation(payload, None)
+    }
 
     fn prepared_operation_digest(
         &self,

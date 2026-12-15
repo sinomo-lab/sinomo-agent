@@ -1233,6 +1233,8 @@ impl Service for DfsService {
                     {
                         crate::test_runtime::pause_decoded_write_commit_publication(&command).await?;
                     }
+                    #[cfg(test)]
+                    let held = crate::test_runtime::authority_reply_gate(&command);
                     let may_have_deferred_materialization =
                         command.durable_replication.is_some() || command.authority_probe.is_some();
                     let materialize_shard_id = command.batch.shard_id.clone();
@@ -1280,6 +1282,12 @@ impl Service for DfsService {
                             )
                             .await
                             .map_err(service_error)?;
+                        #[cfg(test)]
+                        if let Some(hold) = held
+                            && response.verified_authority_probe_id.is_some()
+                        {
+                            hold.pause().await?;
+                        }
                         ctx.respond_value(DFS_METADATA_JOURNAL_BATCH_ROUTE, response)?;
                         operation_metrics.succeed();
                         return Ok(ServiceDisposition::Continue);
@@ -1310,6 +1318,12 @@ impl Service for DfsService {
                             (*data_dir).clone(),
                             materialize_shard_id,
                         );
+                    }
+                    #[cfg(test)]
+                    if let Some(hold) = held
+                        && response.verified_authority_probe_id.is_some()
+                    {
+                        hold.pause().await?;
                     }
                     ctx.respond_value(DFS_METADATA_JOURNAL_BATCH_ROUTE, response)?;
                 }
@@ -1512,6 +1526,19 @@ impl Service for DfsDataPlaneService {
                             crate::test_runtime::pause_decoded_write_commit_publication(batch).await?;
                         }
                     }
+                    #[cfg(test)]
+                    let held = match &command.routed_message.message {
+                        crate::DfsNetworkMessage::MetadataJournalBatch(batch) => {
+                            crate::test_runtime::authority_reply_gate(batch)
+                        }
+                        crate::DfsNetworkMessage::StageBlob(stage) => {
+                            crate::test_runtime::write_reply_gate(&format!(
+                                "write:{}",
+                                stage.intent_id
+                            ))
+                        }
+                        _ => None,
+                    };
                     let message_response = service
                         .host
                         .handle_message(
@@ -1524,6 +1551,10 @@ impl Service for DfsDataPlaneService {
                         )
                         .await
                         .map_err(service_error)?;
+                    #[cfg(test)]
+                    if let Some(hold) = held {
+                        hold.pause().await?;
+                    }
                     if let Some(attachment) = message_response.attachment {
                         let response = crate::body_rpc::encode_dfs_attachment_message_rpc_response(
                             route,
@@ -2399,7 +2430,22 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_dfs_status_reuses_the_process_data_plane_host() {
+        use sinomo_core::cluster::ClusterKvPathsExt;
         let (mut runtime, node, data_dir, host) = native_surface_fixture("native-host-status");
+        // This bounded observation must fail immediately when this exact
+        // Raft store is checked out. Require a complete subsequent response
+        // from the same host within the original request window.
+        let storage_busy = format!(
+            "metadata shard storage observation unavailable: {}",
+            crate::DfsError::from(sinomo_core::kv::KvError::Busy {
+                path: ClusterPaths::new(&data_dir)
+                    .kv_paths()
+                    .raft_wal_paths(&node)
+                    .root
+                    .display()
+                    .to_string(),
+            })
+        );
         let registry =
             register_services_with_data_plane_host(ServiceRegistry::builder(), host).build();
         let deadline = tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
@@ -2415,7 +2461,8 @@ mod tests {
                 response.decode_body().expect("decode actual hosted status");
             let updating = !status.incomplete_reasons.is_empty()
                 && status.incomplete_reasons.iter().all(|reason|
-                    reason == "network error: DFS runtime network error at DFS message cache root identity: bounded DFS status unavailable while the resident generation cache is being updated"
+                    reason == &storage_busy
+                    || reason == "network error: DFS runtime network error at DFS message cache root identity: bounded DFS status unavailable while the resident generation cache is being updated"
                     || reason == "network error: bounded DFS status unavailable while the resident generation cache is being updated");
             if updating {
                 assert!(

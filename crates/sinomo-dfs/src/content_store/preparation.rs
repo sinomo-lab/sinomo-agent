@@ -96,6 +96,13 @@ impl LocalContentStore {
     }
 
     pub(super) fn prepare_version_if_missing(&self, object_id: &str, version: &str) -> Result<()> {
+        // No catalog data is read when the import is complete. Share
+        // the lifecycle fence with physical appends during that check.
+        if let Some(_lease) = self.inline_lifecycle_read()?
+            && self.pending_inventory_under_owner()?.is_none()
+        {
+            return Ok(());
+        }
         let needed = {
             let _owner = self.content_mutation_guard()?;
             // Only a pending import can supply missing data. Otherwise leave
@@ -114,6 +121,13 @@ impl LocalContentStore {
 
     pub(super) fn prepare_blob_if_missing(&self, hash: &str) -> Result<()> {
         if hash == intrinsic_empty_content_hash() {
+            return Ok(());
+        }
+        // No catalog data is read when the import is complete. Share
+        // the lifecycle fence with physical appends during that check.
+        if let Some(_lease) = self.inline_lifecycle_read()?
+            && self.pending_inventory_under_owner()?.is_none()
+        {
             return Ok(());
         }
         let needed = {

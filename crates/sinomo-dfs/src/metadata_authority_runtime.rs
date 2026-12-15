@@ -254,6 +254,18 @@ where
         }
     }
 
+    /// Borrow only a live authority owner. Routing cannot create a
+    /// generation or attach a different observer to it.
+    pub(crate) fn existing(
+        &self,
+        key: &K,
+    ) -> Result<Option<Arc<DfsMetadataAuthorityRuntime>>, DfsError> {
+        let runtimes = self.runtimes.lock().map_err(|_| DfsError::Network {
+            message: format!("{} lock poisoned", self.name),
+        })?;
+        Ok(runtimes.get(key).and_then(Weak::upgrade))
+    }
+
     pub fn runtime(&self, key: K) -> Result<(Arc<DfsMetadataAuthorityRuntime>, bool), DfsError> {
         let mut runtimes = self.runtimes.lock().map_err(|_| DfsError::Network {
             message: format!("{} lock poisoned", self.name),

@@ -58,6 +58,9 @@ pub(crate) enum DfsRepairAttemptOutcome {
     /// The slot moved past the attempt's plan: re-plan at once, no backoff,
     /// once per slot generation.
     Superseded,
+    /// A prepared write owns the object. Its release changes the
+    /// missing replica's indexed publication eligibility.
+    AwaitingWrite,
     /// A rejected reply or a failed send: back off.
     Failed,
     /// Dispatch refused because the local authority view has not caught up
@@ -82,8 +85,8 @@ enum Phase {
     /// The target is unreachable; only a reachability change releases it.
     Parked,
     AwaitingAuthority,
-    /// Live demand without an owner intent: the pass asked for an owner, and
-    /// the object's next index change, which brings one, releases it.
+    /// Enrollment or receipt publication depends on the next index
+    /// change for this object, including release of a prepared write.
     AwaitingOwner,
 }
 
@@ -506,7 +509,11 @@ impl DfsRepairScheduler {
         };
         match outcome {
             DfsRepairAttemptOutcome::Settled => self.forget(key),
-            DfsRepairAttemptOutcome::Superseded => self.set_phase(key, Phase::Ready),
+            // Re-read before parking. The reservation may already have
+            // ended and its index change may precede this delayed outcome.
+            DfsRepairAttemptOutcome::AwaitingWrite | DfsRepairAttemptOutcome::Superseded => {
+                self.set_phase(key, Phase::Ready)
+            }
             DfsRepairAttemptOutcome::AwaitingAuthority => {
                 self.set_phase(key, Phase::AwaitingAuthority)
             }
@@ -764,16 +771,13 @@ impl DfsRepairScheduler {
                     continue;
                 };
                 if !need.is_dispatchable(now) {
-                    // Live demand without any owner asks for one and stays
-                    // tracked until a change to its need: the owner's
-                    // enrollment, or the end of the unfinished write that
-                    // blocks enrollment, which is part of the need. While
-                    // that write runs, enrollment would decline: nothing is
-                    // asked. Anything else the index no longer makes
-                    // dispatchable is dropped: the change that makes it so
-                    // again brings it back.
-                    if need.owner_intent_id.is_none() && need.root.is_live(now) {
-                        if need.enrollment_blocked_by.is_none() {
+                    // A write that reserves the object also blocks
+                    // enrollment. Keep its existing owner if it has one.
+                    // Both enrollment and release change the indexed need.
+                    if (need.publication_reserved || need.owner_intent_id.is_none())
+                        && need.root.is_live(now)
+                    {
+                        if !need.publication_reserved && need.enrollment_blocked_by.is_none() {
                             ownerless.insert((key.0.clone(), key.1.clone()));
                         }
                         self.set_phase(&key, Phase::AwaitingOwner);

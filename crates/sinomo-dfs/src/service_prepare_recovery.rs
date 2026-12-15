@@ -10,6 +10,15 @@ use time::OffsetDateTime;
 
 use crate::*;
 
+/// How maintenance left a prepared namespace write. A live caller
+/// continues on its own. A deferred body still needs a recovery pass,
+/// even when a different exchange frees capacity later in this pass.
+pub(crate) enum BrowserWriteRecovery {
+    Ordinary,
+    Handled,
+    Pending,
+}
+
 /// Result of one pass over durable prepares.
 pub(crate) struct DfsPreparedRecoveryPass {
     /// False when cancellation stopped the pass, or a body's commit outcome
@@ -42,6 +51,7 @@ fn recovery_refusal_is_retryable(file_system_id: &DfsFileSystemId, error: &DfsEr
         | DfsError::CommitContentRepairPending { .. }
         | DfsError::StaleOwnerEpoch { .. }
         | DfsError::Busy { .. }
+        | DfsError::ReceiptPublicationReserved { .. }
         | DfsError::PlacementPermitBusy { .. }
         | DfsError::ShardStorageClosed { .. }
         | DfsError::MountedMutationOutboxBusy { .. }
@@ -145,6 +155,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn recover_durable_namespace_prepares_pass_outside_pending_handoffs(
         &mut self,
         should_cancel: &(dyn Fn() -> bool + Sync),
+        can_yield: bool,
+        independent: &mut BTreeSet<(DfsObjectId, String, DfsVersion)>,
     ) -> Result<DfsPreparedRecoveryPass, DfsError> {
         let Some(backend) = self.metadata_backend.as_ref() else {
             return Ok(DfsPreparedRecoveryPass {
@@ -177,7 +189,236 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 records.push(record);
             }
         }
-        self.recover_prepared_operations_pass(records, should_cancel)
+        if self.replication.recovery_exchanges.is_empty()
+            && !self
+                .publication_execution
+                .current()
+                .is_some_and(|owner| owner.concurrent_inline_enabled())
+        {
+            return self.recover_prepared_operations_pass(records, should_cancel);
+        }
+        // The intent scan and hydration share one live exchange. A newer
+        // epoch can list both the retiring prepare and its replacement.
+        // Only the original drives recovery of that pair in this pass.
+        sort_prepared_operations(&mut records);
+        let mut remaining = Vec::new();
+        let mut handled = BTreeSet::new();
+        let mut first_unknown = None;
+        let mut first_retryable = None;
+        let mut pending = false;
+        for record in records {
+            if should_cancel() {
+                return Ok(DfsPreparedRecoveryPass {
+                    completed: false,
+                    first_unsettled: first_unknown,
+                });
+            }
+            if let Some(intent) = &record.terminal_intent {
+                let key = (record.shard_id.clone(), intent.intent_id.clone());
+                if handled.contains(&key)
+                    && crate::metadata_records::recovered_operation_id(
+                        &record.operation_id,
+                        record.owner_epoch,
+                    )
+                    .is_some()
+                    && record
+                        .completed_request_completion
+                        .as_ref()
+                        .is_some_and(|c| crate::posix::owner_write::proves_completion(&record, c))
+                {
+                    continue;
+                }
+                match self.recover_browser_write_step(&record, can_yield) {
+                    Ok(BrowserWriteRecovery::Ordinary) => {}
+                    Ok(step) => {
+                        // The intent table also contains the opening of
+                        // each sealed write. Its projection pass must not
+                        // start a second recovery or staging driver.
+                        independent.insert((
+                            intent.object_id.clone(),
+                            intent.intent_id.clone(),
+                            intent.target_version.clone(),
+                        ));
+                        pending |= matches!(step, BrowserWriteRecovery::Pending);
+                        handled.insert(key);
+                        continue;
+                    }
+                    Err(error) if error.is_commit_outcome_unknown() => {
+                        // A failed exchange still owns its rows. Give other
+                        // operations their own chance at the durable cut.
+                        handled.insert(key);
+                        let cancelled = error.is_cancellation();
+                        first_unknown.get_or_insert(error);
+                        if cancelled {
+                            return Ok(DfsPreparedRecoveryPass {
+                                completed: false,
+                                first_unsettled: first_unknown,
+                            });
+                        }
+                        continue;
+                    }
+                    Err(error) if recovery_refusal_is_retryable(&record.file_system_id, &error) => {
+                        handled.insert(key);
+                        first_retryable.get_or_insert(error);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            remaining.push(record);
+        }
+        self.replication
+            .recovery_exchanges
+            .retain(|key, _| handled.contains(key));
+        let mut pass = self.recover_prepared_operations_pass(remaining, should_cancel)?;
+        // An unknown commit in either part of the pass takes precedence
+        // over a retryable refusal.
+        pass.first_unsettled = first_unknown.or_else(|| match pass.first_unsettled {
+            Some(error) if error.is_commit_outcome_unknown() => Some(error),
+            other => first_retryable.or(other),
+        });
+        pass.completed &= pass.first_unsettled.is_none() && !pending;
+        Ok(pass)
+    }
+
+    /// Only maintenance can park without a caller. Keep the same response
+    /// owner across the intent scan and hydration: either can encounter
+    /// the original operation or its successor's replacement first.
+    pub(crate) fn recover_browser_write_step(
+        &mut self,
+        record: &DfsPreparedOperationRecord,
+        can_yield: bool,
+    ) -> Result<BrowserWriteRecovery, DfsError> {
+        use crate::inline_preparation::InlineWrite;
+        use tokio::sync::oneshot::{channel, error::TryRecvError};
+        let Some(data) = self
+            .publication_execution
+            .current()
+            .filter(|owner| {
+                owner.concurrent_inline_enabled() || !self.replication.recovery_exchanges.is_empty()
+            })
+            .map(|owner| sinomo_core::local::SinomoDataDir::new(owner.data_root()))
+        else {
+            return Ok(BrowserWriteRecovery::Ordinary);
+        };
+        if self
+            .publication_execution
+            .current()
+            .is_some_and(|owner| owner.serves_prepare(&record.digest))
+        {
+            return Ok(BrowserWriteRecovery::Handled);
+        }
+        if !crate::inline_preparation::independent_body(record)
+            || !record
+                .completed_request_completion
+                .as_ref()
+                .is_some_and(|completion| {
+                    crate::posix::owner_write::proves_completion(record, completion)
+                })
+        {
+            return Ok(BrowserWriteRecovery::Ordinary);
+        }
+        let Some(intent) = &record.terminal_intent else {
+            return Ok(BrowserWriteRecovery::Ordinary);
+        };
+        if self.recovery_is_held(&record.digest) {
+            return Ok(BrowserWriteRecovery::Handled);
+        }
+        if !self
+            .retained_metadata_replica_context(&record.file_system_id, &record.shard_id)?
+            .is_some_and(|context| {
+                context.shard.primary_node_id == self.node_id
+                    && context.write_set.is_some()
+                    && context.pending_membership_handoff.is_none()
+                    && context.shard.epoch >= record.owner_epoch
+            })
+        {
+            return Ok(BrowserWriteRecovery::Ordinary);
+        }
+        if !can_yield {
+            // A synchronous rebind must rebuild its complete visible
+            // projection now. Only the host maintenance turn can park
+            // an exchange and consume its wake. Reservations and old-
+            // epoch read fences remain in the durable tables throughout.
+            crate::runtime_host::request_daemon_dfs_maintenance_reconciliation(
+                &crate::runtime_host::DfsRuntimePaths::new(&data),
+            )
+            .map_err(|error| DfsError::Metadata {
+                message: error.to_string(),
+            })?;
+            return Ok(BrowserWriteRecovery::Handled);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(BrowserWriteRecovery::Ordinary);
+        };
+        let id = (record.shard_id.clone(), intent.intent_id.clone());
+        let pending = &mut self.replication.recovery_exchanges;
+        if pending.len() >= 2 && !pending.contains_key(&id) {
+            // A finished round wakes the pass. Do not start an additional
+            // synchronous exchange under the lane while capacity is full.
+            return Ok(BrowserWriteRecovery::Pending);
+        }
+        let exchange = match pending.get_mut(&id).map(|rx| rx.try_recv()) {
+            Some(Err(TryRecvError::Empty)) => return Ok(BrowserWriteRecovery::Pending),
+            Some(Ok(answer)) => answer,
+            _ => Default::default(),
+        };
+        pending.remove(&id);
+        let previous = std::mem::replace(
+            &mut self.namespace_execution.inline_write,
+            InlineWrite::Recovering(exchange),
+        );
+        let outcome = self.recover_one_prepared_operation(record.clone());
+        let active = std::mem::replace(&mut self.namespace_execution.inline_write, previous);
+        if let InlineWrite::Recovering(mut exchange) = active
+            && exchange.waiting()
+        {
+            // The new task can run before this maintenance pass returns.
+            // It retains only a release receiver, never the admission itself.
+            let mut released = self
+                .publication_execution
+                .current()
+                .and_then(|owner| owner.recovery_release())
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "prepared write recovery lost its execution admission".into(),
+                })?;
+            let (mut tx, rx) = channel();
+            self.replication.recovery_exchanges.insert(id, rx);
+            runtime.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = released.changed() => {}
+                }
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = exchange.wait(None) => {}
+                }
+                if tx.send(exchange).is_ok() {
+                    let paths = crate::runtime_host::DfsRuntimePaths::new(&data);
+                    if let Err(error) =
+                        crate::runtime_host::request_daemon_dfs_maintenance_reconciliation(&paths)
+                    {
+                        tracing::debug!(%error, "prepared write recovery wake failed");
+                    }
+                }
+            });
+            Ok(BrowserWriteRecovery::Pending)
+        } else {
+            // Only a refusal of the durable body itself can put it on
+            // hold. Admission and exchange setup errors still reach the owner.
+            if let Err(error) = outcome {
+                if error.is_commit_outcome_unknown()
+                    || error.is_cancellation()
+                    || recovery_refusal_is_retryable(&record.file_system_id, &error)
+                {
+                    return Err(error);
+                }
+                self.hold_refused_prepare(&record.digest, &error);
+            }
+            Ok(BrowserWriteRecovery::Handled)
+        }
     }
 
     /// [`Self::recover_durable_namespace_prepares_pass`] over the durable
@@ -215,13 +456,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             // A body recovery refused under this record waits for an event
             // that can change that; this pass leaves it.
-            if crate::prepare_recovery_holds::is_held(&self.node_id, &record.digest)
-                && crate::prepare_recovery_holds::held_under(
-                    &self.node_id,
-                    &record.digest,
-                    self.recovery_record(&record.digest).as_ref(),
-                )
-            {
+            if self.recovery_is_held(&record.digest) {
                 continue;
             }
             // A destination's adoption prepare is recovered when its move's
@@ -261,6 +496,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         pass.completed = pass.first_unsettled.is_none() && !should_cancel();
         Ok(pass)
+    }
+
+    fn recovery_is_held(&self, digest: &DfsPreparedOperationDigest) -> bool {
+        crate::prepare_recovery_holds::is_held(&self.node_id, digest)
+            && crate::prepare_recovery_holds::held_under(
+                &self.node_id,
+                digest,
+                self.recovery_record(digest).as_ref(),
+            )
     }
 
     /// The shard record recovery of `digest` runs under on this node, if the
@@ -336,14 +580,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         for records in pending {
             let mut done_any = false;
             for record in records {
-                if pass
-                    && crate::prepare_recovery_holds::is_held(&self.node_id, &record.digest)
-                    && crate::prepare_recovery_holds::held_under(
-                        &self.node_id,
-                        &record.digest,
-                        self.recovery_record(&record.digest).as_ref(),
-                    )
-                {
+                if pass && self.recovery_is_held(&record.digest) {
                     break;
                 }
                 let digest = record.digest.clone();

@@ -1707,6 +1707,9 @@ pub enum DfsMetadataPublishScheduleStart {
 
 #[derive(Debug)]
 pub struct DfsMetadataPublishScheduler {
+    // Writes waiting for ordinary catch-up share one notification for
+    // the next pass. A wake is never an ACK or a publication capability.
+    next_pass: Mutex<Option<tokio::sync::watch::Sender<()>>>,
     pending: AtomicBool,
     running: AtomicBool,
     wake: tokio::sync::Notify,
@@ -1763,10 +1766,21 @@ impl Default for DfsMetadataPublishScheduler {
 impl DfsMetadataPublishScheduler {
     pub const fn new() -> Self {
         Self {
+            next_pass: Mutex::new(None),
             pending: AtomicBool::new(false),
             running: AtomicBool::new(false),
             wake: tokio::sync::Notify::const_new(),
         }
+    }
+
+    /// Subscribe before marking the shard dirty. A pass already holding a
+    /// plan cannot satisfy this subscription. Its successor owns the wake.
+    pub(crate) fn subscribe_next_pass(&self) -> tokio::sync::watch::Receiver<()> {
+        self.next_pass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .subscribe()
     }
 
     /// Return whether another request arrived after the active pass claimed
@@ -1873,6 +1887,11 @@ impl DfsMetadataPublishScheduler {
         let mut retry_rounds = 0usize;
         loop {
             self.claim_pending_requests();
+            let pass = self
+                .next_pass
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             let retry_class = match publish().await {
                 Ok(report) => {
                     let retry_class = dfs_metadata_publish_retry_class(&report);
@@ -1884,6 +1903,8 @@ impl DfsMetadataPublishScheduler {
                     DfsMetadataPublishRetryClass::Failed
                 }
             };
+            // Closing the sender also handles errors and task teardown.
+            drop(pass);
             if self.pending.load(Ordering::Acquire) {
                 retry_rounds = 0;
                 continue;
@@ -2376,11 +2397,13 @@ mod publish_scheduler_tests {
         let discarded_calls = Arc::new(AtomicUsize::new(0));
         let first_started = Arc::new(tokio::sync::Notify::new());
         let release_first = Arc::new(tokio::sync::Notify::new());
+        let release_next = Arc::new(tokio::sync::Notify::new());
         let (report_sender, report_receiver) = std::sync::mpsc::channel();
 
         let publish_calls = Arc::clone(&calls);
         let publish_started = Arc::clone(&first_started);
         let publish_release = Arc::clone(&release_first);
+        let following_release = Arc::clone(&release_next);
         let start = schedule_dfs_metadata_publish_async_on_runtime(
             Arc::clone(&scheduler),
             runtime.handle().clone(),
@@ -2392,12 +2415,14 @@ mod publish_scheduler_tests {
             move || {
                 let call = publish_calls.fetch_add(1, Ordering::SeqCst);
                 let publish_started = Arc::clone(&publish_started);
-                let publish_release = Arc::clone(&publish_release);
+                let publish_release = Arc::clone(if call == 0 {
+                    &publish_release
+                } else {
+                    &following_release
+                });
                 async move {
                     publish_started.notify_one();
-                    if call == 0 {
-                        publish_release.notified().await;
-                    }
+                    publish_release.notified().await;
                     Ok(DfsMetadataJournalReplicationReport {
                         outcomes: Vec::new(),
                     })
@@ -2415,6 +2440,7 @@ mod publish_scheduler_tests {
                 .expect("first publish started");
         });
 
+        let mut catch_up = scheduler.subscribe_next_pass();
         let second_publish_calls = Arc::clone(&discarded_calls);
         let second_start = schedule_dfs_metadata_publish_async_on_runtime(
             Arc::clone(&scheduler),
@@ -2440,9 +2466,25 @@ mod publish_scheduler_tests {
         report_receiver
             .recv_timeout(Duration::from_secs(1))
             .expect("first report");
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), first_started.notified())
+                .await
+                .expect("next pass started");
+        });
+        assert!(
+            matches!(catch_up.has_changed(), Ok(false)),
+            "a previous pass cannot release the wait"
+        );
+        release_next.notify_one();
         report_receiver
             .recv_timeout(Duration::from_secs(1))
             .expect("coalesced report");
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), catch_up.changed())
+                .await
+                .expect("next pass released its subscribers")
+                .expect_err("the notification carries no acknowledgement");
+        });
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(discarded_calls.load(Ordering::SeqCst), 0);
     }

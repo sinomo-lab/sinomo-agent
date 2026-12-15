@@ -1733,6 +1733,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         self.namespace_execution.observe_object(&parent.file_system_id, &parent.object_id, Some(&parent));
         self.namespace_execution.observe_path(&parent.file_system_id, &parent.path, Some(&parent));
+        Self::touched_parent_for_create(parent, child)
+    }
+
+    fn touched_parent_for_create(
+        parent: DfsObjectMetadata,
+        child: &DfsObjectMetadata,
+    ) -> Result<Option<DfsObjectMetadata>, DfsError> {
         let mut touched_parent = parent;
         let touch_time = dfs_now_unix_nanos()
             .max(touched_parent.modified_at_unix_nanos.saturating_add(1))
@@ -2055,11 +2062,42 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(payload)
     }
 
+    fn inline_create_transaction(
+        intent: &DistributedWriteIntent,
+        committed_object: &DfsObjectMetadata,
+        visible_version: &crate::DfsObjectVersionRecord,
+        touched_parent: Option<DfsObjectMetadata>,
+    ) -> DfsNamespaceTransaction {
+        let mut objects = vec![committed_object.clone()];
+        let mut versions = vec![visible_version.clone()];
+        if let Some(parent) = touched_parent.as_ref() {
+            objects.push(parent.clone());
+            versions.push(object_version_record(parent, parent.content_size_bytes));
+        }
+        DfsNamespaceTransaction {
+            content_reference_identity: None,
+            extension_expectations: Vec::new(),
+            contribution_digest: None,
+            file_version_pins: None,
+            transaction_id: namespace_transaction_id_for_object(
+                "create-visible-batched",
+                &intent.object_id,
+                &intent.target_version,
+            ),
+            file_system_id: committed_object.file_system_id.clone(),
+            objects,
+            versions,
+            advisory_lock_states: Vec::new(),
+            created_at: OffsetDateTime::now_utc(),
+        }
+    }
+
     pub(crate) fn inline_successor_payload(
         &mut self,
-        ready: &crate::inline_preparation::ReadyOverwrite,
+        ready: &crate::inline_preparation::ReadyInlineWrite,
         intent: &DistributedWriteIntent,
         named: &BTreeSet<NodeId>,
+        predecessor: &DfsPreparedOperationPayload,
     ) -> Result<DfsPreparedOperationPayload, DfsError> {
         // The caller has just verified the complete live local binding. All
         // other holders are planned until this write gets its own replies.
@@ -2074,13 +2112,48 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             named,
             &unconfirmed,
         )?;
-        self.seal_batched_write(
+        // Sibling creates have a real shared parent dependency. Plan the
+        // second touch against the first transaction's resulting directory
+        // and seal that exact base before its prepare. The writer can use
+        // this offer only directly after that commit. No stored body is edited.
+        let prior_parent = ready.plan.create_parent.as_ref().and_then(|parent| {
+            predecessor.transaction.objects.iter().find(|o| {
+                o.object_id == parent.object_id
+                    && o.path == parent.path
+                    && o.kind == DfsObjectKind::Directory
+            })
+        });
+        let create = if let Some(observed) = &ready.plan.create_parent {
+            let parent = prior_parent.unwrap_or(observed);
+            let touched = Self::touched_parent_for_create(parent.clone(), &rows.committed_object)?;
+            Some(Self::inline_create_transaction(
+                intent,
+                &rows.committed_object,
+                &rows.visible_version,
+                touched,
+            ))
+        } else {
+            None
+        };
+        let mut payload = self.seal_batched_write(
             intent,
             rows,
-            None,
+            create,
             Some(&ready.plan.shard),
             Some(&ready.request),
-        )
+        )?;
+        if let (Some(base), Some(prior)) = (&ready.plan.create_parent, prior_parent) {
+            let Some(parent) = payload.expected_object_versions.iter_mut().find(|row| {
+                row.object_id == base.object_id
+                    && row.expected_version.as_ref() == Some(&base.version)
+            }) else {
+                return Err(DfsError::Metadata {
+                    message: "sibling create lost its observed parent".into(),
+                });
+            };
+            parent.expected_version = Some(prior.version.clone());
+        }
+        Ok(payload)
     }
 
     fn commit_ready_intent_batched_once(
@@ -2192,28 +2265,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             } else {
                 None
             };
-            let mut objects = vec![committed_object.clone()];
-            let mut versions = vec![visible_version.clone()];
-            if let Some(parent) = touched_parent.as_ref() {
-                objects.push(parent.clone());
-                versions.push(object_version_record(parent, parent.content_size_bytes));
-            }
-            Some(DfsNamespaceTransaction {
-                content_reference_identity: None,
-                extension_expectations: Vec::new(),
-                contribution_digest: None,
-                file_version_pins: None,
-                transaction_id: namespace_transaction_id_for_object(
-                    "create-visible-batched",
-                    &intent.object_id,
-                    &intent.target_version,
-                ),
-                file_system_id: committed_object.file_system_id.clone(),
-                objects,
-                versions,
-                advisory_lock_states: Vec::new(),
-                created_at: OffsetDateTime::now_utc(),
-            })
+            Some(Self::inline_create_transaction(
+                intent,
+                &committed_object,
+                &visible_version,
+                touched_parent,
+            ))
         } else {
             None
         };

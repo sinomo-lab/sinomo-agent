@@ -5,6 +5,7 @@
 //! files. The mandatory current marker rejects unsupported storage formats.
 
 mod activation;
+mod binding_writer;
 mod blob_stage;
 mod compaction;
 mod completion;
@@ -273,6 +274,9 @@ struct InlineStoreOwner {
     root: PathBuf,
     expected_format: u32,
     state: Mutex<InlineResidentState>,
+    bindings: binding_writer::BindingQueue,
+    // Readers can use the preceding certified view during a physical flush.
+    appending: AtomicBool,
 }
 
 static INLINE_STORES: OnceLock<Mutex<BTreeMap<PathBuf, Weak<InlineStoreOwner>>>> = OnceLock::new();
@@ -317,6 +321,8 @@ impl InlineStoreLease {
             let owner = Arc::new(InlineStoreOwner {
                 root: key.clone(),
                 expected_format,
+                bindings: Default::default(),
+                appending: AtomicBool::new(false),
                 state: Mutex::new(InlineResidentState {
                     expected_format: Some(expected_format),
                     ..InlineResidentState::default()
@@ -338,8 +344,17 @@ impl InlineStoreLease {
     }
 }
 
+// Legacy writers, lifecycle transitions, accounting and reclamation
+// take the root exclusively. A binding append shares that fence and
+// serializes only with other appenders at the physical stream. Retain both
+// files until the outermost synchronous caller has released the guard.
+struct OwnerLocks {
+    _stream: Option<fs::File>,
+    root: fs::File,
+}
+
 thread_local! {
-    static CONTENT_OWNER_LOCKS: RefCell<BTreeMap<PathBuf, (usize, Arc<fs::File>)>> = const { RefCell::new(BTreeMap::new()) };
+    static CONTENT_OWNER_LOCKS: RefCell<BTreeMap<PathBuf, (usize, OwnerLocks)>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// Synchronous reentrancy is needed because mutation methods call reservation and
@@ -360,6 +375,14 @@ impl ContentMutationGuard {
     }
 
     pub(super) fn acquire(root: &Path, create: bool) -> Result<Self> {
+        Self::acquire_for(root, create, false)
+    }
+
+    fn already_held(root: &Path) -> bool {
+        CONTENT_OWNER_LOCKS.with(|locks| locks.borrow().contains_key(&root.join(INLINE_OWNER_LOCK)))
+    }
+
+    fn acquire_for(root: &Path, create: bool, stream: bool) -> Result<Self> {
         let canonical = root_identity::canonical_existing_root(root).map_err(|source| {
             ContentStoreError::Io {
                 path: root.to_owned(),
@@ -392,15 +415,50 @@ impl ContentMutationGuard {
                 path: path.clone(),
                 source,
             })?;
-        FileExt::lock_exclusive(&file).map_err(|source| ContentStoreError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        let stream_lock = if stream {
+            FileExt::lock_shared(&file).map_err(|source| ContentStoreError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            // This lock stays outside the generations that roll and compact.
+            // No persistent state or authority is inferred from its presence.
+            let stream_path = canonical.join(INLINE_BINDING_DIR).join("append.lock");
+            let append = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&stream_path)
+                .map_err(|source| ContentStoreError::Io {
+                    path: stream_path.clone(),
+                    source,
+                })?;
+            FileExt::lock_exclusive(&append).map_err(|source| ContentStoreError::Io {
+                path: stream_path,
+                source,
+            })?;
+            Some(append)
+        } else {
+            FileExt::lock_exclusive(&file).map_err(|source| ContentStoreError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            None
+        };
         if create {
             sync_dir(root)?;
         }
         CONTENT_OWNER_LOCKS.with(|locks| {
-            locks.borrow_mut().insert(path.clone(), (1, Arc::new(file)));
+            locks.borrow_mut().insert(
+                path.clone(),
+                (
+                    1,
+                    OwnerLocks {
+                        root: file,
+                        _stream: stream_lock,
+                    },
+                ),
+            );
         });
         Ok(Self {
             path: Some(path),
@@ -421,7 +479,8 @@ impl Drop for ContentMutationGuard {
                 if *depth == 0
                     && let Some((_, file)) = locks.remove(path)
                 {
-                    let _ = FileExt::unlock(file.as_ref());
+                    drop(file._stream);
+                    let _ = FileExt::unlock(&file.root);
                 }
             }
         });
@@ -1198,6 +1257,206 @@ fn ensure_writer(root: &Path, incarnation: &str, state: &mut InlineResidentState
     Ok(())
 }
 
+struct AppendInput<'a> {
+    operation: InlineOperation,
+    payload: &'a [u8],
+    hash: &'a str,
+}
+
+struct EncodedBinding<'a> {
+    record: InlineRecord,
+    header: Vec<u8>,
+    payload: &'a [u8],
+}
+
+struct InlineAppend<'a> {
+    writer: FrameAppender,
+    generation: u64,
+    path: PathBuf,
+    frames: Vec<EncodedBinding<'a>>,
+}
+
+impl<'a> InlineAppend<'a> {
+    /// Inputs in a group must have disjoint version, hash and reservation
+    /// keys. Other operation types enter only through the singleton helper.
+    fn prepare(
+        root: &Path,
+        sentinel: &ContentStoreReservationBatchSentinel,
+        state: &mut InlineResidentState,
+        inputs: impl IntoIterator<Item = AppendInput<'a>>,
+    ) -> Result<Self> {
+        ensure_writer(root, &sentinel.store_incarnation, state)?;
+        let mut catalog = state.catalog.as_ref().expect("loaded catalog").clone();
+        let mut sequence = state.view.sequence;
+        let mut frames = Vec::new();
+        let mut frame_bytes = 0_u64;
+        for AppendInput {
+            operation,
+            payload,
+            hash,
+        } in inputs
+        {
+            validate_operation(
+                &state.view,
+                &operation,
+                hash,
+                payload.len() as u64,
+                &sentinel.store_incarnation,
+            )?;
+            sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| inline_error("record sequence exhausted"))?;
+            let record = InlineRecord {
+                format_version: catalog.format_version,
+                store_incarnation: sentinel.store_incarnation.clone(),
+                generation: catalog.generation,
+                sequence,
+                operation,
+            };
+            let header = encode_inline(&record)?;
+            if header.len() > INLINE_FRAME_HEADER_LIMIT as usize {
+                return Err(inline_error(
+                    "binding header exceeds the bounded frame limit",
+                ));
+            }
+            frame_bytes = frame_bytes
+                .checked_add(
+                    sinomo_core::storage::checksummed_frame::FRAME_OVERHEAD_BYTES
+                        + header.len() as u64
+                        + payload.len() as u64,
+                )
+                .ok_or_else(|| inline_error("binding group overflow"))?;
+            frames.push(EncodedBinding {
+                record,
+                header,
+                payload,
+            });
+        }
+        if frames.is_empty() || frame_bytes > INLINE_SEGMENT_MAX_BYTES {
+            return Err(inline_error("invalid binding group length"));
+        }
+        if state.active_end != 0
+            && state.active_end.saturating_add(frame_bytes) > INLINE_SEGMENT_MAX_BYTES
+        {
+            let active = catalog.segments.last_mut().expect("active segment");
+            let old_path = segment_path(root, catalog.generation, active.id);
+            let (hash, length) = durable_file::file_blake3_hash_and_size(&old_path)
+                .map_err(content_durable_file_error)?;
+            if length != state.active_end {
+                return Err(inline_error("active segment changed before rotation"));
+            }
+            active.sealed_end = Some(length);
+            active.sealed_digest = Some(hash.to_hex().to_string());
+            let next_id = active
+                .id
+                .checked_add(1)
+                .ok_or_else(|| inline_error("segment identity exhausted"))?;
+            let new_path = segment_path(root, catalog.generation, next_id);
+            let writer = FrameAppender::open(&new_path, frame_limits()).map_err(inline_error)?;
+            if writer.durable_prefix().end() != 0 {
+                return Err(inline_error("unpublished rotation segment is not empty"));
+            }
+            catalog.segments.push(InlineSegment {
+                id: next_id,
+                sealed_end: None,
+                sealed_digest: None,
+            });
+            state.uncertain = true;
+            publish_catalog(root, &catalog)?;
+            state.writer = Some(writer);
+            state.catalog = Some(catalog.clone());
+            state.active_end = 0;
+            state.certified_active_end = 0;
+            state.certified_catalog = Some(catalog.clone());
+            let identity = InlineFileIdentity::read(&new_path)?;
+            state.active_identity = Some(identity.clone());
+            state.certified_identity = Some(identity);
+        }
+
+        let active = catalog.segments.last().expect("active segment");
+        let path = segment_path(root, catalog.generation, active.id);
+        state.uncertain = true;
+        Ok(Self {
+            writer: state.writer.take().expect("certified writer"),
+            generation: catalog.generation,
+            path,
+            frames,
+        })
+    }
+
+    fn sync(&mut self) -> Result<Vec<sinomo_core::storage::checksummed_frame::DurableFrame>> {
+        let records = self
+            .frames
+            .iter()
+            .map(|f| (f.header.as_slice(), f.payload))
+            .collect::<Vec<_>>();
+        let _append = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.append",
+            stage = "dfs.inline.append", records = records.len())
+        .entered();
+        self.writer
+            .append_batch_bytes(&records)
+            .map_err(inline_error)
+    }
+
+    fn finish(
+        self,
+        _root: &Path,
+        state: &mut InlineResidentState,
+        tokens: Vec<sinomo_core::storage::checksummed_frame::DurableFrame>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if take_inline_fault(_root, InlineFault::LostAppendCompletion) {
+            return Err(inline_error("injected lost append completion"));
+        }
+        let identity = InlineFileIdentity::read(&self.path)?;
+        let end = self.writer.durable_prefix().end();
+        if tokens.len() != self.frames.len()
+            || identity.length != end
+            || state
+                .certified_identity
+                .as_ref()
+                .is_some_and(|old| !old.same_file(&identity))
+        {
+            return Err(inline_error(
+                "active segment replaced during a synchronized append",
+            ));
+        }
+        for (frame, token) in self.frames.into_iter().zip(tokens) {
+            let record = frame.record;
+            let published = match &record.operation {
+                InlineOperation::Blob {
+                    published_at_unix_nanos,
+                    ..
+                }
+                | InlineOperation::Bind {
+                    published_at_unix_nanos,
+                    ..
+                }
+                | InlineOperation::StageBlob {
+                    published_at_unix_nanos,
+                    ..
+                } => *published_at_unix_nanos,
+                _ => 0,
+            };
+            let location = InlineBlobEntry {
+                size_bytes: frame.payload.len() as u64,
+                published_at_unix_nanos: published,
+                path: self.path.clone(),
+                payload_offset: token.frame().payload_offset(),
+                generation: self.generation,
+            };
+            apply_operation(&mut state.view, record.operation, location, record.sequence);
+        }
+        state.active_end = end;
+        state.certified_active_end = end;
+        state.active_identity = Some(identity.clone());
+        state.certified_identity = Some(identity);
+        state.writer = Some(self.writer);
+        state.uncertain = false;
+        Ok(())
+    }
+}
+
 fn append_operation(
     root: &Path,
     sentinel: &ContentStoreReservationBatchSentinel,
@@ -1205,128 +1464,19 @@ fn append_operation(
     operation: InlineOperation,
     payload: &[u8],
 ) -> Result<()> {
-    ensure_writer(root, &sentinel.store_incarnation, state)?;
-    validate_operation(
-        &state.view,
-        &operation,
-        &content_hash(payload),
-        payload.len() as u64,
-        &sentinel.store_incarnation,
+    let hash = content_hash(payload);
+    let mut append = InlineAppend::prepare(
+        root,
+        sentinel,
+        state,
+        [AppendInput {
+            operation,
+            payload,
+            hash: &hash,
+        }],
     )?;
-    let mut catalog = state.catalog.as_ref().expect("loaded catalog").clone();
-    let sequence = state
-        .view
-        .sequence
-        .checked_add(1)
-        .ok_or_else(|| inline_error("record sequence exhausted"))?;
-    let record = InlineRecord {
-        format_version: catalog.format_version,
-        store_incarnation: sentinel.store_incarnation.clone(),
-        generation: catalog.generation,
-        sequence,
-        operation,
-    };
-    let bytes = encode_inline(&record)?;
-    if bytes.len() > INLINE_FRAME_HEADER_LIMIT as usize {
-        return Err(inline_error(
-            "binding header exceeds the bounded frame limit",
-        ));
-    }
-    let frame_bytes = sinomo_core::storage::checksummed_frame::FRAME_OVERHEAD_BYTES
-        + bytes.len() as u64
-        + payload.len() as u64;
-    if state.active_end != 0
-        && state.active_end.saturating_add(frame_bytes) > INLINE_SEGMENT_MAX_BYTES
-    {
-        let active = catalog.segments.last_mut().expect("active segment");
-        let old_path = segment_path(root, catalog.generation, active.id);
-        let (hash, length) = durable_file::file_blake3_hash_and_size(&old_path)
-            .map_err(content_durable_file_error)?;
-        if length != state.active_end {
-            return Err(inline_error("active segment changed before rotation"));
-        }
-        active.sealed_end = Some(length);
-        active.sealed_digest = Some(hash.to_hex().to_string());
-        let next_id = active
-            .id
-            .checked_add(1)
-            .ok_or_else(|| inline_error("segment identity exhausted"))?;
-        let new_path = segment_path(root, catalog.generation, next_id);
-        let writer = FrameAppender::open(&new_path, frame_limits()).map_err(inline_error)?;
-        if writer.durable_prefix().end() != 0 {
-            return Err(inline_error("unpublished rotation segment is not empty"));
-        }
-        catalog.segments.push(InlineSegment {
-            id: next_id,
-            sealed_end: None,
-            sealed_digest: None,
-        });
-        state.uncertain = true;
-        publish_catalog(root, &catalog)?;
-        state.writer = Some(writer);
-        state.catalog = Some(catalog.clone());
-        state.active_end = 0;
-        state.certified_active_end = 0;
-        state.certified_catalog = Some(catalog.clone());
-        let identity = InlineFileIdentity::read(&new_path)?;
-        state.active_identity = Some(identity.clone());
-        state.certified_identity = Some(identity);
-    }
-    let active = catalog.segments.last().expect("active segment");
-    let path = segment_path(root, catalog.generation, active.id);
-    state.uncertain = true;
-    let token = state
-        .writer
-        .as_mut()
-        .expect("certified writer")
-        .append_bytes(&bytes, payload)
-        .map_err(inline_error)?;
-    #[cfg(test)]
-    if take_inline_fault(root, InlineFault::LostAppendCompletion) {
-        // The durable bytes survived but the domain owner did not receive the
-        // completion. Preserve uncertainty until a later owner recertifies.
-        // Actual write/sync failures are injected by the shared R0 tests.
-        return Err(inline_error("injected lost append completion"));
-    }
-    let identity = InlineFileIdentity::read(&path)?;
-    if state
-        .certified_identity
-        .as_ref()
-        .is_some_and(|old| !old.same_file(&identity))
-    {
-        return Err(inline_error(
-            "active segment replaced during a synchronized append",
-        ));
-    }
-    let published = match &record.operation {
-        InlineOperation::Blob {
-            published_at_unix_nanos,
-            ..
-        }
-        | InlineOperation::Bind {
-            published_at_unix_nanos,
-            ..
-        }
-        | InlineOperation::StageBlob {
-            published_at_unix_nanos,
-            ..
-        } => *published_at_unix_nanos,
-        _ => 0,
-    };
-    let location = InlineBlobEntry {
-        size_bytes: payload.len() as u64,
-        published_at_unix_nanos: published,
-        path,
-        payload_offset: token.frame().payload_offset(),
-        generation: catalog.generation,
-    };
-    apply_operation(&mut state.view, record.operation, location, sequence);
-    state.active_end = token.prefix().end();
-    state.certified_active_end = state.active_end;
-    state.active_identity = Some(identity.clone());
-    state.certified_identity = Some(identity);
-    state.uncertain = false;
-    Ok(())
+    let tokens = append.sync()?;
+    append.finish(root, state, tokens)
 }
 
 impl LocalContentStore {
@@ -1379,6 +1529,10 @@ impl LocalContentStore {
     /// The cold activation path creates the owner lock before enabling the
     /// mandatory layout gate. Observational opens remain non-creating.
     pub(super) fn content_mutation_guard(&self) -> Result<ContentMutationGuard> {
+        self.content_guard(false)
+    }
+
+    fn content_guard(&self, stream: bool) -> Result<ContentMutationGuard> {
         if let Some(error) = self.inline_store.identity_error.as_ref() {
             return Err(inline_error(format!(
                 "content root identity failed: {error}"
@@ -1398,8 +1552,7 @@ impl LocalContentStore {
         let sentinel = decode_content_reservation_batch_sentinel(&bytes)?;
         self.validate_owner_sentinel(&sentinel)?;
         if sentinel.content_binding_layout == self.inline_store.expected_layout() {
-            let guard = ContentMutationGuard::acquire(&self.inline_store.owner.root, false)?;
-                Ok(guard)
+            ContentMutationGuard::acquire_for(&self.inline_store.owner.root, false, stream)
         } else {
             Ok(ContentMutationGuard::inactive())
         }

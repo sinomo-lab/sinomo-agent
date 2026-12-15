@@ -2994,6 +2994,63 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             .iter()
                             .find(|shard| shard.primary_node_id != self.node_id)
                             .cloned();
+                        // The durable reservation outlives a departed
+                        // foreground claim. Park before admitting any
+                        // effects, so a conflicting caller never drives
+                        // another write's recovery while holding the lane.
+                        let observation = read_only_lookup
+                            || matches!(
+                                command.operation,
+                                DfsNamespaceOperation::FileSync { .. }
+                                    | DfsNamespaceOperation::DirectorySync { .. }
+                            );
+                        if (observation || self.read_handoff.host_reruns)
+                            && let Some(backend) = self.metadata_backend.as_ref()
+                        {
+                            let preparing_content = matches!(
+                                self.namespace_execution.inline_write,
+                                crate::inline_preparation::InlineWrite::Candidate(_)
+                            );
+                            for shard in shards.iter().filter(|s| {
+                                s.primary_node_id == self.node_id
+                                    && (!read_only_lookup || s.epoch > 1)
+                            }) {
+                                let blocked = || {
+                                    backend.prepared_write_blocks_namespace(
+                                        shard,
+                                        &command,
+                                        preparing_content,
+                                    )
+                                };
+                                if blocked()? {
+                                    if self.read_handoff.host_reruns
+                                        && let Some((scheduler, configuration)) =
+                                            self.write_reservation_wait_sources()
+                                    {
+                                        // The separate read projection can
+                                        // advance between lookup and subscribe.
+                                        let publication = scheduler.publications.subscribe();
+                                        if !blocked()? {
+                                            continue;
+                                        }
+                                        self.namespace_execution.reservation_wait = Some(
+                                            crate::inline_preparation::InlineWait::Reservation {
+                                                publication,
+                                                configuration,
+                                                _scheduler: scheduler,
+                                            },
+                                        );
+                                    }
+                                    return Err(DfsError::Busy {
+                                        path: command
+                                            .operation
+                                            .routing_path()
+                                            .unwrap_or("/")
+                                            .to_owned(),
+                                    });
+                                }
+                            }
+                        }
                         // Finish generic pending receipts left by older
                         // placement callers, without creating new ones on the
                         // normal desired-state reconciliation path.

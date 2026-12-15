@@ -491,3 +491,169 @@ fn strict_reopen_refuses_corrupt_foreign_hint_and_missing_canonical_source() {
         );
     }
 }
+
+/// A copy of the pre-write shard. Only the original native writers generate
+/// the frames, including the two independent compact request completions.
+pub(crate) struct ConcurrentWriteCuts {
+    shard: DfsMetadataShardId,
+    source: std::path::PathBuf,
+    base: crate::DfsMetadataPrefixProof,
+    copy: sinomo_testdir::TestDir,
+}
+
+impl ConcurrentWriteCuts {
+    pub(crate) fn capture(shard: DfsMetadataShardId, source: std::path::PathBuf) -> Self {
+        let copy = sinomo_testdir::TestDir::new("dfs-before-two-writes");
+        let mut view =
+            LocalSobjMetadataBackend::open_for_inspection(shard.clone(), &source).unwrap();
+        let _fence = view.metadata_write_lock().unwrap();
+        view.begin_inspection_snapshot().unwrap();
+        copy_files(&source, copy.path());
+        let base = view.metadata_prefix_proof().unwrap();
+        Self {
+            shard,
+            source,
+            base,
+            copy,
+        }
+    }
+
+    pub(crate) fn check(self, first: u64) {
+        use crate::metadata_journal::{self, JournalAppendFault, fail_journal_append_for_test};
+        assert_eq!(first, self.base.journal_sequence + 1);
+        let frames = [0, 1, 2, 3].map(|offset| {
+            read_segmented_journal_frame_at_sequence(&self.source, first + offset)
+                .unwrap()
+                .expect("retained compact write frame")
+        });
+        let prepared = [0, 1].map(|i| {
+            let crate::DfsMetadataMutation::PrepareOperationV7 { record, .. } =
+                &frames[i].entry().mutation
+            else {
+                panic!("expected prepare at {i}")
+            };
+            let crate::DfsMetadataMutation::CommitPreparedOperationV7 { digest, .. } =
+                &frames[3 - i].entry().mutation
+            else {
+                panic!("expected reverse-order commit")
+            };
+            assert_eq!(digest, &record.digest);
+            assert_eq!(
+                record
+                    .completed_request_completion
+                    .as_ref()
+                    .unwrap()
+                    .request_id,
+                ["write-a", "write-b"][i]
+            );
+            record
+        });
+        // Cut during either prepare, after their shared sync and on each
+        // side of each commit sync. Never fabricate an ACK or a table row.
+        for (skip, complete) in [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (2, 0), (2, 1)] {
+            let root = sinomo_testdir::TestDir::new("dfs-concurrent-write-cut");
+            copy_files(self.copy.path(), root.path());
+            let mut next = first;
+            metadata_journal::admission::mark_uncertain(root.path()).unwrap();
+            fail_journal_append_for_test(JournalAppendFault {
+                skip_appends: skip,
+                complete_frames: complete,
+                partial_frame_bytes: 13,
+            });
+            let result = metadata_journal::write_local_journal_pair_with_bytes(
+                root.path(),
+                &mut next,
+                &frames[0],
+                &frames[1],
+            )
+            .and_then(|_| {
+                metadata_journal::write_local_journal_frame_with_bytes(
+                    root.path(),
+                    &mut next,
+                    &frames[2],
+                )
+            })
+            .and_then(|_| {
+                metadata_journal::write_local_journal_frame_with_bytes(
+                    root.path(),
+                    &mut next,
+                    &frames[3],
+                )
+            });
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected authored journal append/sync failure")
+            );
+            let kept = [0, 2, 3][skip] + complete;
+            let mut expected = self.base.clone();
+            for frame in frames.iter().take(kept) {
+                expected = frame.prefix_proof_after(&expected).unwrap();
+            }
+            for _ in 0..2 {
+                let backend =
+                    LocalSobjMetadataBackend::new(self.shard.clone(), root.path()).unwrap();
+                assert_eq!(backend.metadata_prefix_proof().unwrap(), expected);
+                for (i, record) in prepared.iter().enumerate() {
+                    let open = record.prepared_intent.as_ref().unwrap();
+                    let visible = kept >= 4 - i;
+                    let object = backend.tables.objects.get(&open.object_id).unwrap();
+                    assert_eq!(
+                        &object.version,
+                        if visible {
+                            &open.target_version
+                        } else {
+                            open.base_version.as_ref().unwrap()
+                        }
+                    );
+                    let completion = record.completed_request_completion.as_ref().unwrap();
+                    let outcome = backend
+                        .tables
+                        .namespace_request_receipts
+                        .get(&completion.request_key());
+                    assert_eq!(outcome.is_some(), visible);
+                    if let Some(outcome) = outcome {
+                        assert!(outcome.matches_completion(completion));
+                    }
+                    let durable = backend
+                        .tables
+                        .prepared_operations_v7
+                        .get(&record.operation_id);
+                    // Committing a compact write may collect its full
+                    // body. Its durable outcome still binds both slots.
+                    let compact = backend
+                        .tables
+                        .prepared_operation_evictions
+                        .get(&record.operation_id);
+                    assert!(!(durable.is_some() && compact.is_some()));
+                    assert_eq!(
+                        durable
+                            .map(|r| &r.digest)
+                            .or_else(|| compact.map(|r| &r.digest)),
+                        (kept > i).then_some(&record.digest)
+                    );
+                    if let Some(compact) = compact {
+                        assert!(visible);
+                        assert_eq!(compact.status, crate::DfsPreparedOperationStatus::Committed);
+                        assert_eq!(
+                            compact.committed_entry.as_ref().unwrap().journal_entry(),
+                            *frames[3 - i].entry()
+                        );
+                    }
+                    if let Some(durable) = durable {
+                        assert_eq!(durable.payload, record.payload);
+                        assert_eq!(
+                            durable.status,
+                            if visible {
+                                crate::DfsPreparedOperationStatus::Committed
+                            } else {
+                                crate::DfsPreparedOperationStatus::Prepared
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

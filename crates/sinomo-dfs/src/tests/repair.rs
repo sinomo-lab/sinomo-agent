@@ -5809,8 +5809,12 @@ fn native_broken_patch_wait(
     let mut target_policy =
         DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedConfirmed, 2, 2).unwrap();
     target_policy.required_node_ids = vec![owner.clone(), replica.clone()];
+    // Complete the base version's placement before injecting a failed
+    // patch. Its independent repair RPC must not be counted as work of
+    // the subsequent lookup or foreground write.
+    let coordinator = runtime.root_shard().unwrap().primary_node_id;
     for target in [&path, &foreground_path] {
-        runtime
+        let job = runtime
             .apply_placement_policy(
                 &owner,
                 target,
@@ -5818,6 +5822,18 @@ fn native_broken_patch_wait(
                 target_policy.clone(),
             )
             .unwrap();
+        let completed = runtime
+            .wait_placement_job_finished(
+                &coordinator,
+                &job,
+                sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(
+            completed.state,
+            crate::DfsPlacementReconciliationState::Completed,
+            "{completed:?}"
+        );
     }
     for route in [
         DFS_DATA_STAGE_BLOB_ROUTE,

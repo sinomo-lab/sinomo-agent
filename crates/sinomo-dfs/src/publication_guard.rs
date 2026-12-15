@@ -613,6 +613,34 @@ impl DfsPublicationExecutionOwners {
                 DfsMessageExecutionScope::ReadOnly => false,
             }
     }
+    pub(crate) fn scheduler(&self) -> Option<Arc<crate::DfsMutationScheduler>> {
+        self.admission
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(DfsMutationAdmission::scheduler)
+    }
+
+    pub(crate) fn recovery_release(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.admission.lock().ok()?.as_mut()?.recovery_release()
+    }
+
+    pub(crate) fn serves_prepare(&self, digest: &crate::DfsPreparedOperationDigest) -> bool {
+        self.admission.lock().is_ok_and(|admission| {
+            admission
+                .as_ref()
+                .is_some_and(|a| a.scheduler().serves_prepare(digest))
+        })
+    }
+
+    pub(crate) fn concurrent_inline_enabled(&self) -> bool {
+        self.admission.lock().is_ok_and(|admission| {
+            admission
+                .as_ref()
+                .is_some_and(|a| a.scheduler().concurrent_inline_enabled())
+        })
+    }
+
     pub(crate) fn inline_content_topology(
         &self,
         lane: &crate::DfsMutationLaneKey,
@@ -845,10 +873,40 @@ pub struct DfsPublicationGuard {
     #[cfg(any(test, feature = "test-support"))]
     _native_trace: Option<crate::native_shard_trace::NativeGuardTrace>,
 }
-struct InlineSuccessor {
+/// A revalidated, live second caller. Only the service can construct
+/// this offer. It carries no permission to publish the successor.
+pub struct InlineSuccessor {
     owner: crate::inline_preparation::Successor,
     file_system: crate::DfsFileSystem,
     payload: Option<crate::DfsPreparedOperationPayload>,
+}
+
+impl InlineSuccessor {
+    pub(crate) fn take_payload(
+        &mut self,
+        stored_fs: Option<&crate::DfsFileSystem>,
+    ) -> Option<crate::DfsPreparedOperationPayload> {
+        let ready = &self.owner.ready;
+        let authority = ready.authority.upgrade()?;
+        authority.retained_complete_prefix_revision_for_generation(ready.generation)?;
+        if !ready.active() || stored_fs != Some(&self.file_system) {
+            return None;
+        }
+        self.payload.take()
+    }
+
+    pub(crate) fn accept(&self) -> bool {
+        let ready = &self.owner.ready;
+        ready.authority.upgrade().is_some_and(|authority| {
+            authority
+                .retained_complete_prefix_revision_for_generation(ready.generation)
+                .is_some()
+        }) && ready.accept()
+    }
+
+    pub(crate) fn reserved(&self, digest: &crate::DfsPreparedOperationDigest) {
+        self.owner.reserved(digest);
+    }
 }
 
 pub(crate) struct DfsPublicationCommitGuard {
@@ -856,14 +914,16 @@ pub(crate) struct DfsPublicationCommitGuard {
 }
 impl DfsPublicationCommitGuard {
     pub(crate) fn accept_inline_successor(&self) -> bool {
-        self._guard.inline_successor.as_ref().is_some_and(|offer| {
-            let ready = &offer.owner.ready;
-            ready.authority.upgrade().is_some_and(|authority| {
-                authority
-                    .retained_complete_prefix_revision_for_generation(ready.generation)
-                    .is_some()
-            }) && ready.accept()
-        })
+        self._guard
+            .inline_successor
+            .as_deref()
+            .is_some_and(InlineSuccessor::accept)
+    }
+
+    pub(crate) fn reserve_inline_successor(&self, digest: &crate::DfsPreparedOperationDigest) {
+        if let Some(offer) = &self._guard.inline_successor {
+            offer.reserved(digest);
+        }
     }
 
     pub(crate) fn source_witness(&self) -> Option<&crate::DfsSourceAdoptionWitness> {
@@ -977,6 +1037,21 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 receipt: receipt.clone(),
             },
         );
+    }
+
+    pub(crate) fn write_reservation_wait_sources(
+        &self,
+    ) -> Option<(
+        Arc<crate::DfsMutationScheduler>,
+        tokio::sync::watch::Receiver<Arc<crate::DfsConfigurationSnapshot>>,
+    )> {
+        Some((
+            self.publication_execution.current()?.scheduler()?,
+            self.publication_provider
+                .current()?
+                .authority
+                .subscribe_configuration_snapshot(),
+        ))
     }
 
     pub(crate) fn acquire_prepared_execution(
@@ -1354,16 +1429,29 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             .filter(|witness| witness.adopts(&payload));
         phase.mark("bound");
         let operation_id = payload.operation_id.clone();
-        let digest = self
-            .metadata_backend
-            .as_mut()
-            .ok_or_else(|| {
-                MetadataBackendError::Serde(
-                    "prepared publication requires a durable backend".into(),
-                )
-            })?
-            .prepare_operation(payload, source_witness.as_deref())
-            .map_err(|error| predecessor_refusal(error, operation_id, predecessors))?;
+        let successor = if source_witness.is_none()
+            && matches!(
+                self.namespace_execution.inline_write,
+                crate::inline_preparation::InlineWrite::Exchanging(_)
+            )
+            && payload.completed_request_completion.is_some()
+            && payload.terminal_intent.is_some()
+        {
+            self.inline_successor_for_append(&payload).unwrap_or_else(|error| {
+                tracing::debug!(target: "sinomo.dfs.metadata", %error, "preparing successor separately");
+                None
+            })
+        } else {
+            None
+        };
+        let backend = self.metadata_backend.as_mut().ok_or_else(|| {
+            MetadataBackendError::Serde("prepared publication requires a durable backend".into())
+        })?;
+        let digest = match successor {
+            Some(next) => backend.prepare_with_inline_successor(payload, next),
+            None => backend.prepare_operation(payload, source_witness.as_deref()),
+        }
+        .map_err(|error| predecessor_refusal(error, operation_id, predecessors))?;
         // Record actual durable custody BEFORE authorization can fail or lose
         // a response. A retained request-owned prepare is not DefinitelyNotSent.
         phase.mark("backend-prepare");
@@ -1383,10 +1471,17 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         &mut self,
         digest: &DfsPreparedOperationDigest,
     ) -> std::result::Result<DfsPreparedPublication, crate::DfsError> {
-        match self.commit_stored_prepared_operation_once(digest) {
+        let result = match self.commit_stored_prepared_operation_once(digest) {
             Ok(publication) => Ok(publication),
             Err(error) => self.settle_failed_prepared_commit(digest, error),
+        };
+        if result.is_ok()
+            && let crate::inline_preparation::InlineWrite::Exchanging(stored) =
+                &self.namespace_execution.inline_write
+        {
+            stored.published(digest);
         }
+        result
     }
 
     pub(crate) fn settle_failed_prepared_commit(
@@ -1394,6 +1489,16 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         digest: &DfsPreparedOperationDigest,
         error: crate::DfsError,
     ) -> std::result::Result<DfsPreparedPublication, crate::DfsError> {
+        // The served request or recovery pass still owns this exact
+        // exchange. It has not attempted the commit yet.
+        if self
+            .namespace_execution
+            .inline_write
+            .exchange()
+            .is_some_and(|e| e.waiting())
+        {
+            return Err(error);
+        }
         // The kernel's typed predicate rejections are deterministic for the
         // body; overlapping prepares are recovered before a new one is made.
         if matches!(
@@ -1591,12 +1696,25 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             after_authorization(digest, &payload);
         }
         phase.mark("authorize");
+        let _commit_span = tracing::trace_span!(target: "sinomo.perf", "dfs.write.commit", stage = "dfs.write.commit").entered();
         let committed = self
             .metadata_backend
             .as_mut()
             .expect("prepared backend")
-            .commit_prepared_operation(digest, guard)?;
+            .commit_prepared_operation(digest, guard);
         phase.mark("backend-commit");
+        // Even an uncertain sync can leave a complete commit. A woken
+        // observer must recheck the indexed row at its newly admitted cut.
+        if payload.terminal_intent.is_some()
+            && let Some(scheduler) = self
+                .publication_execution
+                .current()
+                .and_then(|owner| owner.scheduler())
+            && scheduler.publications.receiver_count() > 0
+        {
+            scheduler.publications.send_replace(());
+        }
+        let committed = committed?;
         if !committed.published {
             self.refresh_recorded_prepared_rows(&payload)?;
         }
@@ -1609,7 +1727,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
     /// Check the next authenticated request under this exact admission,
     /// before taking the journal writer. Failure to join never blocks or
     /// rejects the current commit. The next caller still owns its result.
-    fn inline_successor_for_commit(
+    fn inline_successor_for_append(
         &mut self,
         current: &crate::DfsPreparedOperationPayload,
     ) -> std::result::Result<Option<Box<InlineSuccessor>>, crate::DfsError> {
@@ -1622,6 +1740,23 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         };
         let ready = &owner.ready;
         let next = &ready.plan;
+        if next.create_parent.as_ref().is_some_and(|parent| {
+            current
+                .transaction
+                .objects
+                .iter()
+                .any(|o| o.object_id == parent.object_id)
+        }) && self
+            .metadata_backend
+            .as_ref()
+            .expect("admitted writer")
+            .prepared_operation_digest(&current.operation_id)?
+            .is_none()
+        {
+            // This parent is still reserved by the first create. It can
+            // hand off only in a commit-plus-prepare writer session.
+            return Ok(None);
+        }
         let Some(provider) = self.publication_provider.current() else {
             return Ok(None);
         };
@@ -1635,7 +1770,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 .is_none()
             || self.source_adoption.reservation().is_some()
             || self.source_adoption.witness().is_some()
-            || !self.validated_inline_overwrite_plan(next)
+            || !self.validated_inline_write_plan(next)
         {
             return Ok(None);
         }
@@ -1648,7 +1783,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         if !fs.retention_policies.is_empty() {
             return Ok(None);
         }
-        let Some(mut payload) = self.plan_inline_successor(ready)? else {
+        let Some(mut payload) = self.plan_inline_successor(ready, current)? else {
             return Ok(None);
         };
         let (stored, existing) = self
@@ -1800,6 +1935,14 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         let (authorization, unrecorded_holders) = if recorded_receipt.is_some() {
             (None, Vec::new())
         } else if self.control_plane.is_some() {
+            // Subscribe before sampling the write set. A shrinking set
+            // can release a wait even if a removed member never replies.
+            if let Some(exchange) = self.namespace_execution.inline_write.exchange() {
+                exchange.configuration = self
+                    .publication_provider
+                    .current()
+                    .map(|provider| provider.authority.subscribe_configuration_snapshot());
+            }
             let context = self
                 .retained_metadata_replica_context(&digest.file_system_id, &digest.shard_id)?
                 .ok_or_else(|| crate::DfsError::Metadata {
@@ -1833,6 +1976,23 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 .ok_or_else(|| crate::DfsError::Metadata {
                     message: "publication prepare frame is unavailable".into(),
                 })?;
+            // Only yield the caller's own inline write. Recovery of a
+            // different intent reached during this request cannot take its
+            // continuation, even if both use this shard and write set.
+            if let crate::inline_preparation::InlineWrite::Exchanging(stored) =
+                &self.namespace_execution.inline_write
+                && (!stored.matches_prepare(&record)
+                    || !crate::inline_preparation::independent_body(&record)
+                    || self.source_adoption.reservation().is_some()
+                    || self.source_adoption.witness().is_some())
+            {
+                self.namespace_execution.inline_write = Default::default();
+            }
+            if let crate::inline_preparation::InlineWrite::Exchanging(stored) =
+                &self.namespace_execution.inline_write
+            {
+                stored.reserve(&record.digest);
+            }
             let authorization = self.authorize_metadata_shard_operation(
                 &shard,
                 &requirement,
@@ -1863,7 +2023,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             && payload.terminal_intent.is_some()
             && authorization.is_some()
         {
-            match self.inline_successor_for_commit(&payload) {
+            match self.inline_successor_for_append(&payload) {
                 Ok(next) => next,
                 Err(error) => {
                     tracing::debug!(target: "sinomo.dfs.metadata", %error, "inline successor requires ordinary admission");
@@ -1943,9 +2103,11 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             Some(crate::DfsCanonicalAuthorization::WriteSet {
                 operation_digest,
                 expected_shard,
+                expected_write_set,
+                required_node_ids,
+                commit_floor,
                 acknowledged_node_ids,
                 prepare_sequence,
-                ..
             }) => {
                 if operation_digest != digest.payload_digest
                     || prepare_sequence != digest.prepare_sequence
@@ -2015,6 +2177,18 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                     .chain(&pending_adds)
                     .cloned()
                     .collect::<BTreeSet<_>>();
+                // Even a shrink can change which holders sit outside the
+                // metadata round. Never publish a detached round across
+                // that change, including a race after its re-entry check.
+                if let Some(exchange) = self.namespace_execution.inline_write.exchange()
+                    && (current.shard != expected_shard
+                        || write_set != expected_write_set
+                        || floor != commit_floor
+                        || required.iter().ne(required_node_ids.iter()))
+                {
+                    *exchange = Default::default();
+                    return Ok(None);
+                }
                 if write_set.write_set.len() < floor || !required.is_subset(&acknowledged) {
                     return Ok(None);
                 }
@@ -2225,14 +2399,7 @@ impl DfsPublicationGuard {
         &mut self,
         stored_fs: Option<&crate::DfsFileSystem>,
     ) -> Option<crate::DfsPreparedOperationPayload> {
-        let next = self.inline_successor.as_mut()?;
-        let ready = &next.owner.ready;
-        let authority = ready.authority.upgrade()?;
-        authority.retained_complete_prefix_revision_for_generation(ready.generation)?;
-        if !ready.active() || stored_fs != Some(&next.file_system) {
-            return None;
-        }
-        next.payload.take()
+        self.inline_successor.as_mut()?.take_payload(stored_fs)
     }
 
     fn from_authorized(

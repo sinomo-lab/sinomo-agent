@@ -1070,7 +1070,16 @@ fn unknown_intent(outcome: &Result<crate::DfsStat, crate::DfsPosixError>) -> Str
 /// abort resolves the change by committing it and answers with that commit.
 #[test]
 fn native_abort_after_the_change_was_sent_resolves_it_by_commit() {
-    let (runtime, config) = shard("native-single-round-abort-sent");
+    abort_after_send("native-single-round-abort-sent", false);
+}
+
+#[test]
+fn native_routed_abort_returns_the_commit_that_resolved_its_open_intent() {
+    abort_after_send("native-single-round-routed-abort", true);
+}
+
+fn abort_after_send(name: &str, routed: bool) {
+    let (runtime, config) = shard(name);
     let p = config.primary_node_id.clone();
     let b = config.replica_node_ids[0].clone();
     let c = config.replica_node_ids[1].clone();
@@ -1107,7 +1116,29 @@ fn native_abort_after_the_change_was_sent_resolves_it_by_commit() {
             let intent_id = unknown_intent(&first);
             let refused = service.abort_pending_write(&intent_id);
             drop(hold.lock().unwrap().take());
-            let resolved = service.abort_pending_write(&intent_id);
+            let resolved = if routed {
+                // The outer abort observes an open row. Resolving the
+                // existing prepare changes only its state to committed.
+                let mut expected = service.coordinator.intent(&intent_id).unwrap().clone();
+                assert_eq!(expected.state, crate::DfsWriteIntentState::AwaitingReceipts);
+                expected.state = crate::DfsWriteIntentState::Committed;
+                let request = crate::DfsNamespaceOperation::AbortPendingWrite {
+                    path: path.to_owned(),
+                    object_id: expected.object_id.clone(),
+                    target_version: expected.target_version.clone(),
+                    intent_id: intent_id.clone(),
+                    write_operation_id: operation.to_owned(),
+                };
+                for _ in 0..2 {
+                    let result = service
+                        .abort_routed_pending_write(&p, &config.file_system_id, &request)
+                        .unwrap();
+                    assert_eq!(result, expected);
+                }
+                Ok(expected)
+            } else {
+                service.abort_pending_write(&intent_id)
+            };
             (refused, resolved, intent_id)
         },
     )
@@ -3024,4 +3055,211 @@ fn native_primary_records_a_restored_replica_without_its_write_set() {
     assert_eq!(read_stat.version, stat.version);
     assert_eq!(read_bytes, bytes);
     runtime.close().unwrap();
+}
+
+/// Lose the primary after it answered B. Both survivors must still have
+/// both hidden prepares, so a published B cannot come from commit replay.
+pub(crate) fn check_concurrent_takeover(
+    runtime: &DfsTestRuntime,
+    config: &DfsMetadataShardConfig,
+    a: &str,
+    path: &str,
+    version: &str,
+) {
+    let p = &config.primary_node_id;
+    let [b, c] = config.replica_node_ids.as_slice() else {
+        unreachable!()
+    };
+    for node in [b, c] {
+        for id in ["write-a", "write-b"] {
+            wait_until(
+                "member retained the hidden prepare",
+                runtime,
+                &[node],
+                || {
+                    changes(runtime, node, config, id)
+                        .iter()
+                        .any(|held| held.status == DfsPreparedOperationStatus::Prepared)
+                },
+            );
+        }
+    }
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (reached, held) = mpsc::channel();
+    runtime.install_fault(FaultRule {
+        source: None,
+        target: None,
+        route: None,
+        call_id: None,
+        origin: None,
+        remaining_hits: 32,
+        action: FaultAction::PauseAuthorityReply {
+            operation_id: crate::metadata_records::recovery_operation_id(a, config.epoch + 1),
+            reached,
+            gate: gate.clone(),
+        },
+    });
+    let b_prepare = change(runtime, b, config, "write-b");
+    let b_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (b_reached, b_held) = mpsc::channel();
+    runtime.install_fault(FaultRule {
+        source: None,
+        target: None,
+        route: None,
+        call_id: None,
+        origin: None,
+        remaining_hits: 32,
+        action: FaultAction::PauseAuthorityReply {
+            operation_id: crate::metadata_records::recovery_operation_id(
+                &b_prepare.operation_id,
+                config.epoch + 1,
+            ),
+            reached: b_reached,
+            gate: b_gate.clone(),
+        },
+    });
+    runtime.partition_node(
+        p,
+        Partition {
+            kv: true,
+            dfs: true,
+        },
+    );
+    lose(runtime, &[b, c], p);
+    let successor = taken_over(runtime, config, p, b, c);
+    held.recv_timeout(EVENT_BOUND)
+        .expect("A reached its successor's receiver");
+    b_held
+        .recv_timeout(EVENT_BOUND)
+        .expect("B reached its successor's receiver independently");
+    // Ask the successor before its own commit, via a surviving caller
+    // which never received the old primary's commit. A stale hit or an
+    // authoritative absence is a failure even if a retry later succeeds.
+    let follower = if &successor == b { c } else { b };
+    // The fixture seed can be the lost node. Wait on the surviving
+    // caller's own publication for the new record without using that seed.
+    let published = runtime.authority_publication(follower).unwrap();
+    wait_until("reader observes the successor", runtime, &[b, c], || {
+        published
+            .borrow()
+            .metadata_shards(&config.file_system_id)
+            .ok()
+            .flatten()
+            .is_some_and(|shards| {
+                shards.iter().any(|shard| {
+                    shard.shard_id == config.shard_id
+                        && shard.primary_node_id == successor
+                        && shard.epoch > config.epoch
+                })
+            })
+    });
+    let (progress, events) = mpsc::channel();
+    let blocked = progress.clone();
+    let guard = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        runtime.data_dir(&successor),
+        Arc::new(move |point, command, _| {
+            if matches!(point, crate::runtime_host::DaemonDfsPreDispatchTestPoint::InlineWriteClaimPending)
+                && command.is_some_and(|command| matches!(&command.routed_message.message,
+                    crate::DfsNetworkMessage::NamespaceRequest(ns)
+                    if matches!(&ns.operation, crate::DfsNamespaceOperation::LookupPath {..}
+                        | crate::DfsNamespaceOperation::LookupPaths {..} | crate::DfsNamespaceOperation::MetadataQuery {..})))
+            {
+                let _ = blocked.send(None);
+            }
+            Ok(())
+        }),
+    );
+    let mut reader = runtime.client(follower).unwrap();
+    reader.set_transport_operation_deadline(Some(Instant::now() + EVENT_BOUND));
+    let name = path.to_owned();
+    let observation = std::thread::spawn(move || {
+        let answer = reader.posix_read_file_distributed(&name);
+        let _ = progress.send(Some(format!("{answer:?}")));
+        answer
+    });
+    let response = events
+        .recv_timeout(EVENT_BOUND)
+        .expect("read reached successor");
+    assert!(
+        response.is_none(),
+        "early read before recovering B: {response:?}"
+    );
+    drop(guard);
+    release(&b_gate);
+    assert_eq!(observation.join().unwrap().unwrap(), vec![2; 4096]);
+    wait_until(
+        "successor commits B while A lacks its answer",
+        runtime,
+        &[b, c],
+        || {
+            changes(runtime, &successor, config, "write-b")
+                .iter()
+                .any(|held| held.status == DfsPreparedOperationStatus::Committed)
+        },
+    );
+    assert!(
+        !changes(runtime, &successor, config, "write-a")
+            .iter()
+            .any(|held| held.status == DfsPreparedOperationStatus::Committed)
+    );
+    let committed = changes(runtime, &successor, config, "write-b")
+        .into_iter()
+        .find(|r| r.status == DfsPreparedOperationStatus::Committed)
+        .unwrap();
+    let completion = committed.completed_request_completion.as_ref().unwrap();
+    assert!(crate::posix::owner_write::proves_completion(
+        &committed, completion
+    ));
+    let mut wrong = (*committed.payload).clone();
+    let Some(crate::DfsPreparedMetadataEffect::ResolvePreparedOperation { digest, .. }) =
+        wrong.metadata_effects.last_mut()
+    else {
+        panic!("missing predecessor")
+    };
+    digest.payload_digest.push('0');
+    assert!(!crate::posix::owner_write::proves_completion(
+        &wrong, completion
+    ));
+    let (stat, bytes) = read(runtime, b, path);
+    assert_eq!(stat.version.to_string(), version);
+    assert_eq!(bytes, vec![2; 4096]);
+    release(&gate);
+    wait_until(
+        "successor resolves A after release",
+        runtime,
+        &[b, c],
+        || {
+            changes(runtime, &successor, config, "write-a")
+                .iter()
+                .any(|held| held.status == DfsPreparedOperationStatus::Committed)
+        },
+    );
+}
+
+pub(crate) fn hold_concurrent_commit(
+    runtime: &DfsTestRuntime,
+    config: &DfsMetadataShardConfig,
+    operation_id: String,
+) -> Arc<tokio::sync::Semaphore> {
+    let [b, c] = config.replica_node_ids.as_slice() else {
+        unreachable!()
+    };
+    keep_with_paths(runtime, config, &[b, c]);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    for member in [b, c] {
+        runtime.install_fault(FaultRule {
+            source: Some(config.primary_node_id.clone()),
+            target: Some(member.clone()),
+            route: None,
+            call_id: None,
+            origin: Some(RpcOrigin::RegisteredHost),
+            remaining_hits: 32,
+            action: FaultAction::PauseExactWriteCommitPublication {
+                operation_id: operation_id.clone(),
+                gate: gate.clone(),
+                captured: Default::default(),
+            },
+        });
+    }
+    gate
 }

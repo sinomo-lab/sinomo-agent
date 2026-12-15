@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::*;
+mod inline_exchange;
+pub(crate) use inline_exchange::{InlineExchange, limits::PeerBudget};
 
 /// A replica whose direct prepare has not answered by this point gets an empty
 /// confirmation over the routed path, and again after each further interval.
@@ -149,6 +151,23 @@ fn metadata_authority_hedge_command(
             next_after_sequence: command.batch.next_after_sequence,
             journal_frames: Vec::new(),
         },
+    }
+}
+
+fn inline_exchange_pending(
+    shard: &DfsMetadataShardConfig,
+    operation: &DfsMetadataAuthorityOperation,
+) -> DfsError {
+    let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } = operation;
+    DfsError::MetadataCommitOutcomeUnknown {
+        file_system_id: shard.file_system_id.clone(),
+        shard_id: shard.shard_id.clone(),
+        epoch: shard.epoch,
+        operation_id: operation_id.clone(),
+        cause: crate::DfsCommitOutcomeUnknownCause::Interrupted {
+            detail: "inline authority exchange pending".into(),
+        },
+        current_primary_node_id: None,
     }
 }
 
@@ -528,13 +547,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let acknowledged_node_ids = self.fresh_metadata_shard_authority_acknowledgements(
             shard,
             &required_node_ids,
+            requirement,
             operation,
             prepared_batch,
             hedge_after,
             holders.as_deref_mut(),
         );
         if let Some(round) = holders.as_deref() {
-            self.set_collecting_holder_confirmations(round, false);
+            // Yielding execution does not end the round. A separate
+            // unfinished-write turn must not stage this content again
+            // while the caller or prepared recovery owns the exchange.
+            let parked = self
+                .namespace_execution
+                .inline_write
+                .exchange()
+                .is_some_and(|exchange| exchange.waiting());
+            self.set_collecting_holder_confirmations(round, parked);
         }
         let acknowledged_node_ids = acknowledged_node_ids?;
         let trace_probe_ms = probe_started.elapsed().as_millis();
@@ -738,6 +766,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         shard: &DfsMetadataShardConfig,
         required_node_ids: &BTreeSet<NodeId>,
+        requirement: &DfsMetadataCommitRequirement,
         operation: &DfsMetadataAuthorityOperation,
         prepared_batch: &DfsMetadataJournalBatch,
         hedge_after: Duration,
@@ -772,6 +801,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             operation,
             prepared_batch,
             targets.clone(),
+            requirement,
             deadline,
             hedge_after,
             &mut rejected_node_ids,
@@ -822,6 +852,55 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if behind.is_empty() && !unaligned.is_empty() {
             return Ok(acknowledged);
         }
+        if self.namespace_execution.inline_write.exchange().is_some() {
+            // Ordinary publication already owns bounded catch-up, snapshot
+            // repair and cursor durability. Ask for its next pass and wait
+            // outside admission. Only a new probe can establish authority.
+            let before = behind
+                .iter()
+                .map(|peer| {
+                    let cursor = self.metadata_replicated_through_sequence_for_target(
+                        peer,
+                        &prepared_batch.shard_id,
+                    )?;
+                    Ok((peer.clone(), cursor))
+                })
+                .collect::<Result<BTreeMap<_, _>, DfsError>>()?;
+            let Some(owner) = self.publication_execution.current() else {
+                return Ok(acknowledged);
+            };
+            let data = sinomo_core::local::SinomoDataDir::new(owner.data_root());
+            let lane = crate::runtime_host::daemon_dfs_metadata_publish_lane_scheduler(
+                &data,
+                &shard.file_system_id,
+                &prepared_batch.shard_id,
+            )
+            .map_err(|error| DfsError::Metadata {
+                message: error.to_string(),
+            })?;
+            let exchange = self
+                .namespace_execution
+                .inline_write
+                .exchange()
+                .expect("admitted exchange");
+            if before
+                .iter()
+                .all(|(peer, cursor)| exchange.catch_up.get(peer).is_some_and(|old| cursor <= old))
+            {
+                return Ok(acknowledged);
+            }
+            exchange.catch_up = before;
+            exchange.phase = inline_exchange::Phase::Publishing {
+                next: lane.subscribe_next_pass(),
+                _lane: lane,
+                deadline,
+            };
+            self.record_message_committed_work(DfsMessageCommittedWork {
+                publish_metadata: true,
+                ..Default::default()
+            });
+            return Err(inline_exchange_pending(shard, operation));
+        }
         for member in behind {
             if !self.catch_up_metadata_authority_member(
                 shard,
@@ -867,6 +946,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             operation,
             prepared_batch,
             targets,
+            requirement,
             deadline,
             hedge_after,
             &mut rejected_again,
@@ -1111,6 +1191,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         operation: &DfsMetadataAuthorityOperation,
         prepared_batch: &DfsMetadataJournalBatch,
         targets: BTreeSet<NodeId>,
+        requirement: &DfsMetadataCommitRequirement,
         operation_deadline: Option<Instant>,
         hedge_after: Duration,
         rejected_node_ids: &mut BTreeSet<NodeId>,
@@ -1168,6 +1249,71 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // cannot authorize publication.
             return Ok(acknowledged_node_ids);
         };
+        if let Some(mut answers) = self
+            .namespace_execution
+            .inline_write
+            .exchange()
+            .and_then(InlineExchange::take_answers)
+            && let Some(round) = holders.as_deref_mut()
+        {
+            let prefix = answers
+                .scope(shard, operation, requirement, &targets, round)
+                .cloned();
+            let advanced = prefix.as_ref() != Some(&prepared_prefix);
+            if let Some(prefix) = prefix {
+                // Prove only the intervening exact bytes, never replay a
+                // checkpoint or a long journal while holding admission.
+                let shard_id = &prepared_batch.shard_id;
+                let backend = self.metadata_backend.as_deref().expect("verified backend");
+                let same_history = || -> Result<bool, DfsError> {
+                    if !advanced { return Ok(true); }
+                    if prepared_prefix.journal_sequence.saturating_sub(prefix.journal_sequence)
+                        > DEFAULT_METADATA_JOURNAL_BATCH_ENTRY_LIMIT as u64
+                    {
+                        return Ok(false);
+                    }
+                    crate::metadata_journal::metadata_prefix_descends(
+                        backend, shard_id, &prefix, &prepared_prefix, |after| {
+                            Ok(backend.journal_batch_for_shard_since_limited(
+                                shard_id, after,
+                                DEFAULT_METADATA_JOURNAL_BATCH_ENTRY_LIMIT,
+                                DEFAULT_METADATA_JOURNAL_BATCH_BYTE_LIMIT,
+                            )?)
+                        },
+                    )
+                };
+                if answers.acknowledged(&targets) && same_history()? {
+                    answers.confirm_outside(self, round);
+                    answers.record(&self.node_id, &prepared_batch.shard_id, round);
+                    self.record_metadata_authority_replication_cursors(
+                        &prepared_batch.shard_id,
+                        &targets
+                            .iter()
+                            .map(|t| (t.clone(), prefix.journal_sequence))
+                            .collect::<Vec<_>>(),
+                    );
+                    acknowledged_node_ids.extend(targets);
+                    return Ok(acknowledged_node_ids);
+                }
+                if !advanced && answers.continue_calls(self) {
+                    self.namespace_execution
+                        .inline_write
+                        .exchange()
+                        .unwrap()
+                        .phase = inline_exchange::Phase::Waiting(answers);
+                    return Err(inline_exchange_pending(shard, operation));
+                }
+            }
+            if !advanced {
+                // Every call ended without complete proof. A refusal
+                // belongs to the normal record, alignment or catch-up
+                // owner. Never start a blocking round on this lane.
+                answers.rejections(rejected_node_ids, refusals, unaligned);
+                return Ok(acknowledged_node_ids);
+            }
+            // Re-probe an extending prefix with fresh nonces. The
+            // preparation's original slot and digest remain unchanged.
+        }
         let result = (|| {
             let mut targets_by_replicated_through_sequence = BTreeMap::<u64, Vec<NodeId>>::new();
             for target_node_id in targets {
@@ -1197,8 +1343,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Vec::with_capacity(targets_by_replicated_through_sequence.len());
             // A member the change names a holder gets the content of a new
             // write in the same message as the frames.
+            // A restarted inline write may only have the durable binding.
+            // Include it on the first fresh exchange, as on the live path.
+            // A successor without bytes can only ask for holder statements.
+            let inline = self.namespace_execution.inline_write.exchange().is_some();
             let carried_content = match holders.as_deref_mut() {
-                Some(round) if round.carry_content => self.holder_round_carried_content(round),
+                Some(round) if round.carry_content || inline => {
+                    self.holder_round_carried_content(round)
+                }
                 _ => None,
             };
             for (replicated_through_sequence, target_node_ids) in
@@ -1212,6 +1364,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 if metadata_authority_deadline_passed(operation_deadline) {
                     return Ok(acknowledged_node_ids);
                 }
+                #[cfg(test)]
+                let target_batch = target_batch.filter(|_| {
+                    let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
+                        operation;
+                    !crate::inline_preparation::WITHHOLD_AUTHORITY_SUFFIX.with(|slot| {
+                        slot.borrow().as_ref().is_some_and(|(id, withheld)| {
+                            id == operation_id
+                                && !withheld.swap(true, std::sync::atomic::Ordering::AcqRel)
+                        })
+                    })
+                });
                 let Some(target_batch) = target_batch else {
                     #[cfg(any(test, feature = "test-support"))]
                     if diagnostic_root.is_some() {
@@ -1320,16 +1483,107 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     })
                     .collect::<Vec<_>>();
             }
-            // Every target's prepare starts at once on the canonical metadata
-            // route, each group encoded once. A call's network deadline is the
-            // operation deadline: a prepare over a poor mobile link commonly
-            // needs a few hundred milliseconds, so `hedge_after` only decides
-            // when a still-silent target also gets an empty routed confirmation.
+            let mut granted = self
+                .namespace_execution
+                .inline_write
+                .exchange()
+                .and_then(InlineExchange::take_grant);
+            let eligible = self.namespace_execution.inline_write.exchange().is_some()
+                && matches!(
+                    requirement,
+                    DfsMetadataCommitRequirement::WriteSet {
+                        intent_w: 1 | 2,
+                        ..
+                    }
+                )
+                && holders.is_some();
+            if eligible && !lagging_node_ids.is_empty() {
+                // The bounded suffix cannot reach this member. Let the
+                // ordinary publisher advance it before probing everybody.
+                return Ok(acknowledged_node_ids);
+            }
+            // Charge the whole foreign set before starting even one call.
+            // Recovery is separately bounded and never queues behind clients.
+            let mut detach = eligible;
+            let mut reservation = None;
+            if eligible
+                && matches!(
+                    self.namespace_execution.inline_write,
+                    crate::inline_preparation::InlineWrite::Exchanging(_)
+                )
+            {
+                if let Some(scheduler) = self
+                    .publication_execution
+                    .current()
+                    .and_then(|owner| owner.scheduler())
+                {
+                    match inline_exchange::limits::reserve(
+                        scheduler,
+                        &authority_groups,
+                        &holders.as_deref().unwrap().outside,
+                        granted.take(),
+                    ) {
+                        Ok(lease) => {
+                            if lease.is_none() {
+                                lagging_node_ids.extend(
+                                    authority_groups
+                                        .iter()
+                                        .flat_map(|g| g.target_node_ids.iter().cloned()),
+                                );
+                                return Ok(acknowledged_node_ids);
+                            }
+                            reservation = lease;
+                        }
+                        Err(wait) => {
+                            self.namespace_execution
+                                .inline_write
+                                .exchange()
+                                .unwrap()
+                                .phase = inline_exchange::Phase::Capacity(wait);
+                            return Err(inline_exchange_pending(shard, operation));
+                        }
+                    }
+                } else {
+                    detach = false;
+                }
+            }
+            drop(granted);
+            // Encode each group once. The host launches a captured round
+            // after returning the lane. Each call keeps the operation deadline.
+            // A mobile upload can take hundreds of milliseconds, so
+            // `hedge_after` only schedules a routed confirmation.
+            if detach
+                && !authority_groups.is_empty()
+                && let Some(round) = holders.as_deref_mut()
+            {
+                let Some(mut fanout) = self
+                    .transport
+                    .capture_metadata_authority_fanout(&authority_groups, operation_deadline)
+                    .unwrap_or(None)
+                else {
+                    return Ok(acknowledged_node_ids);
+                };
+                let outside = self.capture_outside_holders(round, &mut fanout)?;
+                let exchange = self
+                    .namespace_execution
+                    .inline_write
+                    .exchange()
+                    .expect("admitted exchange");
+                exchange.capture(
+                    requirement,
+                    authority_groups,
+                    fanout,
+                    outside,
+                    round,
+                    hedge_after,
+                    reservation,
+                );
+                return Err(inline_exchange_pending(shard, operation));
+            }
+            // Ordinary rounds keep their eager direct fan-out and routed fallback.
             let mut fanout = self
                 .transport
                 .start_metadata_authority_fanout(&authority_groups, operation_deadline)
-                // The direct route is an accelerator. Without it every target
-                // receives its prepare over the ordinary routed path below.
                 .unwrap_or(None);
             // Hedges and routed re-sends back off to the network's own
             // liveness interval; neither ends a call.

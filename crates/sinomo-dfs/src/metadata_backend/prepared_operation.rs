@@ -232,6 +232,7 @@ impl LocalSobjMetadataBackend {
         &mut self,
         mut payload: DfsPreparedOperationPayload,
         source: Option<&crate::source_adoption::DfsSourceAdoptionWitness>,
+        mut successor: Option<Box<crate::publication_guard::InlineSuccessor>>,
     ) -> Result<DfsPreparedOperationDigest> {
         payload.normalize();
         payload.validate()?;
@@ -428,6 +429,61 @@ impl LocalSobjMetadataBackend {
             },
         )?;
         frame.private_projection = projection.is_some();
+        // An unsent, fresh second body can share the sync. The checked
+        // projector installs both hidden reservations in writer order.
+        // On any refusal, undo both and use the ordinary first prepare.
+        #[cfg(any(test, feature = "test-support"))]
+        if native_observation.is_some() {
+            successor = None;
+        }
+        if source.is_none()
+            && let Some(offer) = successor.as_mut()
+            && let Some(payload) =
+                offer.take_payload(self.tables.file_systems.get(&digest.file_system_id))
+            && self.can_pair_inline_successor(&record, &payload)
+            && let Ok((next_frame, next_op)) =
+                self.plan_inline_successor(payload, frame.private_projection)
+        {
+            let first_op = DfsMetadataTableOp::PutPreparedOperationV7 {
+                record: Box::new(record.clone()),
+            };
+            let mut rollback = DfsMetadataTableRollback::default();
+            if self
+                .tables
+                .apply_checked_with_rollback(first_op.clone(), &mut rollback)
+                .is_ok()
+                && self
+                    .tables
+                    .apply_checked_with_rollback(next_op.clone(), &mut rollback)
+                    .is_ok()
+                && offer.accept()
+            {
+                let mut undo = Some(rollback);
+                let (_, written) =
+                    self.write_journal_frames_unlocked(&frame, Some(&next_frame), &mut undo)?;
+                let last = next_frame.entry().sequence;
+                if let DfsMetadataTableOp::PutPreparedOperationV7 { record } = &next_op {
+                    offer.reserved(&record.digest);
+                }
+                let materialized = if projection.is_some() {
+                    self.finish_private_projection(last, written, first_op, Some(next_op))
+                } else {
+                    self.append_preapplied_table_ops(
+                        last,
+                        vec![first_op, next_op],
+                        undo.expect("preapplied pair"),
+                    )
+                };
+                drop(projection);
+                if let Err(error) = materialized {
+                    return Err(self.recover_authored_pair_error(error));
+                }
+                self.validate_projection_subscription()?;
+                self.checkpoint_local_materialization_cursor_if_due(last)?;
+                return Ok(digest);
+            }
+            rollback.rollback(&mut self.tables);
+        }
         let (entry, written) = self.write_journal_frames_unlocked(&frame, None, &mut None)?;
         if entry.sequence != digest.prepare_sequence {
             return Err(MetadataBackendError::Serde(
@@ -950,6 +1006,9 @@ impl LocalSobjMetadataBackend {
             .as_ref()
             .map_or(entry.sequence, |(frame, _)| frame.entry().sequence);
         let successor_op = successor.map(|(_, op)| op);
+        if let Some(DfsMetadataTableOp::PutPreparedOperationV7 { record }) = &successor_op {
+            commit_owner.reserve_inline_successor(&record.digest);
+        }
         let materialized = if projection.is_some() {
             self.finish_private_projection(last, written, commit_op, successor_op)
         } else {

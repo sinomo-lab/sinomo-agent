@@ -9,6 +9,7 @@ fn object_id() -> DfsObjectId {
 }
 
 mod prepared_operation;
+pub(crate) use prepared_operation::ConcurrentWriteCuts;
 mod stat_snapshot;
 mod write_set_member_state;
 

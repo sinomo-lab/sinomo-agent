@@ -156,40 +156,48 @@ fn metadata_prefix_probe_accepts_only_the_exact_materialized_checkpoint() {
 
 #[test]
 fn recovery_hydration_can_cancel_between_synchronous_backend_phases() {
-    let (runtime, client, _) = crate::test_support::current_native_metadata_service(
+    let (runtime, client, shard) = crate::test_support::current_native_metadata_service(
         "native-recovery-cancellation-between-phases",
         1,
         "/services",
     )
     .unwrap();
     drop(client);
-    // Recovery hydration is Main-side store work on the store-backed opener.
-    let mut service = runtime.metadata_primary_service("/services").unwrap();
-    let cancellation_checks = AtomicUsize::new(0);
-    let before = service
-        .metadata_backend()
-        .unwrap()
-        .journal_last_sequence()
-        .unwrap();
-    let completed = service
-        .hydrate_from_metadata_backend_for_commit_promotion_recovery_until_cancelled(&|| {
-            cancellation_checks.fetch_add(1, Ordering::SeqCst) >= 1
-        })
-        .unwrap();
-    assert!(!completed);
-    assert!(
-        cancellation_checks.load(Ordering::SeqCst) >= 2,
-        "the normal recovery driver must recheck cancellation after synchronous native backend work"
-    );
-    assert_eq!(
-        service
-            .metadata_backend()
-            .unwrap()
-            .journal_last_sequence()
-            .unwrap(),
-        before
-    );
-    drop(service);
+    // Hydration can legitimately yield before the first read if a
+    // competing writer has the shard. Take the normal shard admission
+    // to exercise cancellation specifically after synchronous I/O.
+    crate::runtime_host::with_daemon_dfs_exact_shard_service(
+        runtime.data_dir(&shard.primary_node_id),
+        &runtime.runtime_handle(),
+        &shard,
+        "cancel-during-hydration",
+        |service| {
+            let cancellation_checks = AtomicUsize::new(0);
+            let before = service
+                .metadata_backend()
+                .unwrap()
+                .journal_last_sequence()
+                .unwrap();
+            let cancel = || cancellation_checks.fetch_add(1, Ordering::SeqCst) >= 1;
+            let completed = service
+                .hydrate_from_metadata_backend_for_commit_promotion_recovery_until_cancelled(&cancel)
+                .unwrap();
+            assert!(!completed);
+            assert!(
+                cancellation_checks.load(Ordering::SeqCst) >= 2,
+                "the normal recovery driver must recheck cancellation after synchronous native backend work"
+            );
+            assert_eq!(
+                service
+                    .metadata_backend()
+                    .unwrap()
+                    .journal_last_sequence()
+                    .unwrap(),
+                before
+            );
+        },
+    )
+    .unwrap();
     runtime.close().unwrap();
 }
 
@@ -241,14 +249,22 @@ fn recovery_hydration_skips_fully_repaired_committed_pending_write() {
     );
     assert!(owner_dfs.writes.pending_writes.is_empty());
     assert!(owner_dfs.coordinator().repair_jobs().is_empty());
+    // The registered primary sends the notification after commit.
+    // Its caller can already observe both receipts while that RPC runs.
+    let lost = runtime
+        .wait_for_lost_rpc(
+            &owner,
+            &replica,
+            crate::DFS_DATA_COMMIT_VERSION_ROUTE,
+            sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+        )
+        .expect("the primary's promotion lost its reply");
     assert!(
         runtime
             .rpc_observations()
             .iter()
-            .any(|event| event.source == owner
-                && event.target == replica
-                && event.route == crate::DFS_DATA_COMMIT_VERSION_ROUTE
-                && event.phase == crate::test_support::DfsTestRpcPhase::EndedWithoutResponse),
+            .any(|event| event.call_id == lost
+                && event.phase == crate::test_support::DfsTestRpcPhase::AfterDispatch),
         "the lost response must follow actual native receiver execution"
     );
     let peer = runtime.client(&replica).unwrap();

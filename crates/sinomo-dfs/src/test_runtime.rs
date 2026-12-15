@@ -403,6 +403,14 @@ fn captured_write_reply(
 pub(crate) async fn pause_decoded_write_commit_publication(
     command: &crate::DfsMetadataJournalBatchCommand,
 ) -> Result<(), ServiceError> {
+    #[cfg(test)]
+    if let Some(probe) = &command.authority_probe {
+        let crate::DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
+            &probe.operation;
+        if let Some(gate) = write_gate(operation_id, true) {
+            gate.pause().await?;
+        }
+    }
     // The transport observer cannot inspect streamed metadata requests. Capture
     // only the identity after the native decoder and signer checks.
     if command.verify_prefix_only && command.prefix_probe.is_some() {
@@ -529,6 +537,77 @@ pub(crate) async fn pause_decoded_write_commit_publication(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) struct AuthorityReplyGate(std::sync::mpsc::Sender<()>, Arc<Semaphore>);
+
+#[cfg(test)]
+impl AuthorityReplyGate {
+    pub(crate) async fn pause(self) -> Result<(), ServiceError> {
+        let _ = self.0.send(());
+        self.1
+            .acquire()
+            .await
+            .map_err(|_| ServiceError::Service("authority reply gate closed".into()))?
+            .forget();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn authority_reply_gate(
+    command: &crate::DfsMetadataJournalBatchCommand,
+) -> Option<AuthorityReplyGate> {
+    let crate::DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
+        &command.authority_probe.as_ref()?.operation;
+    write_reply_gate(operation_id)
+}
+
+#[cfg(test)]
+pub(crate) fn write_reply_gate(operation_id: &str) -> Option<AuthorityReplyGate> {
+    write_gate(operation_id, false)
+}
+
+#[cfg(test)]
+fn write_gate(operation_id: &str, before: bool) -> Option<AuthorityReplyGate> {
+    NATIVE_RPC_CALL_CONTEXT
+        .try_with(|ctx| {
+            let fabric = ctx.fabric.upgrade()?;
+            let event = &ctx.observation;
+            let mut rules = fabric.faults.lock().unwrap();
+            let rule = rules.iter_mut().find(|rule| {
+                (match &rule.action {
+                    FaultAction::PauseAuthorityReply {
+                        operation_id: id, ..
+                    } => !before && id == operation_id,
+                    FaultAction::PauseAuthorityDelivery {
+                        operation_id: id, ..
+                    } => before && id == operation_id,
+                    _ => false,
+                }) && rule.source.as_ref().is_none_or(|id| id == &event.source)
+                    && rule.target.as_ref().is_none_or(|id| id == &event.target)
+                    && rule
+                        .route
+                        .as_ref()
+                        .is_none_or(|route| route == &event.route)
+                    && rule.origin.is_none_or(|origin| origin == event.origin)
+                    && rule.call_id.is_none_or(|id| id == event.call_id)
+            })?;
+            if rule.remaining_hits == 0 {
+                fabric.exhausted_budgets.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            rule.remaining_hits -= 1;
+            let (FaultAction::PauseAuthorityReply { reached, gate, .. }
+            | FaultAction::PauseAuthorityDelivery { reached, gate, .. }) = &rule.action
+            else {
+                unreachable!()
+            };
+            Some(AuthorityReplyGate(reached.clone(), gate.clone()))
+        })
+        .ok()
+        .flatten()
+}
+
 /// Bounded negative changes to replies already produced by native read RPC.
 #[derive(Clone, Copy)]
 pub enum ReadReplyFault {
@@ -641,6 +720,16 @@ pub enum FaultAction {
     },
     /// Hold the actual receiver's response after its native execution completes.
     PauseAfterDispatch(Arc<Semaphore>),
+    PauseAuthorityDelivery {
+        operation_id: String,
+        reached: std::sync::mpsc::Sender<()>,
+        gate: Arc<Semaphore>,
+    },
+    PauseAuthorityReply {
+        operation_id: String,
+        reached: std::sync::mpsc::Sender<()>,
+        gate: Arc<Semaphore>,
+    },
     /// Count each decoded membership-handoff probe at its receiver's ingress,
     /// and hold it there until `gate`, if any, gives it a permit. Other
     /// journal batches remain untouched.
@@ -769,6 +858,8 @@ struct Fabric {
     nodes: Mutex<BTreeMap<NodeId, Arc<Endpoint>>>,
     faults: Mutex<Vec<FaultRule>>,
     observations: Mutex<Vec<RpcObservation>>,
+    #[cfg(test)]
+    rpc_ended_without_response: std::sync::Condvar,
     observation_checkpoints: Mutex<Vec<RpcObservationCheckpoint>>,
     transfers: Mutex<Vec<Transfer>>,
     partitions: Mutex<BTreeMap<NodeId, Partition>>,
@@ -803,6 +894,8 @@ impl Fabric {
                 | FaultAction::PauseWriteCommitPublication { gate, .. }
                 | FaultAction::PauseWriteCommitCarriage { gate, .. }
                 | FaultAction::PauseExactWriteCommitPublication { gate, .. }
+                | FaultAction::PauseAuthorityDelivery { gate, .. }
+                | FaultAction::PauseAuthorityReply { gate, .. }
                 | FaultAction::PauseAfterDispatch(gate)
                 | FaultAction::BreakStreamDuringDispatch(gate)
                 | FaultAction::PauseStatMetadataReplyAfterDispatch { gate, .. }
@@ -840,7 +933,13 @@ impl Fabric {
     fn record(&self, observation: RpcObservation) {
         if let Ok(mut records) = self.observations.lock() {
             if records.len() < MAX_OBSERVATIONS {
+                #[cfg(test)]
+                let lost = observation.phase == RpcPhase::EndedWithoutResponse;
                 records.push(observation);
+                #[cfg(test)]
+                if lost {
+                    self.rpc_ended_without_response.notify_all();
+                }
                 return;
             }
         }
@@ -879,6 +978,8 @@ impl Fabric {
                     FaultAction::PauseWriteCommitPublication { .. }
                     | FaultAction::PauseWriteCommitCarriage { .. }
                     | FaultAction::PauseExactWriteCommitPublication { .. }
+                    | FaultAction::PauseAuthorityDelivery { .. }
+                    | FaultAction::PauseAuthorityReply { .. }
                     | FaultAction::HoldHandoffProbe { .. } => false,
                     FaultAction::CaptureTransferReplyAndLoseAfterDispatch { intent_id, .. } => {
                         intent_id.as_ref().is_none_or(|expected| {
@@ -3398,6 +3499,8 @@ impl DfsTestRuntime {
             nodes: Mutex::new(BTreeMap::new()),
             faults: Mutex::new(Vec::new()),
             observations: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            rpc_ended_without_response: std::sync::Condvar::new(),
             observation_checkpoints: Mutex::new(Vec::new()),
             transfers: Mutex::new(Vec::new()),
             partitions: Mutex::new(BTreeMap::new()),
@@ -5893,6 +5996,42 @@ impl DfsTestRuntime {
             .expect("native RPC observations")
             .clone()
     }
+    /// Join a real lost reply in the current observation window.
+    /// This never drives the sender or acquires a service lane.
+    #[cfg(test)]
+    pub(crate) fn wait_for_lost_rpc(
+        &self,
+        source: &NodeId,
+        target: &NodeId,
+        route: &str,
+        budget: Duration,
+    ) -> Option<u64> {
+        let observed = |records: &[RpcObservation]| {
+            records
+                .iter()
+                .find(|event| {
+                    &event.source == source
+                        && &event.target == target
+                        && event.route == route
+                        && event.phase == RpcPhase::EndedWithoutResponse
+                })
+                .map(|event| event.call_id)
+        };
+        let (records, _) = self
+            .fabric
+            .rpc_ended_without_response
+            .wait_timeout_while(
+                self.fabric
+                    .observations
+                    .lock()
+                    .expect("native RPC observations"),
+                budget,
+                |records| observed(records).is_none(),
+            )
+            .unwrap();
+        observed(&records)
+    }
+
     /// Read the same bounded carrier observations while its component-owning
     /// runtime is moved into a normal maintenance caller. This retains no
     /// service admission or mutation capability.
@@ -7897,6 +8036,8 @@ mod write_fault_filter_tests {
                 },
             }]),
             observations: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            rpc_ended_without_response: std::sync::Condvar::new(),
             observation_checkpoints: Mutex::new(Vec::new()),
             transfers: Mutex::new(Vec::new()),
             partitions: Mutex::new(BTreeMap::new()),

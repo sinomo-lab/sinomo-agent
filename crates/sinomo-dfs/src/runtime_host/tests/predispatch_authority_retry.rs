@@ -177,6 +177,7 @@ impl RetryFixture {
                     }
                     | DaemonDfsPreDispatchTestPoint::AfterMessageResponse { .. }
                     | DaemonDfsPreDispatchTestPoint::BeforeMetadataEffectPrepare { .. }
+                    | DaemonDfsPreDispatchTestPoint::BeforeReservedSourceRead { .. }
                     | DaemonDfsPreDispatchTestPoint::AwaitRepairProgress { .. } => {}
                     DaemonDfsPreDispatchTestPoint::PlacementRecoveryOwnerAcquired
                     | DaemonDfsPreDispatchTestPoint::ContentStoreCacheAccess

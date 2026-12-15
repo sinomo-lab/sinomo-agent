@@ -1065,6 +1065,11 @@ impl DfsMetadataTables {
                     root: demand.root,
                     receipt_generation,
                     enrollment_blocked_by,
+                    publication_reserved: self.receipt_publication_reserved(
+                        &object.file_system_id,
+                        object_id,
+                        &key.version,
+                    ),
                 },
             );
         }
@@ -1545,6 +1550,9 @@ impl DfsMetadataTables {
                     .expect("validated resolution")
                     .clone();
                 record.status = status;
+                if let Some(intent) = &record.terminal_intent {
+                    rollback.record_repair_index(self, intent.object_id.clone());
+                }
                 self.put_prepared_operation_indexed(record);
                 Ok(())
             }
@@ -1754,6 +1762,14 @@ impl DfsMetadataTables {
         }
         self.rebuild_namespace_prepare_footprint_indexes();
         self.rebuild_namespace_prepare_request_index();
+        let reserved = self
+            .namespace_prepare_object_owners
+            .values()
+            .flat_map(|index| index.keys().cloned())
+            .collect::<BTreeSet<_>>();
+        for object in reserved {
+            self.refresh_receipt_reservations(&object);
+        }
         Ok(())
     }
 
@@ -2060,6 +2076,10 @@ impl DfsMetadataTables {
     }
 
     pub(super) fn put_prepared_operation_indexed(&mut self, prepare: DfsPreparedOperationRecord) {
+        let object = prepare
+            .terminal_intent
+            .as_ref()
+            .map(|intent| intent.object_id.clone());
         if prepare.status != DfsPreparedOperationStatus::Prepared {
             let operation_id = prepare.operation_id.clone();
             if let Some(previous) = self.prepared_operations_v7.remove(&operation_id) {
@@ -2067,10 +2087,13 @@ impl DfsMetadataTables {
                 self.unindex_namespace_prepare_request(&previous);
             }
             self.prepared_operations_v7.insert(operation_id, prepare);
-            return;
+        } else {
+            let footprint = namespace_prepare_footprint(&prepare);
+            self.put_prepared_operation_indexed_with_footprint(prepare, footprint);
         }
-        let footprint = namespace_prepare_footprint(&prepare);
-        self.put_prepared_operation_indexed_with_footprint(prepare, footprint);
+        if let Some(object) = object {
+            self.refresh_receipt_reservations(&object);
+        }
     }
 
     fn namespace_request_order_key(
@@ -2108,6 +2131,162 @@ impl DfsMetadataTables {
             .filter(|request| request.status == DfsNamespaceRequestStatus::Pending)
             .map(Self::namespace_request_order_key)
             .collect();
+    }
+
+    /// A prior primary may have answered a write before replicating
+    /// its commit. A live write can also outlast the caller's claim.
+    /// Both cases rely on the same indexed durable reservations.
+    pub(crate) fn prepared_write_blocks_namespace(
+        &self,
+        fs: &DfsFileSystemId,
+        epoch: u64,
+        command: &crate::DfsNamespaceCommand,
+        preparing_content: bool,
+    ) -> bool {
+        use crate::{DfsMetadataSelection as Q, DfsNamespaceOperation as Op};
+        let Some(paths) = self.namespace_prepare_path_owners.get(fs) else {
+            return false;
+        };
+        let operation = &command.operation;
+        let observing = matches!(
+            operation,
+            Op::LookupPath { .. }
+                | Op::LookupPaths { .. }
+                | Op::MetadataQuery { .. }
+                | Op::PollNamespaceChanges { .. }
+        );
+        let pending = |ids: &BTreeSet<String>| {
+            ids.iter().any(|id| {
+                self.prepared_operations_v7.get(id).is_none_or(|record| {
+                    // The namespace owner has the entire write, including
+                    // the caller's reply. Its retry goes straight to that
+                    // owner. Requester-planned data writes have no namespace
+                    // completion. They must resolve their path to send the
+                    // missing content through the data-write protocol.
+                    let Some(completion) = record.completed_request_completion.as_ref() else {
+                        return false;
+                    };
+                    if record.status != DfsPreparedOperationStatus::Prepared
+                        || record.terminal_intent.is_none()
+                    {
+                        return false;
+                    }
+                    if observing {
+                        return record.owner_epoch < epoch;
+                    }
+                    // Rejoining the owner still compares the original
+                    // command digest before it can use the preparation.
+                    if matches!(operation, Op::WriteFile { .. })
+                        && completion.requester_node_id == command.requesting_node_id
+                        && completion.request_id == command.request_id
+                    {
+                        return false;
+                    }
+                    record.owner_epoch < epoch
+                        || crate::inline_preparation::independent_body(record)
+                })
+            })
+        };
+        let by_object = |object: &DfsObjectId| {
+            self.namespace_prepare_object_owners
+                .get(fs)
+                .and_then(|index| index.get(object))
+                .is_some_and(pending)
+        };
+        let by_path = |path: &str| {
+            let path = normalize_path(path);
+            paths.get(&path).is_some_and(pending)
+                || self
+                    .paths
+                    .get(&(fs.clone(), path))
+                    .and_then(|row| self.objects.get(&row.object_id))
+                    .and_then(|object| object.link_target_object_id.as_ref())
+                    .is_some_and(by_object)
+        };
+        let below = |path: &str, recursive: bool| {
+            let mut prefix = normalize_path(path);
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            by_path(path)
+                || paths
+                    .range(prefix.clone()..)
+                    .take_while(|(name, _)| name.starts_with(&prefix))
+                    .any(|(name, ids)| {
+                        (recursive || !name[prefix.len()..].contains('/')) && pending(ids)
+                    })
+        };
+        match operation {
+            Op::WriteFile { path, expected, .. } => {
+                // A different existing file does not update its parent.
+                // Creates can store first, then must observe the preceding
+                // parent's publication before preparing their changes.
+                by_path(path)
+                    || expected
+                        .as_ref()
+                        .is_some_and(|target| by_object(&target.object_id))
+                    || (!preparing_content
+                        && expected.is_none()
+                        && !self.paths.contains_key(&(fs.clone(), normalize_path(path)))
+                        && path
+                            .rsplit_once('/')
+                            .is_some_and(|(parent, _)| by_path(parent)))
+            }
+            Op::LookupPath { path, .. } => by_path(path),
+            Op::LookupPaths { paths } => paths.iter().any(|p| by_path(p)),
+            Op::FileSync { path, target } => by_object(&target.object_id) || by_path(path),
+            Op::DirectorySync { path, target } => {
+                by_object(&target.object_id) || below(path, false)
+            }
+            Op::MetadataQuery { query } => match &query.selection {
+                Q::StatAtPathV2 { path } => by_path(path),
+                Q::StatAtPathV1 { request } => by_path(&request.path),
+                Q::StatProjectionV1 { request } => {
+                    by_object(&request.object_id) || by_path(&request.object_path)
+                }
+                Q::StatObjectV1 { object_id }
+                | Q::CurrentObject { object_id }
+                | Q::ObjectLifecycle { object_id }
+                | Q::CurrentObjectForNamespaceJob { object_id, .. } => by_object(object_id),
+                Q::DirectoryPage { path, .. } | Q::DirectoryPageForNamespaceJob { path, .. } => {
+                    below(path, false)
+                }
+                Q::SubtreeObjectPageV1 { path, .. } => below(path, true),
+                Q::RetainedRevisions {
+                    path, object_id, ..
+                } => {
+                    path.as_deref().is_some_and(by_path)
+                        || object_id.as_ref().is_some_and(by_object)
+                }
+                Q::Version {
+                    identity,
+                    allow_current: true,
+                    ..
+                } => by_object(&identity.object_id),
+                _ => false,
+            },
+            _ => operation.involved_paths().into_iter().any(|path| {
+                let path = path.trim_end_matches('/');
+                let recursive = matches!(
+                    operation,
+                    Op::Rename { .. }
+                        | Op::ConditionalRename { .. }
+                        | Op::RenameSingleNamespaceAtomic { .. }
+                        | Op::RenameDirectoryBounded { .. }
+                        | Op::Rmdir { .. }
+                        | Op::ConditionalRmdir { .. }
+                        | Op::ClearDirRecursive { .. }
+                );
+                (if recursive {
+                    below(path, true)
+                } else {
+                    by_path(path)
+                }) || (crate::inline_preparation::changes_parent_entry(operation, path)
+                    && path
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, _)| by_path(parent)))
+            }),
+        }
     }
 
     pub(crate) fn prepared_operation_reservations(
@@ -2938,17 +3117,22 @@ pub(crate) struct DfsMetadataTableRollback {
 }
 
 impl DfsMetadataTableRollback {
+    fn record_repair_index(&mut self, tables: &DfsMetadataTables, object_id: DfsObjectId) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.repair_index.entry(object_id)
+        {
+            let entries = tables.repair_index.object_entries(entry.key());
+            entry.insert(entries);
+        }
+    }
+
     fn record(&mut self, tables: &DfsMetadataTables, op: &DfsMetadataTableOp) {
         if self.status_index.is_none() {
             self.status_index = Some(tables.status_index.clone());
         }
         if let DfsMetadataStatusMutationEffect::Object(object_id) =
             DfsMetadataTables::status_mutation_effect(op)
-            && let std::collections::hash_map::Entry::Vacant(entry) =
-                self.repair_index.entry(object_id)
         {
-            let entries = tables.repair_index.object_entries(entry.key());
-            entry.insert(entries);
+            self.record_repair_index(tables, object_id);
         }
         match op {
             // Both leave an outcome in place of a body: an eviction always, a

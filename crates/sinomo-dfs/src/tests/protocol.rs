@@ -2301,6 +2301,11 @@ fn stage_command_accepts_metadata_shard_primary_for_transient_object() {
         actual_config.subtree_policies.contains(&policy),
         "stage coverage requires its actual committed required-node rule: {actual_config:?}"
     );
+    // Apply publishes to the actor. This writer uses a different node's
+    // configuration projection to select the required holders.
+    runtime
+        .wait_published_configuration_current(&owner)
+        .unwrap();
     let mut writer = runtime.client(&owner).unwrap();
     let (_, _, write_policy) = writer
         .managed_replication_policy_for_path(path, DfsObjectPolicy::ReplicatedConfirmed, 2)

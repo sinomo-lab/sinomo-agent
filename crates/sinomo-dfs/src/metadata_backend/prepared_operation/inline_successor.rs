@@ -19,8 +19,9 @@ impl LocalSobjMetadataBackend {
         };
         if slot == u64::MAX
             || journal_segment_id(self.next_sequence) != journal_segment_id(slot)
-            || current.digest.prepare_sequence != self.materialized_through_sequence
-            || current.digest.prepare_sequence.checked_add(1) != Some(self.next_sequence)
+            || self.materialized_through_sequence.checked_add(1) != Some(self.next_sequence)
+            || !(current.digest.prepare_sequence == self.materialized_through_sequence
+                || current.digest.prepare_sequence == self.next_sequence)
             || current.status != DfsPreparedOperationStatus::Prepared
             || next.owner_epoch == 0
             || self.instance_authority_epoch != Some(next.owner_epoch)
@@ -43,10 +44,19 @@ impl LocalSobjMetadataBackend {
         {
             return false;
         }
-        let Some((first, original)) = self.held_overwrite(&current.payload) else {
+        let Some((first, original)) = self
+            .held_overwrite(&current.payload)
+            .or_else(|| self.held_create(&current.payload, None))
+        else {
             return false;
         };
-        let Some((second, request)) = self.held_overwrite(next) else {
+        let predecessor = (current.digest.prepare_sequence == self.materialized_through_sequence
+            && first.touch_parent_on_create)
+            .then_some(&*current.payload);
+        let Some((second, request)) = self
+            .held_overwrite(next)
+            .or_else(|| self.held_create(next, predecessor))
+        else {
             return false;
         };
         let key = request.request_key();
@@ -70,7 +80,110 @@ impl LocalSobjMetadataBackend {
                 &second.intent_id,
                 crate::intent::stable_operation_order_token(&key.1).as_deref(),
             )
-            && tables.prepared_operation_reservations(next).is_empty()
+            && tables
+                .prepared_operation_reservations(next)
+                .iter()
+                .all(|reservation| {
+                    predecessor.is_some()
+                        && second.touch_parent_on_create
+                        && reservation.digest == current.digest
+                })
+    }
+
+    fn held_create<'a>(
+        &self,
+        payload: &'a DfsPreparedOperationPayload,
+        predecessor: Option<&DfsPreparedOperationPayload>,
+    ) -> Option<(&'a DfsWriteIntentRecord, &'a DfsNamespaceRequestCompletion)> {
+        let intent = payload.prepared_intent.as_ref()?;
+        let result = payload.completed_request_completion.as_ref()?;
+        let target = payload
+            .transaction
+            .objects
+            .iter()
+            .find(|row| row.object_id == intent.object_id)?;
+        let parent = payload
+            .transaction
+            .objects
+            .iter()
+            .find(|row| row.kind == DfsObjectKind::Directory)?;
+        let old = self.tables.objects.get(&parent.object_id)?;
+        let expected = predecessor
+            .and_then(|before| {
+                before
+                    .transaction
+                    .objects
+                    .iter()
+                    .find(|row| row.object_id == parent.object_id)
+            })
+            .unwrap_or(old);
+        let mut touched = expected.clone();
+        touched.version = parent.version.clone();
+        touched.modified_at_unix_nanos = parent.modified_at_unix_nanos;
+        touched.changed_at_unix_nanos = parent.changed_at_unix_nanos;
+        touched.last_modified_by_event_id = parent.last_modified_by_event_id.clone();
+        (intent.touch_parent_on_create
+            && intent.base_version.is_none()
+            && intent.create_predecessor_object_id.is_none()
+            && matches!(intent.publication, crate::DfsWritePublication::Current)
+            && target.kind == DfsObjectKind::File
+            && target.policy == sinomo_core::DfsObjectPolicy::ReplicatedEventual
+            && target.namespace_link_count == Some(1)
+            && target
+                .path
+                .rsplit_once('/')
+                .is_some_and(|(dir, _)| dir == parent.path.trim_end_matches('/'))
+            && old.kind == DfsObjectKind::Directory
+            && touched == *parent
+            && parent.version != expected.version
+            && parent.modified_at_unix_nanos > expected.modified_at_unix_nanos
+            && parent.changed_at_unix_nanos > expected.changed_at_unix_nanos
+            && payload.expected_journal_sequence.is_none()
+            && payload.journal_operation_id.is_none()
+            && payload.metadata_effects.is_empty()
+            && payload.completed_request.is_none()
+            && payload.transaction.objects.len() == 2
+            && payload.transaction.versions.len() == 2
+            && payload.transaction.file_version_pins.is_none()
+            && payload.transaction.advisory_lock_states.is_empty()
+            && payload.transaction.extension_expectations.is_empty()
+            && payload.transaction.content_reference_identity.is_none()
+            && payload.transaction.contribution_digest.is_none()
+            && payload.expected_object_versions.len() == 2
+            && payload.expected_path_occupants.len() == 2
+            && result.file_system_id == payload.file_system_id
+            && result.authority_shard_id == payload.shard_id
+            && result.transaction_id == payload.transaction.transaction_id
+            && payload.expected_path_occupants.iter().any(|e| {
+                e.path == normalize_path(&parent.path)
+                    && e.expected_object_id.as_ref() == Some(&parent.object_id)
+            })
+            && payload.expected_object_versions.iter().any(|e| {
+                e.object_id == parent.object_id
+                    && e.expected_version.as_ref() == Some(&expected.version)
+            })
+            && payload
+                .expected_object_versions
+                .iter()
+                .any(|e| e.object_id == target.object_id && e.expected_version.is_none())
+            && payload
+                .expected_path_occupants
+                .iter()
+                .any(|e| e.path == normalize_path(&target.path) && e.expected_object_id.is_none())
+            && target.object_id
+                == crate::intent::stable_create_object_id(
+                    &result.requester_node_id,
+                    &target.path,
+                    &result.request_id,
+                )
+            && target.version
+                == crate::intent::stable_write_target_version(
+                    &result.requester_node_id,
+                    &target.object_id,
+                    &result.request_id,
+                )
+            && crate::posix::owner_write::proves_completion(payload, result))
+        .then_some((intent, result))
     }
 
     fn held_overwrite<'a>(
@@ -126,7 +239,7 @@ impl LocalSobjMetadataBackend {
         .then_some((intent, completion))
     }
 
-    /// Use the slot after the provisional commit without advancing the
+    /// Use the slot after the provisional first frame without advancing the
     /// writer. The caller preapplies the checked table operation in that order.
     pub(super) fn plan_inline_successor(
         &self,

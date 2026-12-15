@@ -584,8 +584,8 @@ pub use message_transport::{
     DfsTransportIdentity, materialize_dfs_routed_call_sync,
 };
 pub(crate) use message_transport::{
-    DfsMetadataAuthorityFanout, DfsMetadataAuthorityFanoutEvent, DfsMetadataAuthorityFanoutSignal,
-    DfsMetadataAuthorityFanoutWorkers, DfsMetadataJournalBatchDirectGroup,
+    DfsMetadataAuthorityFanout, DfsMetadataAuthorityFanoutEvent, DfsMetadataAuthorityFanoutWorkers,
+    DfsMetadataJournalBatchDirectGroup,
 };
 pub use metadata_api::{
     DfsCrossShardPinTransferPlan, DfsForeignShardSourceEvictionPlan, DfsMetadataBackend,

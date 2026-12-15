@@ -325,6 +325,7 @@ pub(crate) fn park_one_repair_need_for_test(
             owner_root: Some(crate::metadata_summary::RepairRoot::Permanent),
             receipt_generation: 0,
             enrollment_blocked_by: None,
+            publication_reserved: false,
         },
     );
     let primaries = || BTreeMap::from([("services".to_owned(), 1)]);
@@ -385,6 +386,7 @@ fn a_reachability_event_newer_than_the_view_a_need_parked_on_is_served_again() {
             owner_root: Some(crate::metadata_summary::RepairRoot::Permanent),
             receipt_generation: 0,
             enrollment_blocked_by: None,
+            publication_reserved: false,
         },
     );
     let primaries = || BTreeMap::from([("services".to_owned(), 1)]);
@@ -473,6 +475,7 @@ fn an_authority_event_newer_than_the_view_a_turn_dispatched_with_is_served_again
             owner_root: Some(crate::metadata_summary::RepairRoot::Permanent),
             receipt_generation: 0,
             enrollment_blocked_by: None,
+            publication_reserved: false,
         },
     );
     let primaries = || BTreeMap::from([("services".to_owned(), 1)]);

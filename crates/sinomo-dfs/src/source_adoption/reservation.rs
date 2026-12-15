@@ -678,6 +678,20 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         &mut self,
         reservation: &crate::DfsSourceFamilyReservation,
     ) -> std::result::Result<DfsCrossShardSourceFamily, crate::DfsError> {
+        #[cfg(test)]
+        if let Some((root, _)) = self.native_publication_owner_for_observation()
+            && let Some(hook) = crate::runtime_host::daemon_dfs_pre_dispatch_test_hook(
+                &sinomo_core::local::SinomoDataDir::new(root),
+            )
+        {
+            hook(
+                crate::runtime_host::DaemonDfsPreDispatchTestPoint::BeforeReservedSourceRead {
+                    job_id: &reservation.coordinator_job_id,
+                },
+                None,
+                None,
+            )?;
+        }
         let family = self
             .metadata_backend
             .as_mut()

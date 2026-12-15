@@ -170,6 +170,10 @@ pub enum DfsError {
     /// boundary.
     #[error("path {path} is moving between metadata shards; retry the operation")]
     Busy { path: String },
+    /// A later write owns this row. The original receipt still needs
+    /// its own generation and authority checks once that write settles.
+    #[error("a prepared write reserves the receipt projection for object {object_id}")]
+    ReceiptPublicationReserved { object_id: DfsObjectId },
     /// Another live holder has the placement job's permit, such as a
     /// placement request that waits for the admission this caller holds.
     /// The caller hands back whatever it holds and runs again on the

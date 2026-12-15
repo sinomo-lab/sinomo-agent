@@ -11,12 +11,15 @@ use crate::{
     protocol::DfsOwnerWriteContent,
 };
 use sinomo_core::node::NodeId;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static AFTER_INLINE_FANOUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static WITHHOLD_AUTHORITY_SUFFIX: std::cell::RefCell<Option<(String, Arc<AtomicBool>)>> = const { std::cell::RefCell::new(None) };
     pub(crate) static AFTER_GROUP_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -24,6 +27,7 @@ thread_local! {
 // an arriving request waits outside the shard instead of passing the
 // earlier writes that must re-enter it to publish.
 const MAX_PREPARATIONS_PER_SHARD: usize = 8;
+const MAX_CONCURRENT_WRITES: usize = 2;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Progress {
@@ -40,28 +44,95 @@ pub(crate) struct Claim {
     requester: NodeId,
     id: String,
     path: String,
+    // Queued claims hold no permit or publication authority. Every active
+    // request owns one bounded inline body until it gives up its permit.
+    window: Option<Arc<Semaphore>>,
+    _slot: Option<PendingSlot>,
+    permit: std::sync::OnceLock<OwnedSemaphorePermit>,
+    object: std::sync::OnceLock<DfsObjectId>,
+    parent: std::sync::OnceLock<ParentTurn>,
+    prepare: std::sync::OnceLock<crate::DfsPreparedOperationDigest>,
+    // Suppress the recovery wake only after this exact prepare committed.
+    // This flag never supplies a result to a caller.
+    published: AtomicBool,
     // A predecessor only advises when the content disk is likely free.
     // Its result, proof and authorization never pass to this request.
     predecessor: Option<watch::Receiver<Progress>>,
     progress: watch::Sender<Progress>,
-    ready: std::sync::OnceLock<Weak<ReadyOverwrite>>,
+    ready: std::sync::OnceLock<Weak<ReadyInlineWrite>>,
+}
+
+/// Only creates change a directory. Register the parent after resolving
+/// the actual directory row under admission, before yielding its lane.
+#[derive(Debug)]
+struct ParentTurn {
+    id: DfsObjectId,
+    prior: Vec<watch::Receiver<Progress>>,
 }
 
 /// The mutation scheduler owns this bounded set. A worker (or the RPC
 /// waiting for readmission) owns the strong reference. Dropping either on
 /// cancellation releases the claim without requiring a running executor.
 #[derive(Default, Debug)]
-pub(crate) struct Preparations(Mutex<Vec<Weak<Claim>>>);
+pub(crate) struct Preparations {
+    pub(super) host: Option<sinomo_core::local::SinomoDataDir>,
+    claims: Mutex<Vec<Weak<Claim>>>,
+    queues: Mutex<BTreeMap<DfsMutationLaneKey, Weak<Semaphore>>>,
+}
+
+/// Keep at most MAX_PREPARATIONS_PER_SHARD registered claims per
+/// shard, including same-path waiters. Overflow keeps only its existing
+/// served request and a FIFO place outside execution. A slot is valid on
+/// the same scheduler and lane only, and never confers admission.
+#[derive(Debug)]
+pub(crate) struct PendingSlot {
+    _owner: Arc<crate::DfsMutationScheduler>,
+    permit: OwnedSemaphorePermit,
+}
+
+impl Preparations {
+    fn slot(
+        &self,
+        scheduler: &Arc<crate::DfsMutationScheduler>,
+        lane: &DfsMutationLaneKey,
+        offered: Option<PendingSlot>,
+    ) -> Result<PendingSlot, InlineWait> {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = queues.get(lane).and_then(Weak::upgrade).unwrap_or_else(|| {
+            queues.retain(|_, q| q.strong_count() != 0);
+            let q = Arc::new(Semaphore::new(MAX_PREPARATIONS_PER_SHARD));
+            queues.insert(lane.clone(), Arc::downgrade(&q));
+            q
+        });
+        if let Some(slot) = offered
+            && Arc::ptr_eq(slot.permit.semaphore(), &queue)
+        {
+            return Ok(slot);
+        }
+        match Arc::clone(&queue).try_acquire_owned() {
+            Ok(permit) => Ok(PendingSlot {
+                _owner: Arc::clone(scheduler),
+                permit,
+            }),
+            Err(_) => Err(InlineWait::Capacity(Arc::clone(scheduler), queue)),
+        }
+    }
+}
 
 impl crate::DfsMutationScheduler {
-    /// Called under mutation admission. Conflicting operations and status
-    /// queries wait outside admission until the claim is dropped. Independent
-    /// requests can plan immediately, then wait only for the peer send.
+    pub(crate) fn concurrent_inline_enabled(&self) -> bool {
+        self.concurrent_inline.load(Ordering::Acquire)
+    }
+
+    /// Register under the scheduler's existing admission. The physical
+    /// writer remains the final arbiter of resolved row conflicts.
     pub(crate) fn begin_inline_preparation(
         self: &Arc<Self>,
         message: &DfsMessageCommand,
         candidate: Option<DfsMutationLaneKey>,
-    ) -> Result<InlineWrite, watch::Receiver<Progress>> {
+        write_set: bool,
+        slot: Option<PendingSlot>,
+    ) -> Result<InlineWrite, InlineWait> {
         use DfsNetworkMessage as Message;
         let (requester, id) = match &message.routed_message.message {
             Message::NamespaceRequest(ns) => (&ns.requesting_node_id, &ns.request_id),
@@ -76,78 +147,197 @@ impl crate::DfsMutationScheduler {
             }
             _ => return Ok(InlineWrite::Off),
         };
+        let path = match &message.routed_message.message {
+            Message::NamespaceRequest(ns)
+                if message.routed_message.source_node_id == ns.requesting_node_id =>
+            {
+                match &ns.operation {
+                    DfsNamespaceOperation::WriteFile {
+                        path,
+                        bytes: DfsOwnerWriteContent::Inline(bytes),
+                        expected: None,
+                    } if !bytes.is_empty()
+                        && bytes.len() as u64 <= INLINE_BLOB_SMALL_LIMIT_BYTES =>
+                    {
+                        Some(path)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let concurrent =
+            write_set && self.concurrent_inline_enabled() && candidate.is_some() && path.is_some();
         let mut claims = self
             .preparations
-            .0
+            .claims
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         claims.retain(|c| c.strong_count() != 0);
         let mut count = 0;
         let mut oldest = None;
         let mut predecessor = None;
+        let mut window = None;
+        let mut blocked = false;
         for prior in claims.iter().filter_map(Weak::upgrade) {
-            if (&prior.requester == requester && &prior.id == id)
-                || matches!(&message.routed_message.message, Message::NamespaceRequest(ns)
-                    if prior.lane.file_system_id == ns.file_system_id
-                        && matches!(&ns.operation, DfsNamespaceOperation::WriteFile { path, .. }
-                            if *path == prior.path))
-            {
-                return Err(prior.progress.subscribe());
+            let same_request = &prior.requester == requester && &prior.id == id;
+            if same_request || prior.conflicts_with(message, concurrent) {
+                if !concurrent {
+                    return Err(InlineWait::Conflict(prior.progress.subscribe()));
+                }
+                blocked = true;
             }
             if candidate.as_ref() == Some(&prior.lane) {
                 if count == 0 {
                     oldest = Some(prior.progress.subscribe());
                 }
                 count += 1;
+                window = prior.window.clone().or(window);
                 predecessor = Some(prior.progress.subscribe());
             }
         }
-        let Message::NamespaceRequest(ns) = &message.routed_message.message else {
+        let (Some(lane), Some(path)) = (candidate, path) else {
             return Ok(InlineWrite::Off);
         };
-        let (
-            Some(lane),
-            DfsNamespaceOperation::WriteFile {
-                path,
-                bytes: DfsOwnerWriteContent::Inline(bytes),
-                expected: None,
-            },
-        ) = (candidate, &ns.operation)
-        else {
-            return Ok(InlineWrite::Off);
+        if !concurrent {
+            if count >= MAX_PREPARATIONS_PER_SHARD {
+                return Err(InlineWait::Conflict(
+                    oldest.expect("full shard has an owner"),
+                ));
+            }
+            if count < 2
+                && !predecessor
+                    .as_ref()
+                    .is_some_and(|prior| matches!(*prior.borrow(), Progress::Storing))
+                && !self.has_queued_shard_waiter(&lane)
+            {
+                return Ok(InlineWrite::Off);
+            }
+        }
+        let slot = if concurrent {
+            Some(self.preparations.slot(self, &lane, slot)?)
+        } else {
+            None
         };
-        if bytes.is_empty()
-            || bytes.len() as u64 > INLINE_BLOB_SMALL_LIMIT_BYTES
-            || message.routed_message.source_node_id != ns.requesting_node_id
-        {
-            return Ok(InlineWrite::Off);
-        }
-        if count >= MAX_PREPARATIONS_PER_SHARD {
-            return Err(oldest.expect("a full shard has a first preparation"));
-        }
-        // Keep an uncontended write on the direct path. A preceding sync
-        // counts as contention even if nobody else is waiting for the lane.
-        // Once several writes are lined up, include the tail of that burst.
-        if count < 2
-            && !predecessor
-                .as_ref()
-                .is_some_and(|prior| matches!(*prior.borrow(), Progress::Storing))
-            && !self.has_queued_shard_waiter(&lane)
-        {
-            return Ok(InlineWrite::Off);
-        }
+        let window = concurrent
+            .then(|| window.unwrap_or_else(|| Arc::new(Semaphore::new(MAX_CONCURRENT_WRITES))));
         let claim = Arc::new(Claim {
             _scheduler: Arc::clone(self),
             lane,
-            requester: ns.requesting_node_id.clone(),
-            id: ns.request_id.clone(),
+            requester: requester.clone(),
+            id: id.clone(),
             path: path.clone(),
+            window,
+            _slot: slot,
+            permit: Default::default(),
+            object: Default::default(),
+            parent: Default::default(),
+            prepare: Default::default(),
+            published: AtomicBool::new(false),
             predecessor,
             progress: watch::channel(Progress::Planned).0,
             ready: Default::default(),
         });
         claims.push(Arc::downgrade(&claim));
+        if let Some(window) = &claim.window {
+            if !blocked && let Ok(permit) = Arc::clone(window).try_acquire_owned() {
+                claim
+                    .permit
+                    .set(permit)
+                    .expect("one permit per inline write");
+            }
+            let active = MAX_CONCURRENT_WRITES - window.available_permits();
+            tracing::trace!(target: "sinomo.perf", shard = %claim.lane.shard_id.0,
+                queued_writes = (count + 1).saturating_sub(active),
+                active_writes = active, "inline write admission");
+            if claim.permit.get().is_none() {
+                return Err(InlineWait::Turn(claim));
+            }
+        }
         Ok(InlineWrite::Candidate(claim))
+    }
+
+    pub(crate) fn serves_prepare(&self, digest: &crate::DfsPreparedOperationDigest) -> bool {
+        self.preparations
+            .claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|claim| claim.prepare.get() == Some(digest))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum InlineWait {
+    Capacity(Arc<crate::DfsMutationScheduler>, Arc<Semaphore>),
+    Conflict(watch::Receiver<Progress>),
+    Turn(Arc<Claim>),
+    Reservation {
+        _scheduler: Arc<crate::DfsMutationScheduler>,
+        publication: watch::Receiver<()>,
+        configuration: watch::Receiver<Arc<crate::DfsConfigurationSnapshot>>,
+    },
+}
+
+impl InlineWait {
+    /// Wait without a lane. Any finishing writer releases a slot, including a
+    /// younger writer whose predecessor is still waiting on a peer.
+    #[tracing::instrument(
+        target = "sinomo.perf",
+        level = "trace",
+        name = "dfs.write.wait_turn",
+        skip_all,
+        fields(stage = "dfs.write.wait_turn")
+    )]
+    pub(crate) async fn wait(self) -> Option<InlineWrite> {
+        async fn released(mut progress: watch::Receiver<Progress>) {
+            while progress.changed().await.is_ok() {}
+        }
+        match self {
+            Self::Reservation {
+                _scheduler,
+                mut publication,
+                mut configuration,
+            } => {
+                tokio::select! {
+                    _ = publication.changed() => {},
+                    _ = configuration.changed() => {},
+                }
+                None
+            }
+            Self::Capacity(owner, queue) => {
+                let permit = queue
+                    .acquire_owned()
+                    .await
+                    .expect("inline queue stays open");
+                Some(InlineWrite::Reserved(PendingSlot {
+                    _owner: owner,
+                    permit,
+                }))
+            }
+            Self::Conflict(wait) => {
+                released(wait).await;
+                None
+            }
+            Self::Turn(claim) => {
+                // A queued predecessor can itself depart while waiting.
+                // Check the ordered queue again before taking capacity.
+                while let Some(wait) = claim.earlier_conflict() {
+                    released(wait).await;
+                }
+                let window = claim.window.as_ref().expect("queued inline claim");
+                let permit = Arc::clone(window)
+                    .acquire_owned()
+                    .await
+                    .expect("window never closed");
+                claim
+                    .permit
+                    .set(permit)
+                    .expect("one permit per inline write");
+                Some(InlineWrite::Candidate(claim))
+            }
+        }
     }
 }
 
@@ -158,15 +348,22 @@ pub(crate) enum InlineWrite {
     /// The durable owner version is occupied by a different body. This
     /// submission must not claim the original ID in the request ledger.
     BindingConflict,
+    Reserved(PendingSlot),
     Candidate(Arc<Claim>),
     Store(Box<ContentWork>),
     Stored(Box<StoredContent>),
     Publishing(Arc<Claim>),
+    // Retain the verified binding and claim through the exchange and
+    // readmission. The durable record remains the only source of effects.
+    Exchanging(Box<StoredContent>),
+    Recovering(crate::service_replica::InlineExchange),
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct OverwritePlan {
+pub(crate) struct InlineWritePlan {
     pub(crate) object: DfsObjectMetadata,
+    pub(crate) target: DfsVersion,
+    pub(crate) create_parent: Option<DfsObjectMetadata>,
     pub(crate) candidates: Vec<NodeId>,
     pub(crate) options: crate::DfsWriteOptions,
     pub(crate) shard: crate::DfsMetadataShardConfig,
@@ -176,17 +373,16 @@ pub(crate) struct OverwritePlan {
 }
 
 #[derive(Debug)]
-pub(crate) struct ReadyOverwrite {
-    pub(crate) plan: OverwritePlan,
+pub(crate) struct ReadyInlineWrite {
+    pub(crate) plan: InlineWritePlan,
     pub(crate) request: DfsNamespaceRequestRecord,
-    pub(crate) target: DfsVersion,
     pub(crate) binding: PreparedBinding,
     pub(crate) authority: Weak<crate::DfsMetadataAuthorityRuntime>,
     pub(crate) generation: u64,
     served: crate::DfsServedRequestScope,
 }
 
-impl ReadyOverwrite {
+impl ReadyInlineWrite {
     pub(crate) fn accept(&self) -> bool {
         self.served.accept_grouped_prepare()
     }
@@ -203,33 +399,105 @@ impl ReadyOverwrite {
 /// Keep both the exact request and its claim alive through the physical
 /// append even if the connection drops after the writer accepts the work.
 pub(crate) struct Successor {
-    pub(crate) ready: Arc<ReadyOverwrite>,
-    _claim: Arc<Claim>,
+    pub(crate) ready: Arc<ReadyInlineWrite>,
+    claim: Arc<Claim>,
+}
+
+impl Successor {
+    pub(crate) fn reserved(&self, digest: &crate::DfsPreparedOperationDigest) {
+        self.claim.prepare.get_or_init(|| digest.clone());
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct ContentWork {
-    plan: OverwritePlan,
+    plan: InlineWritePlan,
     request: DfsNamespaceRequestRecord,
     claim: Arc<Claim>,
     store: LocalContentStore,
     object: DfsObjectId,
-    base: DfsVersion,
+    base: Option<DfsVersion>,
     target: DfsVersion,
     bytes: bytes::Bytes,
 }
 
 #[derive(Debug)]
 pub(crate) struct StoredContent {
+    pub(crate) exchange: crate::service_replica::InlineExchange,
     claim: Arc<Claim>,
-    base: DfsVersion,
+    base: Option<DfsVersion>,
     object: DfsObjectId,
     target: DfsVersion,
-    result: crate::content_store::Result<Option<Arc<ReadyOverwrite>>>,
+    result: crate::content_store::Result<Option<Arc<ReadyInlineWrite>>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct PreparedBinding(ContentManifest);
+
+impl StoredContent {
+    /// Storage can run independently of the preceding sibling's peer
+    /// round. Its parent update must observe the preceding publication.
+    #[tracing::instrument(
+        target = "sinomo.perf",
+        level = "trace",
+        name = "dfs.write.parent_turn",
+        skip_all,
+        fields(stage = "dfs.write.parent_turn")
+    )]
+    pub(crate) async fn wait_for_parent(&self) {
+        if let Some(parent) = self.claim.parent.get() {
+            for mut prior in parent.prior.iter().cloned() {
+                while prior.changed().await.is_ok() {}
+            }
+        }
+    }
+
+    pub(crate) fn matches_prepare(&self, record: &crate::DfsPreparedOperationRecord) -> bool {
+        let Ok(Some(ready)) = &self.result else {
+            return false;
+        };
+        let Some(completion) = &record.completed_request_completion else {
+            return false;
+        };
+        let plan = &ready.plan;
+        if self
+            .claim
+            .prepare
+            .get()
+            .is_some_and(|digest| digest != &record.digest)
+            || record.shard_id != self.claim.lane.shard_id
+            || record.file_system_id != plan.object.file_system_id
+            || record.owner_epoch != plan.shard.epoch
+            || completion.command_digest != ready.request.command_digest
+            || completion.request_key() != (self.claim.requester.clone(), self.claim.id.clone())
+            || !crate::posix::owner_write::proves_completion(&record.payload, completion)
+            || !record.prepared_intent.as_ref().is_some_and(|i| {
+                i.object_id == self.object
+                    && i.base_version == self.base
+                    && i.touch_parent_on_create == self.base.is_none()
+                    && i.target_version == self.target
+                    && i.content_hash.as_ref() == Some(&ready.binding.manifest().content_hash)
+            })
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn reserve(&self, digest: &crate::DfsPreparedOperationDigest) {
+        self.claim.prepare.get_or_init(|| digest.clone());
+    }
+
+    pub(crate) fn published(&self, digest: &crate::DfsPreparedOperationDigest) {
+        if self.claim.prepare.get() == Some(digest) {
+            self.claim.published.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn concurrent(&self) -> bool {
+        self.claim.window.is_some()
+    }
+}
 
 impl PreparedBinding {
     pub(crate) fn manifest(&self) -> &ContentManifest {
@@ -237,11 +505,171 @@ impl PreparedBinding {
     }
 }
 
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // This last reference can belong to a worker that outlived its
+        // caller, or to the predecessor that synced the grouped prepare.
+        // A wake grants no custody. Recovery reopens the durable rows
+        // under the current authority and independently checks W.
+        if self.window.is_some()
+            && self.prepare.get().is_some()
+            && !self.published.load(Ordering::Acquire)
+            && let Some(data) = &self._scheduler.preparations.host
+        {
+            let paths = crate::runtime_host::DfsRuntimePaths::new(data);
+            if let Err(error) =
+                crate::runtime_host::request_daemon_dfs_maintenance_reconciliation(&paths)
+            {
+                tracing::debug!(%error, "abandoned prepared write recovery wake failed");
+            }
+        }
+    }
+}
+
+/// Namespace operations that also mutate the containing directory.
+/// For a hard link only the new name changes its parent's entries.
+pub(crate) fn changes_parent_entry(op: &DfsNamespaceOperation, path: &str) -> bool {
+    use DfsNamespaceOperation as Op;
+    match op {
+        Op::Mkdir { .. }
+        | Op::MkdirWithAttrs { .. }
+        | Op::MkdirAtNoLinks { .. }
+        | Op::MkdirAtNoLinksWithAttrs(_)
+        | Op::MkdirAll { .. }
+        | Op::Rmdir { .. }
+        | Op::ConditionalRmdir { .. }
+        | Op::Unlink { .. }
+        | Op::ConditionalUnlink { .. }
+        | Op::Rename { .. }
+        | Op::ConditionalRename { .. }
+        | Op::RenameSingleNamespaceAtomic { .. }
+        | Op::RenameDirectoryBounded { .. }
+        | Op::AdoptHardlinkAlias { .. }
+        | Op::AdoptObjectAtPath { .. }
+        | Op::BeginContentCopy { .. } => true,
+        Op::Hardlink { link_path, .. } => path == link_path.trim_end_matches('/'),
+        _ => false,
+    }
+}
+
 impl Claim {
+    fn register_parent(&self, id: &DfsObjectId) {
+        let claims = self
+            ._scheduler
+            .preparations
+            .claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prior = claims
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|other| {
+                other.lane == self.lane && other.parent.get().is_some_and(|p| &p.id == id)
+            })
+            .map(|other| other.progress.subscribe())
+            .collect();
+        self.parent
+            .set(ParentTurn {
+                id: id.clone(),
+                prior,
+            })
+            .expect("one parent per create");
+    }
+
+    fn earlier_conflict(&self) -> Option<watch::Receiver<Progress>> {
+        let claims = self
+            ._scheduler
+            .preparations
+            .claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for prior in claims.iter().filter_map(Weak::upgrade) {
+            if std::ptr::eq(self, &*prior) {
+                break;
+            }
+            if prior.requester == self.requester && prior.id == self.id
+                || prior.lane.file_system_id == self.lane.file_system_id && prior.path == self.path
+            {
+                return Some(prior.progress.subscribe());
+            }
+        }
+        None
+    }
+
+    /// A create reserves the resolved directory as well as its name.
+    /// An independent candidate can still stage its binding and join the
+    /// parent queue. Ordinary entry mutations have no such handoff.
+    fn changes_claimed_parent(&self, path: &str) -> bool {
+        self.parent.get().is_some()
+            && self.path.rsplit_once('/').is_some_and(|(parent, _)| {
+                path.trim_end_matches('/')
+                    .rsplit_once('/')
+                    .is_some_and(|(other, _)| other == parent)
+            })
+    }
+
+    fn conflicts_with(&self, command: &DfsMessageCommand, concurrent: bool) -> bool {
+        use DfsNamespaceOperation as Op;
+        use DfsNetworkMessage as Message;
+        match &command.routed_message.message {
+            Message::NamespaceRequest(ns) if ns.file_system_id == self.lane.file_system_id => {
+                match &ns.operation {
+                    Op::WriteFile { path, expected, .. } => {
+                        path == &self.path
+                            || (!concurrent
+                                && expected.is_none()
+                                && self.changes_claimed_parent(path))
+                            || expected
+                                .as_ref()
+                                .is_some_and(|e| Some(&e.object_id) == self.object.get())
+                    }
+                    Op::FileSync { path, target } => {
+                        path == &self.path || Some(&target.object_id) == self.object.get()
+                    }
+                    Op::DirectorySync { path, .. } => self
+                        .path
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, _)| parent == path.trim_end_matches('/')),
+                    // Before a prepare the namespace can still change. Its
+                    // original predicates are revalidated on readmission.
+                    _ if self.prepare.get().is_none()
+                        || crate::routes::dfs_message_is_read_only_request(command) =>
+                    {
+                        false
+                    }
+                    Op::AdvisoryLock { object_id, .. } | Op::RecordAccess { object_id, .. }
+                        if Some(object_id) == self.object.get() =>
+                    {
+                        true
+                    }
+                    op => op.involved_paths().into_iter().any(|path| {
+                        let path = path.trim_end_matches('/');
+                        self.path == path
+                            || (changes_parent_entry(op, path) && self.changes_claimed_parent(path))
+                            || self
+                                .path
+                                .strip_prefix(path)
+                                .is_some_and(|s| s.starts_with('/'))
+                    }),
+                }
+            }
+            Message::DistributedWriteRequest(w)
+            | Message::ExclusiveCreateRequest(w)
+            | Message::RetainedWriteRequest(w) => {
+                w.request.file_system_id == self.lane.file_system_id
+                    && self.object.get() == Some(&w.request.object_id)
+            }
+            _ => false,
+        }
+    }
+
     /// No admission, metadata checkout, content lock or blocking thread is
     /// held here. A cancelled or failed predecessor closes its sender, so
     /// the next operation can proceed even if no peer round took place.
     async fn wait_for_turn(&self) -> Option<SharedTopology> {
+        if self.window.is_some() {
+            return None;
+        }
         let mut prior = self.predecessor.clone()?;
         let stage = prior
             .wait_for(|stage| matches!(stage, Progress::AwaitingPeers(_)))
@@ -269,9 +697,10 @@ impl ContentWork {
 
     fn finish(
         self,
-        result: crate::content_store::Result<Option<Arc<ReadyOverwrite>>>,
+        result: crate::content_store::Result<Option<Arc<ReadyInlineWrite>>>,
     ) -> Box<StoredContent> {
         Box::new(StoredContent {
+            exchange: Default::default(),
             claim: self.claim,
             base: self.base,
             object: self.object,
@@ -300,10 +729,9 @@ impl ContentWork {
             &self.bytes,
         );
         let result = manifest.map(|manifest| {
-            let ready = Arc::new(ReadyOverwrite {
+            let ready = Arc::new(ReadyInlineWrite {
                 plan: self.plan,
                 request: self.request,
-                target: self.target.clone(),
                 binding: PreparedBinding(manifest),
                 served,
                 authority: Arc::downgrade(authority),
@@ -316,6 +744,7 @@ impl ContentWork {
             Some(ready)
         });
         Box::new(StoredContent {
+            exchange: Default::default(),
             claim: self.claim,
             base: self.base,
             object: self.object,
@@ -325,15 +754,103 @@ impl ContentWork {
     }
 }
 
+/// Publishing a late location for a preceding generation must not drive
+/// this hidden write's commit. The holder's confirmation remains scoped
+/// to the version it actually stored.
+pub(crate) fn reserves_earlier_receipt(
+    record: &crate::DfsPreparedOperationRecord,
+    object: &DfsObjectId,
+    version: &DfsVersion,
+) -> bool {
+    record.status == crate::DfsPreparedOperationStatus::Prepared
+        && record.completed_request_completion.is_some()
+        && record
+            .terminal_intent
+            .as_ref()
+            .is_some_and(|intent| intent.object_id == *object && intent.target_version != *version)
+        && independent_body(record)
+}
+
+/// Restrict independent publication to complete, simple file mutations.
+/// A create writes exactly one additional row, its direct parent.
+pub(crate) fn independent_body(record: &crate::DfsPreparedOperationRecord) -> bool {
+    let Some(intent) = &record.prepared_intent else {
+        return false;
+    };
+    let Some(target) = record
+        .transaction
+        .objects
+        .iter()
+        .find(|r| r.object_id == intent.object_id)
+    else {
+        return false;
+    };
+    // Recovery derives the same bounded window from the durable body.
+    // A compact namespace completion alone says nothing about payload size.
+    if !matches!(intent.policy.min_commit_replicas, 1 | 2)
+        || !intent
+            .content_size_bytes
+            .is_some_and(|size| (1..=INLINE_BLOB_SMALL_LIMIT_BYTES).contains(&size))
+        || target.content_size_bytes != intent.content_size_bytes
+        || record.expected_journal_sequence.is_some()
+        || record.journal_operation_id.is_some()
+        || record.transaction.file_version_pins.is_some()
+        || !record.transaction.extension_expectations.is_empty()
+        || record.transaction.content_reference_identity.is_some()
+        || !record.transaction.advisory_lock_states.is_empty()
+        || record.transaction.contribution_digest.is_some()
+        || !matches!(intent.publication, crate::DfsWritePublication::Current)
+        || intent.create_predecessor_object_id.is_some()
+        || target.kind != crate::DfsObjectKind::File
+        || target.namespace_link_count != Some(1)
+        || target.policy != sinomo_core::DfsObjectPolicy::ReplicatedEventual
+        || record.transaction.versions.len() != record.transaction.objects.len()
+        || record.metadata_effects.iter().any(|effect| {
+            !matches!(
+                effect,
+                crate::DfsPreparedMetadataEffect::ResolvePreparedOperation {
+                    status: crate::DfsPreparedOperationStatus::Superseded,
+                    ..
+                }
+            )
+        })
+    {
+        return false;
+    }
+    if intent.touch_parent_on_create {
+        intent.base_version.is_none()
+            && record.transaction.objects.len() == 2
+            && record.transaction.objects.iter().any(|r| {
+                r.kind == crate::DfsObjectKind::Directory
+                    && target
+                        .path
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, _)| parent == r.path.trim_end_matches('/'))
+            })
+    } else {
+        intent.base_version.is_some() && record.transaction.objects.len() == 1
+    }
+}
+
 impl InlineWrite {
+    pub(crate) fn exchange(&mut self) -> Option<&mut crate::service_replica::InlineExchange> {
+        match self {
+            Self::Exchanging(stored) => Some(&mut stored.exchange),
+            Self::Recovering(exchange) => Some(exchange),
+            _ => None,
+        }
+    }
+
     /// Only the immediate successor can use this opportunity. Never wait
     /// for it: failure, cancellation, or a slow sync leaves the normal path.
     pub(crate) fn ready_successor(
         &self,
         payload: &crate::DfsPreparedOperationPayload,
     ) -> Option<Successor> {
-        let Self::Publishing(current) = self else {
-            return None;
+        let current = match self {
+            Self::Publishing(current) => current,
+            Self::Exchanging(stored) => &stored.claim,
+            _ => return None,
         };
         let completion = payload.completed_request_completion.as_ref()?;
         if current.requester != completion.requester_node_id || current.id != completion.request_id
@@ -341,19 +858,17 @@ impl InlineWrite {
             return None;
         }
         let signal = current.progress.subscribe();
-        let claims = current._scheduler.preparations.0.try_lock().ok()?;
+        let claims = current._scheduler.preparations.claims.try_lock().ok()?;
         let claim = claims.iter().filter_map(Weak::upgrade).find(|next| {
             next.lane == current.lane
+                && next.prepare.get().is_none()
                 && next
                     .predecessor
                     .as_ref()
                     .is_some_and(|prior| prior.same_channel(&signal))
         })?;
         let ready = claim.ready.get()?.upgrade()?;
-        ready.active().then_some(Successor {
-            ready,
-            _claim: claim,
-        })
+        ready.active().then_some(Successor { ready, claim })
     }
 
     pub(crate) fn stored_plan(
@@ -361,7 +876,7 @@ impl InlineWrite {
         requester: &NodeId,
         id: &str,
         path: &str,
-    ) -> Option<&OverwritePlan> {
+    ) -> Option<&InlineWritePlan> {
         let Self::Stored(stored) = self else {
             return None;
         };
@@ -378,29 +893,17 @@ impl InlineWrite {
         let Self::Stored(stored) = self else {
             return false;
         };
-        let Ok(Some(ready)) = &stored.result else {
-            return false;
-        };
-        let Some(completion) = &record.completed_request_completion else {
-            return false;
-        };
-        let plan = &ready.plan;
-        if record.shard_id != stored.claim.lane.shard_id
-            || record.file_system_id != plan.object.file_system_id
-            || record.owner_epoch != plan.shard.epoch
-            || completion.command_digest != ready.request.command_digest
-            || completion.request_key() != (stored.claim.requester.clone(), stored.claim.id.clone())
-            || !crate::posix::owner_write::proves_completion(&record.payload, completion)
-            || !record.prepared_intent.as_ref().is_some_and(|i| {
-                i.object_id == stored.object
-                    && i.base_version.as_ref() == Some(&stored.base)
-                    && i.target_version == stored.target
-                    && i.content_hash.as_ref() == Some(&ready.binding.manifest().content_hash)
-            })
-        {
+        if !stored.matches_prepare(record) {
             return false;
         }
-        *self = Self::Publishing(Arc::clone(&stored.claim));
+        if stored.claim.window.is_some() {
+            let Self::Stored(stored) = std::mem::take(self) else {
+                unreachable!()
+            };
+            *self = Self::Exchanging(stored);
+        } else {
+            *self = Self::Publishing(Arc::clone(&stored.claim));
+        }
         true
     }
 
@@ -422,15 +925,40 @@ impl InlineWrite {
         }
     }
 
+    pub(crate) fn allows_create(&self) -> bool {
+        match self {
+            Self::Candidate(c) => c.window.is_some(),
+            Self::Stored(s) => s.base.is_none(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn base_changed(
         &self,
         requester: &NodeId,
         id: &str,
         path: &str,
         current: Option<&DfsObjectMetadata>,
+        parent: Option<&DfsObjectMetadata>,
     ) -> bool {
-        matches!(self, Self::Stored(s) if s.claim.matches(requester, id, path)
-            && current.is_none_or(|row| row.object_id != s.object || row.version != s.base))
+        let Self::Stored(s) = self else { return false };
+        if !s.claim.matches(requester, id, path) {
+            return false;
+        }
+        match &s.base {
+            Some(base) => {
+                current.is_none_or(|row| row.object_id != s.object || &row.version != base)
+            }
+            None => {
+                current.is_some()
+                    || parent.is_none_or(|row| {
+                        s.claim
+                            .parent
+                            .get()
+                            .is_none_or(|bound| row.object_id != bound.id)
+                    })
+            }
+        }
     }
 
     pub(crate) fn is_yielded(&self) -> bool {
@@ -458,7 +986,7 @@ impl InlineWrite {
         object: &DfsObjectMetadata,
         target: &DfsVersion,
         bytes: &[u8],
-        plan: impl FnOnce() -> OverwritePlan,
+        plan: impl FnOnce() -> InlineWritePlan,
     ) -> crate::content_store::Result<Option<ContentManifest>> {
         let DfsNamespaceOperation::WriteFile {
             path,
@@ -484,33 +1012,52 @@ impl InlineWrite {
         }
         match std::mem::take(self) {
             Self::Candidate(claim) => {
+                let _ = claim.object.set(object.object_id.clone());
+                let plan = plan();
+                let base = if let Some(parent) = &plan.create_parent {
+                    claim.register_parent(&parent.object_id);
+                    None
+                } else {
+                    Some(object.version.clone())
+                };
                 *self = Self::Store(Box::new(ContentWork {
-                    plan: plan(),
+                    plan,
                     request: request.clone(),
                     claim,
                     store: store.clone(),
                     object: object.object_id.clone(),
-                    base: object.version.clone(),
+                    base,
                     target: target.clone(),
                     bytes: body.clone(),
                 }));
             }
             Self::Stored(s)
-                if s.base == object.version
+                if s.base.as_ref().is_none_or(|v| v == &object.version)
                     && s.object == object.object_id
                     && s.target == *target =>
             {
                 // Process I/O failures at the ordinary owner boundary as well.
-                *self = Self::Publishing(s.claim);
-                let Some(ready) = s.result? else {
-                    return Ok(None);
+                let ready = match &s.result {
+                    Ok(Some(ready)) => ready,
+                    _ => {
+                        *self = Self::Publishing(s.claim);
+                        return s.result.map(|_| None);
+                    }
                 };
                 let binding = &ready.binding;
-                if binding.0.size_bytes == bytes.len() as u64
+                let manifest = if binding.0.size_bytes == bytes.len() as u64
                     && binding.0.content_hash == crate::content_hash(bytes)
                 {
-                    return store.verify_prepared_inline_binding(binding);
-                }
+                    store.verify_prepared_inline_binding(binding)?
+                } else {
+                    None
+                };
+                *self = if manifest.is_some() && s.claim.window.is_some() {
+                    Self::Exchanging(s)
+                } else {
+                    Self::Publishing(s.claim)
+                };
+                return Ok(manifest);
             }
             _ => {}
         }
@@ -529,6 +1076,15 @@ mod tests {
     #[tokio::test]
     async fn independent_storage_waits_for_peer_send_or_departure_but_conflicts_wait_for_completion()
      {
+        exercise_window(false).await;
+    }
+
+    #[tokio::test]
+    async fn queued_writes_use_any_free_slot_and_preserve_conflicts_through_cancellation() {
+        exercise_window(true).await;
+    }
+
+    async fn exercise_window(concurrent: bool) {
         let key = DfsMutationLaneKey::new(
             DfsFileSystemId::from_legacy_named("prep").unwrap(),
             DfsMetadataShardId::new("root"),
@@ -565,8 +1121,83 @@ mod tests {
             ),
         };
         let begin = |id: &str, path: &str| {
-            scheduler.begin_inline_preparation(&command(id, path), Some(key.clone()))
+            scheduler.begin_inline_preparation(&command(id, path), Some(key.clone()), true, None)
         };
+        // An unswitched idle shard has no independent peer round.
+        assert!(matches!(
+            scheduler.begin_inline_preparation(
+                &command("regular", "/regular"),
+                Some(key.clone()),
+                false,
+                None
+            ),
+            Ok(InlineWrite::Off)
+        ));
+        scheduler
+            .concurrent_inline
+            .store(concurrent, Ordering::Release);
+        if concurrent {
+            let a = begin("a", "/a").unwrap();
+            let b = begin("b", "/b").unwrap();
+            let cancelled = begin("cancelled", "/a").unwrap_err();
+            let mut conflict = Box::pin(begin("later", "/a").unwrap_err().wait());
+            let mut third = Box::pin(begin("c", "/c").unwrap_err().wait());
+            drop(cancelled);
+            std::future::poll_fn(|cx| {
+                assert!(conflict.as_mut().poll(cx).is_pending());
+                assert!(third.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(b);
+            let c = tokio::time::timeout(std::time::Duration::from_secs(1), third)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(c, InlineWrite::Candidate(_)));
+            std::future::poll_fn(|cx| {
+                assert!(conflict.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            // Saturate the bounded queue with same-file conflicts.
+            // A new request cannot add another prepared claim. It can
+            // reserve the first cancelled place while A is still busy.
+            let mut full = (3..MAX_PREPARATIONS_PER_SHARD)
+                .map(|i| begin(&format!("same-{i}"), "/a").unwrap_err())
+                .collect::<Vec<_>>();
+            let mut overflow = Box::pin(begin("d", "/d").unwrap_err().wait());
+            let mut later = Box::pin(begin("e", "/e").unwrap_err().wait());
+            std::future::poll_fn(|cx| {
+                assert!(overflow.as_mut().poll(cx).is_pending());
+                assert!(later.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(full.pop());
+            let Some(InlineWrite::Reserved(slot)) = overflow.await else {
+                panic!("expected the first vacancy");
+            };
+            std::future::poll_fn(|cx| {
+                assert!(later.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let admitted = scheduler
+                .begin_inline_preparation(&command("d", "/d"), Some(key.clone()), true, Some(slot))
+                .unwrap_err();
+            assert!(matches!(admitted, InlineWait::Turn(_)));
+            drop(c);
+            assert!(matches!(
+                admitted.wait().await,
+                Some(InlineWrite::Candidate(_))
+            ));
+            assert!(matches!(later.await, Some(InlineWrite::Reserved(_))));
+            drop(full);
+            drop(a);
+            assert!(matches!(conflict.await, Some(InlineWrite::Candidate(_))));
+            return;
+        }
         let held = scheduler.admit(&scope).await.unwrap();
         assert!(matches!(begin("a", "/a"), Ok(InlineWrite::Off)));
         let mut queued = std::pin::pin!(scheduler.admit(&scope));
@@ -589,9 +1220,13 @@ mod tests {
         let filled = (3..MAX_PREPARATIONS_PER_SHARD)
             .map(|i| candidate(&format!("more-{i}"), &format!("/more-{i}")))
             .collect::<Vec<_>>();
-        let mut overflow = begin("overflow", "/overflow").unwrap_err();
+        let InlineWait::Conflict(mut overflow) = begin("overflow", "/overflow").unwrap_err() else {
+            unreachable!()
+        };
         drop(filled);
-        let mut conflict = begin("d", "/a").unwrap_err();
+        let InlineWait::Conflict(mut conflict) = begin("d", "/a").unwrap_err() else {
+            unreachable!()
+        };
         assert!(begin("a", "/changed").is_err());
         let mut start = std::pin::pin!(second.wait_for_turn());
         std::future::poll_fn(|cx| {

@@ -36,6 +36,9 @@ pub(crate) struct DfsRepairNeed {
     /// version, which owns the operation until it ends and so blocks owner
     /// enrollment. Its end changes the need.
     pub(crate) enrollment_blocked_by: Option<String>,
+    /// A newer prepared write reserves the same object. The need and
+    /// its existing owner stay intact until the reservation is released.
+    pub(crate) publication_reserved: bool,
 }
 
 impl DfsRepairNeed {
@@ -43,6 +46,7 @@ impl DfsRepairNeed {
     /// owner's root are still live.
     pub(crate) fn is_dispatchable(&self, now_unix_nanos: u64) -> bool {
         self.owner_intent_id.is_some()
+            && !self.publication_reserved
             && self.root.is_live(now_unix_nanos)
             && self
                 .owner_root
@@ -183,6 +187,56 @@ impl DfsRepairIndex {
 impl DfsMetadataTables {
     pub(crate) fn repair_index(&self) -> &DfsRepairIndex {
         &self.repair_index
+    }
+
+    pub(super) fn receipt_publication_reserved(
+        &self,
+        fs: &DfsFileSystemId,
+        object: &DfsObjectId,
+        version: &DfsVersion,
+    ) -> bool {
+        self.namespace_prepare_object_owners
+            .get(fs)
+            .and_then(|index| index.get(object))
+            .is_some_and(|owners| {
+                owners.iter().any(|id| {
+                    self.prepared_operations_v7.get(id).is_none_or(|record| {
+                        crate::inline_preparation::reserves_earlier_receipt(record, object, version)
+                    })
+                })
+            })
+    }
+
+    // A prepare installs its reservations after its opening intent. The
+    // commit removes them after the terminal rows, including on eviction.
+    // Update only existing needs. A retained older version may still need
+    // repair even if its placement did not change at publication.
+    pub(super) fn refresh_receipt_reservations(&mut self, object: &DfsObjectId) {
+        let changes = self
+            .repair_index
+            .needs
+            .range(object_range(object))
+            .take_while(|((id, _, _), _)| id == object)
+            .filter_map(|(key, need)| {
+                let reserved =
+                    self.receipt_publication_reserved(&need.file_system_id, object, &key.1);
+                (need.publication_reserved != reserved).then(|| (key.clone(), reserved))
+            })
+            .collect::<Vec<_>>();
+        if changes.is_empty() {
+            return;
+        }
+        if !self.repair_index.changed.contains_key(object) {
+            let before = self.repair_index.object_entries(object);
+            self.repair_index.changed.insert(object.clone(), before);
+        }
+        for (key, reserved) in changes {
+            self.repair_index
+                .needs
+                .get_mut(&key)
+                .expect("indexed need")
+                .publication_reserved = reserved;
+        }
     }
 
     /// Drain the objects whose repair needs applied table operations changed.

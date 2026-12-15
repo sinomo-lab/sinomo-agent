@@ -356,6 +356,14 @@ impl LocalContentStore {
         entry: InlineBlobEntry,
         _owner: &ContentMutationGuard,
     ) -> Result<(Vec<u8>, InlineReaderLease)> {
+        self.pin_verified_entry(hash, entry)
+    }
+
+    pub(super) fn pin_verified_entry(
+        &self,
+        hash: &str,
+        entry: InlineBlobEntry,
+    ) -> Result<(Vec<u8>, InlineReaderLease)> {
         let lock_path =
             generation_root(&self.inline_store.owner.root, entry.generation).join("readers.lock");
         let generation_lock = fs::OpenOptions::new()
@@ -427,11 +435,6 @@ impl LocalContentStore {
         if bytes.len() as u64 > INLINE_BLOB_SMALL_LIMIT_BYTES {
             return Ok(None);
         }
-        let owner = self.content_mutation_guard()?;
-        let Some(_) = self.inline_sentinel_unlocked()? else {
-            return Ok(None);
-        };
-        let reservation_guard = self.lock_content_reservations_for_write()?;
         let manifest = ContentManifest {
             object_id: object_id.to_owned(),
             version: version.to_owned(),
@@ -439,104 +442,7 @@ impl LocalContentStore {
             size_bytes: bytes.len() as u64,
             extents: Vec::new(),
         };
-        let existing = self.checked_inline_version(&manifest)?;
-        if preserve_extents
-            && existing
-                .as_ref()
-                .is_some_and(|entry| !entry.manifest.extents.is_empty())
-        {
-            return Ok(None);
-        }
-        let published_at = existing.as_ref().map_or_else(
-            || system_time_nanos_since_epoch_saturating(SystemTime::now()),
-            |entry| entry.published_at_unix_nanos,
-        );
-        let encoded_manifest_bytes = encode_manifest(&manifest)?.len() as u64;
-        // Quota admission rebuilds a coherent union under the mutation owner.
-        // A durable append followed by a stats error is rebuilt, never counted
-        // twice by replaying an old delta on a newly reconstructed snapshot.
-        self.quota_stats_initialized.store(false, Ordering::Release);
-        let existing_blob_bytes = self
-            .readable_blob_size(&manifest.content_hash)?
-            .unwrap_or(0);
-        self.ensure_quota_delta(ContentStoreQuotaDelta {
-            blob_bytes: manifest.size_bytes.saturating_sub(existing_blob_bytes),
-            logical_object_bytes: if existing.is_some() {
-                0
-            } else {
-                manifest.size_bytes
-            },
-            manifest_bytes: if existing.is_some() {
-                0
-            } else {
-                encoded_manifest_bytes
-            },
-            ..ContentStoreQuotaDelta::default()
-        })?;
-        self.clear_orphan_observations_before_manifest_publish(std::iter::once(&manifest))?;
-        let identity = ContentStoreReservationIdentity {
-            object_id: object_id.to_owned(),
-            version: version.to_owned(),
-            content_hash: manifest.content_hash.clone(),
-        };
-        // Generic staging/retry is a renewal even for an identical tuple. Clear
-        // its old absence epoch and keep grace monotonic across clock rollback.
-        self.remove_manifest_absence_observation(&identity)?;
-        let previous_reservation_time =
-            self.inline_reservation_state(&identity)?
-                .and_then(|state| match state {
-                    InlineReservationState::Live(record) => Some(record.reserved_at_unix_nanos),
-                    InlineReservationState::Released => None,
-                });
-        let reservation = if manifest.content_hash == intrinsic_empty_content_hash() {
-            None
-        } else {
-            Some(ContentStoreReservationRecord {
-                identity,
-                reserved_at_unix_nanos: refreshed_reservation_timestamp(previous_reservation_time),
-                causal_stamp: reservation_guard.sentinel.stamp(),
-            })
-        };
-        let reuse_payload = self.verified_inline_blob_exists(&manifest.content_hash, &owner)?;
-        let operation = if reuse_payload {
-            InlineOperation::Link {
-                manifest: manifest.clone(),
-                published_at_unix_nanos: published_at,
-                reservation,
-            }
-        } else {
-            InlineOperation::Bind {
-                manifest: manifest.clone(),
-                published_at_unix_nanos: published_at,
-                reservation,
-            }
-        };
-        {
-            let mut state = self
-                .inline_store
-                .owner
-                .state
-                .lock()
-                .map_err(|_| inline_error("resident binding mutex poisoned"))?;
-
-            append_operation(
-                &self.inline_store.owner.root,
-                &reservation_guard.sentinel,
-                &mut state,
-                operation,
-                if reuse_payload {
-                    &[]
-                } else {
-                    bytes
-                },
-            )?;
-        }
-        self.quota_stats_initialized.store(false, Ordering::Release);
-        if self.quota.is_some() {
-            self.replace_stats_snapshot(&self.scan_stats()?)?;
-        }
-        self.evict_stream_manifest(&self.manifest_path(object_id, version));
-        Ok(Some(manifest))
+        self.submit_binding(manifest, bytes, preserve_extents)
     }
 
     /// Caller holds the mutation owner and reservation write flock.

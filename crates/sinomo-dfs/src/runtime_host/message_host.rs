@@ -63,6 +63,10 @@ pub(crate) enum DaemonDfsPreDispatchTestPoint<'a> {
     BeforeMetadataEffectPrepare {
         payload: &'a crate::DfsPreparedOperationPayload,
     },
+    #[cfg(test)]
+    BeforeReservedSourceRead {
+        job_id: &'a str,
+    },
     /// A served file sync handed its request back to wait for the repair
     /// executor's progress, with its lanes and admission released.
     #[cfg(test)]
@@ -1552,17 +1556,25 @@ pub(crate) fn daemon_dfs_metadata_authority_generation(
     Ok(generation)
 }
 
+fn authority_generation_key(
+    cluster_paths: &ClusterPaths,
+    cluster_id: &sinomo_core::Id,
+    local_node_id: &NodeId,
+) -> DaemonDfsMetadataAuthorityGenerationKey {
+    DaemonDfsMetadataAuthorityGenerationKey {
+        cluster_root: cluster_paths.root.clone(),
+        cluster_id: cluster_id.to_string(),
+        local_node_id: local_node_id.to_string(),
+    }
+}
+
 pub(crate) fn daemon_dfs_metadata_authority_generation_for_identity(
     cluster_paths: &ClusterPaths,
     cluster_id: &sinomo_core::Id,
     local_node_id: &NodeId,
     runtime: Option<&tokio::runtime::Handle>,
 ) -> Result<Arc<DaemonDfsMetadataAuthorityGeneration>, sinomo_dfs::DfsError> {
-    let key = DaemonDfsMetadataAuthorityGenerationKey {
-        cluster_root: cluster_paths.root.clone(),
-        cluster_id: cluster_id.to_string(),
-        local_node_id: local_node_id.to_string(),
-    };
+    let key = authority_generation_key(cluster_paths, cluster_id, local_node_id);
     let (generation, created) = daemon_dfs_metadata_authority_generations().runtime(key)?;
     if created {
         // Store lifecycle is tracked for this node, so a write-set shard
@@ -1787,6 +1799,14 @@ fn derived_peer_snapshots() -> &'static std::sync::Mutex<std::collections::VecDe
     DERIVED.get_or_init(Default::default)
 }
 
+#[cfg(test)]
+pub(super) fn evict_derived_peers_for_test(snapshot: &DaemonDfsMessagePeerSnapshot) {
+    derived_peer_snapshots().lock().unwrap().retain(|entry| {
+        entry.snapshot.cluster_id != snapshot.cluster_id
+            || entry.snapshot.local_node_id != snapshot.local_node_id
+    });
+}
+
 fn cached_peer_snapshot(
     state: &sinomo_core::ClusterBootstrapState,
     members: &[sinomo_core::kv::KvEntry],
@@ -1933,7 +1953,7 @@ impl IngressPeerRouting {
     /// only when the current publication still covers the exact inputs.
     fn published_peers(
         self,
-        data_dir: &SinomoDataDir,
+        paths: &ClusterPaths,
         state: &sinomo_core::ClusterBootstrapState,
     ) -> Result<Option<DaemonDfsMessagePeerSnapshot>, crate::DfsError> {
         let _span = match self {
@@ -1943,22 +1963,11 @@ impl IngressPeerRouting {
             Self::NamespaceWrite => tracing::trace_span!(target: "sinomo.perf",
                 "dfs.peer_snapshot.namespace_write_published", stage = "dfs.peer_snapshot.namespace_write_published"),
         }.entered();
-        let Some(slot) = daemon_dfs_message_service_cache().existing_root(&data_dir.root())? else {
+        // A concurrent service checkout or an evicted derived peer list
+        // does not withdraw the host's exact configuration publication.
+        let key = authority_generation_key(paths, &state.cluster_id, &state.local_node_id);
+        let Some(authority) = daemon_dfs_metadata_authority_generations().existing(&key)? else {
             return Ok(None);
-        };
-        let authority = {
-            let Ok(cache) = slot.try_lock() else {
-                return Ok(None);
-            };
-            let Some(entry) = cache.as_ref() else {
-                return Ok(None);
-            };
-            if entry.signature.cluster_id != state.cluster_id
-                || entry.signature.local_node_id != state.local_node_id
-            {
-                return Ok(None);
-            }
-            Arc::clone(&entry.metadata_authority_generation)
         };
         let Some(config) = authority.routing_configuration_at_resident_revision() else {
             return Ok(None);
@@ -1969,7 +1978,24 @@ impl IngressPeerRouting {
         ) else {
             return Ok(None);
         };
-        Ok(cached_peer_snapshot(state, members, services))
+        if let Some(snapshot) = cached_peer_snapshot(state, members, services) {
+            return Ok(Some(snapshot));
+        }
+        // The complete configuration can be larger than a routing
+        // projection. Preserve the resident reader's per-prefix limits.
+        for scope in [members, services] {
+            if scope.len() > sinomo_core::kv::CLUSTER_KV_RANGE_PREFIX_MAX_ENTRIES
+                || scope.iter().fold(0usize, |bytes, entry| {
+                    bytes
+                        .saturating_add(entry.key.len())
+                        .saturating_add(entry.value.len())
+                }) > sinomo_core::kv::CLUSTER_KV_RANGE_PREFIX_MAX_PAYLOAD_BYTES
+            {
+                return Ok(None);
+            }
+        }
+        peer_snapshot_from_configuration_entries(state, members.to_vec(), services.to_vec())
+            .map(Some)
     }
 }
 
@@ -2035,7 +2061,7 @@ pub(super) async fn read_daemon_dfs_ingress_peers(
     // not detach native/data-owner custody from the component's ordinary drain.
     let lookup = sinomo_core::service::observed_blocking_task("dfs.peer_snapshot", move || {
         let result = (|| -> Result<Option<DaemonDfsMessagePeerSnapshot>, sinomo_dfs::DfsError> {
-            let published = routing.published_peers(&data_dir, &state)?;
+            let published = routing.published_peers(&peer_paths, &state)?;
             let snapshot = match published {
                 Some(snapshot) => snapshot,
                 None => {
@@ -2795,7 +2821,9 @@ pub(crate) fn daemon_dfs_cached_resident_metadata_shard_handle(
         file_system_id: file_system_id.clone(),
         shard_id: shard_id.clone(),
     };
-    let handle = daemon_dfs_message_cache_exact_admission_handle(
+    // The blocking fixture already holds global admission. Do not
+    // interpret concurrent use of the cache mutex as a generation change.
+    let handle = daemon_dfs_message_cache_exact_admission_handle_waiting(
         data_dir,
         cluster_paths,
         peer_snapshot,
@@ -4040,6 +4068,13 @@ pub(super) enum DaemonDfsMessageDispatchAttempt {
             Option<DaemonDfsMetadataAuthorityPreflight>,
         )>,
     ),
+    ExchangeInline(
+        Box<(
+            DfsMessageCommand,
+            Box<StoredContent>,
+            Option<DaemonDfsMetadataAuthorityPreflight>,
+        )>,
+    ),
     PrepareContent(
         Box<(
             DfsMessageCommand,
@@ -4051,7 +4086,7 @@ pub(super) enum DaemonDfsMessageDispatchAttempt {
         Box<(
             DfsMessageCommand,
             Option<sinomo_dfs::ContentStoreQuarantinedBlob>,
-            tokio::sync::watch::Receiver<crate::inline_preparation::Progress>,
+            crate::inline_preparation::InlineWait,
         )>,
     ),
     /// An unexecuted reply owned by a shard lane's write service.
@@ -4249,7 +4284,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     readmit_owned_replies: bool,
     served: Option<&sinomo_dfs::DfsServedRequestScope>,
     try_inline_genesis: bool,
-    stored: &mut Option<Box<StoredContent>>,
+    stored: &mut Option<InlineWrite>,
 ) -> Result<DaemonDfsMessageDispatchAttempt, sinomo_dfs::DfsError> {
     // One message's execution reads the prepared body it publishes many times:
     // admission, preparation, the authority round and the commit each validate
@@ -4428,10 +4463,25 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
             Err(DaemonDfsAuthorityPreExecutionError::Failed(error)) => return Err(error),
         }
     }
-    // A handoff is only a local content operation. Serial execution, replay,
-    // and receipt publication always require normal admission on this lane.
+    // The same retained projection selects both the ordinary continuation
+    // and eligibility for the independent write window. A handoff or a
+    // shard on the all-member protocol retains its ordinary execution.
+    let write_set = metadata_authority_preflight
+        .as_ref()
+        .filter(|_| retain_write)
+        .and_then(|preflight| write_continuation::candidate(&preflight.authority, &command));
+    // A queued claim, durable binding or exchange keeps the original
+    // request across normal execution admission. None can grant authority.
+    let slot = if matches!(stored, Some(InlineWrite::Reserved(_))) {
+        let Some(InlineWrite::Reserved(slot)) = stored.take() else {
+            unreachable!()
+        };
+        Some(slot)
+    } else {
+        None
+    };
     let mut inline = if let Some(stored) = stored.take() {
-        InlineWrite::Stored(stored)
+        stored
     } else if served.is_some()
         && completed_phase.is_none()
         && prepared_write.is_none()
@@ -4444,7 +4494,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
                     if matches!(ns.authority_shards.as_slice(), [shard]
                         if shard.file_system_id == lane.file_system_id && shard.shard_id == lane.shard_id.0
                             && shard.primary_node_id == peer_snapshot.local_node_id)));
-        match scheduler.begin_inline_preparation(&command, lane) {
+        match scheduler.begin_inline_preparation(&command, lane, write_set.is_some(), slot) {
             Ok(inline) => inline,
             Err(wait) => {
                 #[cfg(test)]
@@ -4507,15 +4557,10 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
             .map_err(sinomo_dfs::DfsError::from)
         })
         .transpose()?;
-    let write_attempt = retain_write
-        .then(|| {
-            metadata_authority_preflight
-                .as_ref()
-                .and_then(|preflight| write_continuation::candidate(&preflight.authority, &command))
-                .map(|write_set| (command.clone(), write_set))
-        })
-        .flatten();
-    let original = matches!(inline, InlineWrite::Candidate(_)).then(|| command.clone());
+    let write_attempt = write_set.map(|write_set| (command.clone(), write_set));
+    let original = (matches!(inline, InlineWrite::Candidate(_))
+        || matches!(&inline, InlineWrite::Stored(s) if s.concurrent()))
+    .then(|| command.clone());
     let execution = crate::runtime_message::execute_runtime_message_command_with_verified_fetch(
         &service_lane_handle,
         peer_node_ids,
@@ -4541,6 +4586,7 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     drop(publication_scope);
     let sinomo_dfs::DfsRuntimeMessageExecution {
         prepared_write,
+        reservation_wait,
         remote_namespace_phase,
         process_report,
         committed_work,
@@ -4677,6 +4723,44 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
         Ok(None) => None,
         Err(error) => Some(error),
     };
+    if let Some((command, wait)) = reservation_wait {
+        if let Some(error) = deferred_work_error
+            .or(resident_backend_release_error)
+            .or(exact_projection_release_error)
+        {
+            return Err(error);
+        }
+        #[cfg(test)]
+        if let Some(hook) = execution_test_hook.as_ref() {
+            hook(
+                DaemonDfsPreDispatchTestPoint::InlineWriteClaimPending,
+                Some(&command),
+                metadata_authority_preflight.as_ref(),
+            )?;
+        }
+        return Ok(DaemonDfsMessageDispatchAttempt::WaitForContent(Box::new((
+            command, None, wait,
+        ))));
+    }
+    if matches!(&inline, InlineWrite::Exchanging(work) if work.exchange.waiting()) {
+        let InlineWrite::Exchanging(work) = inline else {
+            unreachable!()
+        };
+        if let Some(error) = deferred_work_error
+            .or(resident_backend_release_error)
+            .or(exact_projection_release_error)
+        {
+            return Err(error);
+        }
+        served
+            .expect("served inline exchange")
+            .mark_durable_prepare();
+        return Ok(DaemonDfsMessageDispatchAttempt::ExchangeInline(Box::new((
+            original.expect("inline exchange retains its command"),
+            work,
+            metadata_authority_preflight,
+        ))));
+    }
     if let InlineWrite::Store(work) = inline {
         if let Some(error) = deferred_work_error
             .or(resident_backend_release_error)
@@ -6302,7 +6386,11 @@ async fn handle_served_daemon_dfs_message(
         } else {
             tracing::Instrument::instrument(
                 admit_daemon_dfs_message(&scheduler, &admission_scope, preempt_maintenance),
-                admission_trace.span("initial-scheduler"),
+                if stored_content.is_some() {
+                    tracing::trace_span!(target: "sinomo.perf", "dfs.write.reentry", stage = "dfs.write.reentry")
+                } else {
+                    admission_trace.span("initial-scheduler")
+                },
             )
             .await
         };
@@ -6317,6 +6405,7 @@ async fn handle_served_daemon_dfs_message(
             admitted.as_ref().ok(),
         );
         let mut admission = admitted?;
+        admission.observe_shard_hold();
         if let Some(keys) = multi_shard_lanes.as_ref()
             && admission.exact_shards().is_some()
         {
@@ -6530,6 +6619,7 @@ async fn handle_served_daemon_dfs_message(
                             readmitted.as_ref().ok(),
                         );
                         admission = readmitted?;
+                        admission.observe_shard_hold();
                         let check_data_dir = data_dir.clone();
                         let check_cluster_paths = cluster_paths.clone();
                         let check_peer_snapshot = peer_snapshot.clone();
@@ -6601,6 +6691,9 @@ async fn handle_served_daemon_dfs_message(
             let _request_drive = process_request_drive;
             let _entered = blocking_span.enter();
             drop(queue_span);
+            // An inherited tracing context can live until a detached
+            // peer task ends. This sibling closes at the worker's exit.
+            let _interval = tracing::trace_span!(target: "sinomo.perf", "dfs.write.worker_held", stage = "dfs.write.worker_held");
             let _work = tracing::trace_span!(target: "sinomo.perf", "dfs.message.work",
                 stage = "dfs.message.work")
             .entered();
@@ -6713,7 +6806,8 @@ async fn handle_served_daemon_dfs_message(
         let result = match result {
             DaemonDfsMessageDispatchAttempt::PrepareContent(prepared) => {
                 let (original, work, preflight) = *prepared;
-                let share = work.wait_for_turn().await;
+                let share = tracing::Instrument::instrument(work.wait_for_turn(),
+                    tracing::trace_span!(target:"sinomo.perf", "dfs.write.pre_storage", stage="dfs.write.pre_storage")).await;
                 let topology = if share.is_some() {
                     None
                 } else {
@@ -6771,14 +6865,25 @@ async fn handle_served_daemon_dfs_message(
                 })??;
                 command = original;
                 metadata_authority_preflight = preflight;
-                stored_content = Some(content);
+                drop(_execution);
+                content.wait_for_parent().await;
+                stored_content = Some(InlineWrite::Stored(content));
+                continue;
+            }
+            DaemonDfsMessageDispatchAttempt::ExchangeInline(exchange) => {
+                let (original, mut work, preflight) = *exchange;
+                // The served future retains the data owner and request drive.
+                // Dropping this future cancels the transport fanout. Its
+                // durable preparation remains discoverable by recovery.
+                work.exchange.wait(Some(served)).await;
+                command = original;
+                stored_content = Some(InlineWrite::Stored(work));
+                metadata_authority_preflight = preflight;
                 continue;
             }
             DaemonDfsMessageDispatchAttempt::WaitForContent(waiting) => {
-                let (original, blob, mut released) = *waiting;
-                // Both a conflict and an overflow waiter need a released
-                // slot. An earlier write starting its peer round is insufficient.
-                while released.changed().await.is_ok() {}
+                let (original, blob, wait) = *waiting;
+                stored_content = wait.wait().await;
                 command = original;
                 preingested_blob = blob;
                 metadata_authority_preflight = Some(
@@ -7335,6 +7440,7 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
     }
     let result = match attempt {
         DaemonDfsMessageDispatchAttempt::PrepareContent(_)
+        | DaemonDfsMessageDispatchAttempt::ExchangeInline(_)
         | DaemonDfsMessageDispatchAttempt::WaitForContent(_)
         | DaemonDfsMessageDispatchAttempt::PrepareInlineWrite(_) => {
             unreachable!("only served inline writes may defer genesis preparation")
@@ -7368,6 +7474,8 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
     Ok(message_response)
 }
 
+#[cfg(test)]
+mod concurrent_create_tests;
 #[cfg(test)]
 mod genesis_cache_lookup_tests;
 #[cfg(test)]

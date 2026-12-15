@@ -156,13 +156,20 @@ pub(crate) struct DfsMutationScheduler {
     answers: Arc<DfsAnswerGate>,
     shard_gates: Mutex<BTreeMap<DfsMutationLaneKey, Arc<ShardGate>>>,
     shard_gate_limit: usize,
+    // Applies only to new admissions. A live claim continues to own
+    // its original slot and any prepare across a change of mode.
+    pub(crate) concurrent_inline: std::sync::atomic::AtomicBool,
     pub(crate) preparations: crate::inline_preparation::Preparations,
+    pub(crate) probe_budget: crate::service_replica::PeerBudget,
     maintenance_interest_count: AtomicUsize,
     foreground_generation: Arc<crate::service_state::DfsCancellationGeneration>,
     foreground_notify: tokio::sync::Notify,
     /// Counts the admissions this scheduler's work has released. Work that
     /// yielded to foreground work waits here for that work to finish.
     admission_releases: tokio::sync::watch::Sender<u64>,
+    // Only a hint to repeat an indexed observation. No version, prefix
+    // or answer is certified by a wake.
+    pub(crate) publications: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Debug)]
@@ -185,11 +192,23 @@ pub(crate) struct DfsNodeHold {
 /// The scheduler an admission came from. Dropping it, as the last step of
 /// releasing that admission, announces the release.
 #[derive(Debug)]
-pub(crate) struct DfsAdmissionRelease(Arc<DfsMutationScheduler>);
+pub(crate) struct DfsAdmissionRelease {
+    scheduler: Arc<DfsMutationScheduler>,
+    recovery: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl DfsAdmissionRelease {
+    fn new(scheduler: &Arc<DfsMutationScheduler>) -> Self {
+        Self {
+            scheduler: Arc::clone(scheduler),
+            recovery: None,
+        }
+    }
+}
 
 impl Drop for DfsAdmissionRelease {
     fn drop(&mut self) {
-        self.0
+        self.scheduler
             .admission_releases
             .send_modify(|releases| *releases = releases.wrapping_add(1));
     }
@@ -212,11 +231,14 @@ impl DfsMutationScheduler {
             answers: Arc::default(),
             shard_gates: Mutex::new(BTreeMap::new()),
             shard_gate_limit,
+            concurrent_inline: std::sync::atomic::AtomicBool::new(true),
             preparations: Default::default(),
+            probe_budget: Default::default(),
             maintenance_interest_count: AtomicUsize::new(0),
             foreground_generation: Arc::default(),
             foreground_notify: tokio::sync::Notify::new(),
             admission_releases: tokio::sync::watch::Sender::new(0),
+            publications: tokio::sync::watch::Sender::new(()),
         }
     }
 
@@ -291,7 +313,7 @@ impl DfsMutationScheduler {
     pub fn try_admit_global(self: &Arc<Self>) -> Option<DfsMutationAdmission> {
         let DfsNodeHold { _answers, _global } = self.try_hold_node()?;
         Some(DfsMutationAdmission::Global {
-            _scheduler: DfsAdmissionRelease(Arc::clone(self)),
+            _scheduler: DfsAdmissionRelease::new(self),
             _answers,
             _global,
         })
@@ -316,7 +338,7 @@ impl DfsMutationScheduler {
         // node; no new answer starts until it releases.
         let answers = self.answers.hold().await;
         DfsMutationAdmission::Global {
-            _scheduler: DfsAdmissionRelease(Arc::clone(self)),
+            _scheduler: DfsAdmissionRelease::new(self),
             _answers: answers,
             _global: global,
         }
@@ -327,7 +349,7 @@ impl DfsMutationScheduler {
     pub(crate) async fn hold_topology_for_content(self: &Arc<Self>) -> ContentTopology {
         ContentTopology(
             Arc::new(Arc::clone(&self.global).read_owned().await),
-            DfsAdmissionRelease(Arc::clone(self)),
+            DfsAdmissionRelease::new(self),
         )
     }
 
@@ -343,7 +365,7 @@ impl DfsMutationScheduler {
             tokio::sync::OwnedRwLockReadGuard::rwlock(&guard),
             &self.global,
         )
-        .then(|| ContentTopology(guard, DfsAdmissionRelease(Arc::clone(self))))
+        .then(|| ContentTopology(guard, DfsAdmissionRelease::new(self)))
     }
 
     pub(crate) fn has_queued_shard_waiter(&self, key: &DfsMutationLaneKey) -> bool {
@@ -403,12 +425,13 @@ impl DfsMutationScheduler {
             ),
         };
         let gate_started = crate::dfs_perf_trace_enabled().then(Instant::now);
-        let _turn = shard_gate.turn.lock().await;
+        let _turn = tracing::Instrument::instrument(shard_gate.turn.lock(),
+            tracing::trace_span!(target: "sinomo.perf", "dfs.write.queue_turn", stage = "dfs.write.queue_turn")).await;
         trace_dfs_admission_gate(self, scope, "shard-turn", gate_started);
         let (shard, global) = loop {
             let gate_started = crate::dfs_perf_trace_enabled().then(Instant::now);
-            let shard = Arc::clone(&shard_gate.permit)
-                .acquire_owned()
+            let shard = tracing::Instrument::instrument(Arc::clone(&shard_gate.permit)
+                .acquire_owned(), tracing::trace_span!(target: "sinomo.perf", "dfs.write.permit", stage = "dfs.write.permit"))
                 .await
                 .map_err(|_| closed())?;
             trace_dfs_admission_gate(self, scope, "shard-semaphore", gate_started);
@@ -434,8 +457,9 @@ impl DfsMutationScheduler {
             }
         };
         Ok(DfsMutationAdmission::ExactShard {
-            _scheduler: DfsAdmissionRelease(Arc::clone(self)),
+            _scheduler: DfsAdmissionRelease::new(self),
             _global: DfsExactGlobalAdmission::Read(Arc::new(global)),
+            _held: tracing::Span::none(),
             _shard: shard,
         })
     }
@@ -497,7 +521,7 @@ impl DfsMutationScheduler {
                 Ok(shards) => match Arc::clone(&self.global).try_read_owned() {
                     Ok(global) => {
                         return Ok(DfsMutationAdmission::ExactShards {
-                            _scheduler: DfsAdmissionRelease(Arc::clone(self)),
+                            _scheduler: DfsAdmissionRelease::new(self),
                             _global: global,
                             _shards: shards,
                             keys,
@@ -511,7 +535,7 @@ impl DfsMutationScheduler {
                         match take_all(None)? {
                             Ok(shards) => {
                                 return Ok(DfsMutationAdmission::ExactShards {
-                                    _scheduler: DfsAdmissionRelease(Arc::clone(self)),
+                                    _scheduler: DfsAdmissionRelease::new(self),
                                     _global: global,
                                     _shards: shards,
                                     keys,
@@ -569,8 +593,9 @@ impl DfsMutationScheduler {
         let answer = self.answers.enter().await;
         trace_dfs_admission_gate(self, scope, "peer-answer", gate_started);
         Ok(DfsMutationAdmission::ExactShard {
-            _scheduler: DfsAdmissionRelease(Arc::clone(self)),
+            _scheduler: DfsAdmissionRelease::new(self),
             _global: DfsExactGlobalAdmission::Answer(answer),
+            _held: tracing::Span::none(),
             _shard: shard,
         })
     }
@@ -734,27 +759,57 @@ pub(crate) enum DfsMutationAdmission {
         // A read holds no lane, so its end releases nothing a writer waits for.
         _scheduler: Arc<DfsMutationScheduler>,
     },
+    // Rust drops fields in declaration order. Notify only after every
+    // permit and topology guard from this admission has been returned.
     ExactShard {
-        _scheduler: DfsAdmissionRelease,
         _global: DfsExactGlobalAdmission,
+        // Close the measurement before releasing the permit itself.
+        _held: tracing::Span,
         _shard: tokio::sync::OwnedSemaphorePermit,
+        _scheduler: DfsAdmissionRelease,
     },
     Global {
-        _scheduler: DfsAdmissionRelease,
         // Released in reverse of acquisition: the answer gate, then the lock.
         _answers: DfsAnswerWriterHold,
         _global: tokio::sync::OwnedRwLockWriteGuard<()>,
+        _scheduler: DfsAdmissionRelease,
     },
     /// Several shard lanes taken at once by [`DfsMutationScheduler::admit_shards`].
     ExactShards {
-        _scheduler: DfsAdmissionRelease,
         _global: tokio::sync::OwnedRwLockReadGuard<()>,
         _shards: Vec<tokio::sync::OwnedSemaphorePermit>,
         keys: Vec<DfsMutationLaneKey>,
+        _scheduler: DfsAdmissionRelease,
     },
 }
 
 impl DfsMutationAdmission {
+    /// A parked recovery must wait for the exact checkout that captured it,
+    /// even when admission moves between owners. Closing this channel is
+    /// the release event. No notification from another operation can fire it.
+    pub(crate) fn recovery_release(&mut self) -> Option<tokio::sync::watch::Receiver<()>> {
+        let release = match self {
+            Self::ReadOnly { .. } => return None,
+            Self::ExactShard { _scheduler, .. }
+            | Self::Global { _scheduler, .. }
+            | Self::ExactShards { _scheduler, .. } => _scheduler,
+        };
+        Some(
+            release
+                .recovery
+                .get_or_insert_with(|| tokio::sync::watch::channel(()).0)
+                .subscribe(),
+        )
+    }
+
+    /// Record the admitted interval only after the acquisition span
+    /// closes. The span is a sibling, so it cannot extend that wait.
+    pub(crate) fn observe_shard_hold(&mut self) {
+        if let Self::ExactShard { _held, .. } = self {
+            *_held = tracing::trace_span!(target: "sinomo.perf", "dfs.write.permit_held", stage = "dfs.write.permit_held");
+        }
+    }
+
     pub(crate) fn shared_topology(&self) -> Option<SharedTopology> {
         match self {
             Self::ExactShard {
@@ -792,7 +847,7 @@ impl DfsMutationAdmission {
             Self::ReadOnly { _scheduler } => Arc::clone(_scheduler),
             Self::ExactShard { _scheduler, .. }
             | Self::Global { _scheduler, .. }
-            | Self::ExactShards { _scheduler, .. } => Arc::clone(&_scheduler.0),
+            | Self::ExactShards { _scheduler, .. } => Arc::clone(&_scheduler.scheduler),
         }
     }
 }
@@ -908,7 +963,9 @@ impl DfsMutationSchedulerRegistry {
             return Ok(scheduler);
         }
         schedulers.retain(|_, scheduler| scheduler.strong_count() > 0);
-        let scheduler = Arc::new(DfsMutationScheduler::new());
+        let mut scheduler = DfsMutationScheduler::new();
+        scheduler.preparations.host = Some(sinomo_core::local::SinomoDataDir::new(&key));
+        let scheduler = Arc::new(scheduler);
         schedulers.insert(key, Arc::downgrade(&scheduler));
         Ok(scheduler)
     }
@@ -1001,6 +1058,41 @@ mod tests {
 
     fn lane(file_system: &str, shard: &str) -> DfsMutationLaneKey {
         DfsMutationLaneKey::from_scope(&scope(file_system, shard)).expect("exact test lane")
+    }
+
+    #[tokio::test]
+    async fn recovery_release_is_bound_to_one_admission_across_owners() {
+        let scheduler = Arc::new(DfsMutationScheduler::new());
+        for choice in 0..3 {
+            let mut held = match choice {
+                0 => scheduler.admit(&scope("release-fs", "root")).await.unwrap(),
+                1 => scheduler
+                    .admit_shards(&[lane("release-fs", "root"), lane("release-fs", "users")])
+                    .await
+                    .unwrap(),
+                _ => scheduler
+                    .admit(&DfsMessageExecutionScope::GlobalExclusive)
+                    .await
+                    .unwrap(),
+            };
+            let mut a = held.recovery_release().unwrap();
+            let mut b = held.recovery_release().unwrap();
+            let owner = Box::new(held);
+            if !owner.is_global() {
+                drop(
+                    scheduler
+                        .admit(&scope("release-fs", "services"))
+                        .await
+                        .unwrap(),
+                );
+            }
+            assert_eq!(a.has_changed().ok(), Some(false));
+            assert_eq!(b.has_changed().ok(), Some(false));
+            assert!(scheduler.try_admit_global().is_none());
+            drop(owner);
+            assert!(a.changed().await.is_err() && b.changed().await.is_err());
+            assert!(scheduler.try_admit_global().is_some());
+        }
     }
 
     /// A several-lane request takes its lanes in canonical order whatever

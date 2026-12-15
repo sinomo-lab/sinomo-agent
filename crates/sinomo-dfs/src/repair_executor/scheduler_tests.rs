@@ -26,6 +26,7 @@ fn need(generation: u64) -> DfsRepairNeed {
         owner_root: Some(RepairRoot::Permanent),
         receipt_generation: generation,
         enrollment_blocked_by: None,
+        publication_reserved: false,
     }
 }
 
@@ -824,6 +825,55 @@ fn ownerless_need() -> DfsRepairNeed {
     demand.owner_intent_id = None;
     demand.owner_root = None;
     demand
+}
+
+#[test]
+fn a_reserved_repair_keeps_its_owner_and_waits_for_the_actual_write() {
+    let target = node("node_scheduler_blocked_receipt");
+    let index = FakeIndex::default();
+    let key = key(1, &target);
+    let changed = std::slice::from_ref(&key);
+    let none = DfsMaintenanceExecutionExclusions::default();
+    let mut scheduler = DfsRepairScheduler::default();
+    let set_reserved = |reserved| {
+        let mut entry = need(3);
+        entry.publication_reserved = reserved;
+        index.needs.borrow_mut().insert(key.clone(), entry);
+    };
+    let delayed = || vec![(key.clone(), None, DfsRepairAttemptOutcome::AwaitingWrite)];
+    set_reserved(false);
+    let initial = scheduler
+        .pass(&index, input(1, &none, &[], vec![]))
+        .unwrap();
+    assert_eq!(initial.candidates.len(), 1);
+    set_reserved(true);
+    let parked = scheduler
+        .pass(&index, input(2, &none, changed, delayed()))
+        .unwrap();
+    assert!(parked.candidates.is_empty() && parked.ownerless.is_empty());
+    assert_eq!(scheduler.tracked_count(), 1);
+    assert!(!scheduler.has_ready_work());
+    let quiet = scheduler
+        .pass(&index, input(3, &none, &[], vec![]))
+        .unwrap();
+    assert_eq!(quiet.examined, 0);
+    set_reserved(false);
+    let resumed = scheduler
+        .pass(&index, input(4, &none, changed, vec![]))
+        .unwrap();
+    assert_eq!(resumed.candidates.len(), 1);
+    assert_eq!(resumed.candidates[0].need, initial.candidates[0].need);
+    // An outcome may also arrive after the release has been consumed.
+    let current = scheduler
+        .pass(&index, input(5, &none, &[], delayed()))
+        .unwrap();
+    assert_eq!(current.candidates.len(), 1);
+    index.needs.borrow_mut().clear();
+    let retired = scheduler
+        .pass(&index, input(6, &none, changed, delayed()))
+        .unwrap();
+    assert!(retired.candidates.is_empty() && retired.ownerless.is_empty());
+    assert_eq!(scheduler.tracked_count(), 0);
 }
 
 #[test]

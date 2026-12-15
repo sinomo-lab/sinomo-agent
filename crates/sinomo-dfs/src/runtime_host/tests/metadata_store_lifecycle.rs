@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// Warm the resident generation through real ingress. The synchronous test
+/// entry can borrow the service cache while maintenance owns the shard and
+/// needs the same cache to return it.
+fn admitted_lookup(
+    data_dir: &SinomoDataDir,
+    source: &NodeId,
+    target: &NodeId,
+    frame: u64,
+    path: &str,
+) {
+    let paths = DaemonPaths::with_root(data_dir.root().join("daemon"));
+    let runtime = crate::test_runtime::executor();
+    runtime
+        .block_on(handle_daemon_dfs_message_async(
+            &paths,
+            test_dfs_message_command(
+                format!("store-lookup-{frame}"),
+                test_dfs_lookup_routed_message(source, target, frame, path),
+            ),
+            None,
+            None,
+            runtime.handle(),
+        ))
+        .unwrap();
+}
+
 #[test]
 fn immutable_fetch_inspection_never_creates_or_recertifies_an_owner() {
     let local =
@@ -42,6 +68,7 @@ fn immutable_fetch_inspection_never_creates_or_recertifies_an_owner() {
         )
         .unwrap();
     drop(client);
+    admitted_lookup(&data_dir, &local, &local, 1, "/immutable-inspection");
     let scheduler = daemon_dfs_mutation_scheduler(&data_dir).unwrap();
     let admission = crate::test_runtime::executor()
         .block_on(scheduler.admit(&DfsMessageExecutionScope::GlobalExclusive))
@@ -150,16 +177,7 @@ fn verified_blob_fetch_serves_while_global_maintenance_owns_metadata() {
     let forged_primary = NodeId::generate();
     drop(node_store);
     drop(client);
-    // Warm the actual global resident generation before maintenance takes it.
-    handle_daemon_dfs_message_on_runtime(
-        &paths,
-        test_dfs_message_command(
-            "verified-fetch-warm",
-            test_dfs_lookup_routed_message(&remote, &local, 1, "/verified-fetch"),
-        ),
-        runtime.handle(),
-    )
-    .unwrap();
+    admitted_lookup(&data_dir, &remote, &local, 1, "/verified-fetch");
     let peer = read_daemon_dfs_message_peer_snapshot(&cluster_paths)
         .unwrap()
         .unwrap();
@@ -412,7 +430,6 @@ fn committed_placement_policy_retains_resident_lanes_and_updates_configuration()
     native.define_node(remote.clone()).unwrap();
     native.start_nodes().unwrap();
     let data_dir = native.data_dir(&local).clone();
-    let paths = DaemonPaths::with_root(data_dir.root().join("daemon"));
     let cluster_paths = ClusterPaths::new(&data_dir);
     let runtime = crate::test_runtime::executor();
     let control = native.shared_control_plane().unwrap();
@@ -424,22 +441,42 @@ fn committed_placement_policy_retains_resident_lanes_and_updates_configuration()
         .unwrap()
         .expect("actual current filesystem configuration");
     let shard = native.root_shard().unwrap();
-    let lookup = |frame| {
-        // Use normal ingress so shard checkout and maintenance take scheduler
-        // admission before either borrows the resident service cache.
-        runtime.block_on(handle_daemon_dfs_message_async(
-            &paths,
-            test_dfs_message_command(
-                format!("policy-store-lookup-{frame}"),
-                test_dfs_lookup_routed_message(&remote, &local, frame, "/absent"),
-            ),
-            None,
-            None,
+    let lookup = |frame| admitted_lookup(&data_dir, &remote, &local, frame, "/absent");
+    lookup(1);
+    // Maintenance opens its own lane for the local primaries on first
+    // use. Warm that lane under its normal admission too, so first use
+    // cannot be mistaken for a cold reopen caused by the policy change.
+    let keys: Vec<_> =
+        crate::repair_executor::local_primary_shards(&native.metadata_shards().unwrap(), &local)
+            .into_keys()
+            .map(|id| DaemonDfsMutationLaneKey {
+                file_system_id: config.file_system_id.clone(),
+                shard_id: crate::DfsMetadataShardId::new(id),
+            })
+            .collect();
+    let scheduler = daemon_dfs_mutation_scheduler(&data_dir).unwrap();
+    let peer = read_daemon_dfs_message_peer_snapshot(&cluster_paths)
+        .unwrap()
+        .unwrap();
+    let preflight = runtime
+        .block_on(warm_daemon_dfs_metadata_authority_for_peer_snapshot_async(
+            &cluster_paths,
+            &peer,
             runtime.handle(),
         ))
-        .unwrap()
-    };
-    lookup(1);
+        .unwrap();
+    let admission = runtime.block_on(scheduler.admit_shards(&keys)).unwrap();
+    let (repair_lane, _) = daemon_dfs_message_lane(
+        &data_dir,
+        &cluster_paths,
+        &peer,
+        runtime.handle(),
+        DaemonDfsMessageLaneKind::MutationShards(keys.clone()),
+        false,
+        Some(&preflight),
+    )
+    .unwrap();
+    drop(admission);
     let first = {
         let cache_slot = daemon_dfs_message_service_cache()
             .root(&data_dir.root())
@@ -504,13 +541,20 @@ fn committed_placement_policy_retains_resident_lanes_and_updates_configuration()
             (
                 entry.primary_service.clone(),
                 Arc::clone(&entry.write_intent_maintenance_scan),
+                entry.multi_shard_services.get(&keys).cloned(),
                 entry.signature.clone(),
             )
         })
     };
     // Assertions run after the shared cache lock is released, so a failed
     // behavioral check cannot poison unrelated mounted owners.
-    let (policy_lane, policy_scan, policy_signature) = after_policy.expect("mounted cache entry");
+    let (policy_lane, policy_scan, policy_repair, policy_signature) =
+        after_policy.expect("mounted cache entry");
+    assert!(Arc::ptr_eq(
+        &repair_lane,
+        &policy_repair.expect("resident repair service")
+    ));
+    drop(repair_lane);
     assert!(Arc::ptr_eq(
         &first_lane,
         &policy_lane.expect("actual primary service")
@@ -552,7 +596,6 @@ fn committed_placement_policy_retains_resident_lanes_and_updates_configuration()
             runtime.handle(),
         ))
         .unwrap();
-    let scheduler = daemon_dfs_mutation_scheduler(&data_dir).unwrap();
     let admission = runtime
         .block_on(scheduler.admit(&DfsMessageExecutionScope::GlobalExclusive))
         .unwrap();

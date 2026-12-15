@@ -165,6 +165,22 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         }
         self.list_prepared_operations()
     }
+    fn prepared_write_blocks_namespace(
+        &self,
+        shard: &crate::DfsMetadataShardConfig,
+        command: &crate::DfsNamespaceCommand,
+        preparing_content: bool,
+    ) -> Result<bool> {
+        self.require_replication_source_shard(&DfsMetadataShardId::new(shard.shard_id.clone()))?;
+        let tables = self.current_tables_snapshot()?;
+        Ok(tables.prepared_write_blocks_namespace(
+            &shard.file_system_id,
+            shard.epoch,
+            command,
+            preparing_content,
+        ))
+    }
+
     fn prepared_operation_reservations(
         &self,
         payload: &crate::DfsPreparedOperationPayload,
@@ -215,7 +231,15 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         payload: crate::metadata_records::DfsPreparedOperationPayload,
         source: Option<&crate::source_adoption::DfsSourceAdoptionWitness>,
     ) -> Result<crate::metadata_records::DfsPreparedOperationDigest> {
-        self.prepare_operation_owned(payload, source)
+        self.prepare_operation_owned(payload, source, None)
+    }
+
+    fn prepare_with_inline_successor(
+        &mut self,
+        payload: crate::DfsPreparedOperationPayload,
+        successor: Box<crate::publication_guard::InlineSuccessor>,
+    ) -> Result<crate::DfsPreparedOperationDigest> {
+        self.prepare_operation_owned(payload, None, Some(successor))
     }
 
     fn prepared_operation_digest(

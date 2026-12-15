@@ -4878,6 +4878,16 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         self.shard_backend(shard_id)?
             .prepared_operation_read_context(shard_id, file_system_id, operation_id)
     }
+    fn prepared_write_blocks_namespace(
+        &self,
+        shard: &crate::DfsMetadataShardConfig,
+        command: &crate::DfsNamespaceCommand,
+        preparing_content: bool,
+    ) -> Result<bool> {
+        self.shard_backend(&DfsMetadataShardId::new(shard.shard_id.clone()))?
+            .prepared_write_blocks_namespace(shard, command, preparing_content)
+    }
+
     fn prepared_operation_reservations(
         &self,
         payload: &crate::DfsPreparedOperationPayload,
@@ -4946,6 +4956,17 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         self.require_prepared_operation_shard(&payload.file_system_id, &shard_id)?;
         self.shard_backend_mut(&shard_id)?
             .prepare_operation(payload, source)
+    }
+
+    fn prepare_with_inline_successor(
+        &mut self,
+        payload: DfsPreparedOperationPayload,
+        successor: Box<crate::publication_guard::InlineSuccessor>,
+    ) -> Result<DfsPreparedOperationDigest> {
+        let shard_id = payload.shard_id.clone();
+        self.require_prepared_operation_shard(&payload.file_system_id, &shard_id)?;
+        self.shard_backend_mut(&shard_id)?
+            .prepare_with_inline_successor(payload, successor)
     }
 
     fn prepared_operation_digest(

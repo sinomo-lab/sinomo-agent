@@ -155,6 +155,17 @@ module dfs_metadata_shard_concurrent_dispatch {
     lastTransition: DispatchInitialized,
   }
 
+  /// Re-enter for a short writer session. The scheduler still grants
+  /// exclusive shard execution. Hidden writes retain row reservations
+  /// between sessions even though they hold no shard permit.
+  pure def admitsSession(command: DispatchCommand, rows: Set[int],
+                         reserved: Set[int], topologyQueued: bool): bool = all {
+    rows.intersect(reserved) == Set(),
+    canAdmit(initialState.with("submitted", Set(command))
+      .with("generationByCommand", EmptyCommandNumbers.set(command, 1))
+      .with("globalFenceQueued", topologyQueued), command),
+  }
+
   var dispatch: MetadataShardConcurrentDispatchState
 
   action init = dispatch' = initialState

@@ -79,6 +79,10 @@ impl DfsServedRequestScope {
         })
     }
 
+    pub(crate) fn mark_durable_prepare(&self) {
+        self.executing.send_modify(|state| state.grouped = true);
+    }
+
     pub(crate) fn grouped_prepare_started(&self) -> bool {
         self.executing.borrow().grouped
     }

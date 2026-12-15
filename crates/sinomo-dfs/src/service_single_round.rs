@@ -425,7 +425,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// confirm its holding, with the content when `with_content`. `None`
     /// when this node keeps no transfer state for the write or has no content
     /// to send.
-    fn holder_confirmation_request(
+    pub(crate) fn holder_confirmation_request(
         &mut self,
         round: &mut DfsHolderRound,
         target_node_id: &NodeId,

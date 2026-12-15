@@ -1258,6 +1258,7 @@ pub(crate) struct DfsPreparedWriteContinuation {
 #[derive(Debug)]
 pub(crate) struct DfsRuntimeMessageExecution {
     pub prepared_write: Option<DfsPreparedWriteContinuation>,
+    pub reservation_wait: Option<(DfsMessageCommand, crate::inline_preparation::InlineWait)>,
     pub remote_namespace_phase: Option<(
         DfsMessageCommand,
         Box<crate::source_adoption::RemoteNamespacePhase>,
@@ -1323,11 +1324,18 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
         });
     }
     let lane_lock_wait_started = std::time::Instant::now();
+    let lane_span =
+        tracing::trace_span!(target: "sinomo.perf", "dfs.write.lane", stage = "dfs.write.lane")
+            .entered();
     let mut service_lane = service_lane_handle
         .lock()
         .map_err(|_| crate::DfsError::Network {
             message: "DFS runtime message lane lock poisoned".to_string(),
         })?;
+    drop(lane_span);
+    // Leave both ownership spans unentered. Tasks on the exchange
+    // inherit the current tracing context and may outlive these guards.
+    let lane_held = tracing::trace_span!(target: "sinomo.perf", "dfs.write.lane_held", stage = "dfs.write.lane_held");
     let lane_lock_wait = lane_lock_wait_started.elapsed();
     if is_verified_fetch
         && (service_lane.resident_metadata_scope.is_some()
@@ -1356,10 +1364,13 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
     let resident_metadata_scope = stage_shard
         .map(DfsResidentMetadataScope::ExactShard)
         .or_else(|| service_lane.resident_metadata_scope.clone());
+    let checkout_span = tracing::trace_span!(target: "sinomo.perf", "dfs.write.checkout", stage = "dfs.write.checkout").entered();
     let backend_checkout_started = std::time::Instant::now();
     if let Some(scope) = resident_metadata_scope.as_ref() {
         service_lane.attach_metadata_scope(scope)?;
     }
+    drop(checkout_span);
+    let checkout_held = resident_metadata_scope.as_ref().map(|_| tracing::trace_span!(target: "sinomo.perf", "dfs.write.checkout_held", stage = "dfs.write.checkout_held"));
     let backend_checkout = backend_checkout_started.elapsed();
     if let Some(completed) = completed_phase {
         service_lane
@@ -1381,7 +1392,7 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
     } else {
         None
     };
-    let resume_command = matches!(
+    let mut resume_command = matches!(
         &command.routed_message.message,
         crate::DfsNetworkMessage::NamespaceRequest(_)
     )
@@ -1558,6 +1569,20 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
                 }
                 _ => None,
             });
+    let reservation_wait = service_lane
+        .service
+        .namespace_execution
+        .reservation_wait
+        .take()
+        .filter(|_| served.is_some())
+        .map(|wait| {
+            (
+                resume_command
+                    .take()
+                    .expect("only namespace commands wait for recovery"),
+                wait,
+            )
+        });
     let remote_namespace_phase = service_lane
         .service
         .remote_namespace_phase
@@ -1678,10 +1703,13 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
     } else {
         None
     };
+    drop(checkout_held);
     let process = process_started.elapsed();
     drop(service_lane);
+    drop(lane_held);
     Ok(DfsRuntimeMessageExecution {
         prepared_write,
+        reservation_wait,
         remote_namespace_phase,
         process_report,
         committed_work,

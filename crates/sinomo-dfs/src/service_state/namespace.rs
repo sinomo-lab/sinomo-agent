@@ -147,6 +147,7 @@ pub(crate) struct NamespaceDurability {
 #[derive(Debug, Default)]
 pub(crate) struct DfsNamespaceExecution {
     pub(crate) inline_write: crate::inline_preparation::InlineWrite,
+    pub(crate) reservation_wait: Option<crate::inline_preparation::InlineWait>,
     pub(crate) placement: Option<crate::placement::PlacementAdmission>,
     context: Option<DfsNamespaceOperationContext>,
     request: Option<DfsNamespaceRequestRecord>,
@@ -382,7 +383,7 @@ impl DfsNamespaceExecution {
         object: &DfsObjectMetadata,
         target: &DfsVersion,
         bytes: &[u8],
-        plan: impl FnOnce() -> crate::inline_preparation::OverwritePlan,
+        plan: impl FnOnce() -> crate::inline_preparation::InlineWritePlan,
     ) -> crate::content_store::Result<Option<crate::content_store::ContentManifest>> {
         let Some(request) = self.request.as_ref() else {
             return Ok(None);

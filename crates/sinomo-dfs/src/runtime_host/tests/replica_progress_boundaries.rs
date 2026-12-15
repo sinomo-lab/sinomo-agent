@@ -734,17 +734,35 @@ fn warm_namespace_write_resolves_current_peers_while_primary_raft_is_checked_out
     let routing = crate::runtime_host::message_host::IngressPeerRouting::for_message(
         &message.routed_message.message,
     );
-    let peers = runtime.block_on(
-        crate::runtime_host::message_host::read_daemon_dfs_ingress_peers(
-            &paths,
-            &runtime,
-            Some(tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT),
-            routing,
-        ),
+    let peers = || {
+        runtime.block_on(
+            crate::runtime_host::message_host::read_daemon_dfs_ingress_peers(
+                &paths,
+                &runtime,
+                Some(tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT),
+                routing,
+            ),
+        )
+    };
+    assert_eq!(
+        peers().unwrap().unwrap().peer_node_ids,
+        expected.peer_node_ids
     );
+    // Simulate a competing write checking its service generation while
+    // the authoritative configuration is already published. Drop only
+    // this node's derived peer list, as ordinary cache pressure can do.
+    let slot = daemon_dfs_message_service_cache()
+        .existing_root(&native.data_dir(primary).root())
+        .unwrap()
+        .unwrap();
+    let cache = slot.lock().unwrap();
+    assert!(cache.is_some());
+    crate::runtime_host::message_host::evict_derived_peers_for_test(&expected);
+    let during_checkout = peers();
+    drop(cache);
     drop(held);
     assert_eq!(
-        peers.unwrap().unwrap().peer_node_ids,
+        during_checkout.unwrap().unwrap().peer_node_ids,
         expected.peer_node_ids
     );
     let response: crate::DfsMessageResponse = native

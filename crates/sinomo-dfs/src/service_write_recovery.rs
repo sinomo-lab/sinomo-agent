@@ -15,7 +15,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             ..Default::default()
         };
         for intent in page.intents {
-            if let Some(terminal) = self.reconcile_observed_write_intent(&intent, false)? {
+            if let Some(terminal) = self.reconcile_intent(&intent, false, true)? {
                 match terminal.status {
                     DfsWriteIntentStatus::Committed => report.committed_visible_intent_count += 1,
                     DfsWriteIntentStatus::Aborted | DfsWriteIntentStatus::Rejected => {
@@ -41,6 +41,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         intent: &DfsWriteIntentRecord,
         _allow_abort_missing: bool,
         reject_if_unpublished: bool,
+    ) -> Result<Option<DfsWriteIntentRecord>, DfsError> {
+        self.reconcile_intent(intent, reject_if_unpublished, false)
+    }
+
+    fn reconcile_intent(
+        &mut self,
+        intent: &DfsWriteIntentRecord,
+        reject_if_unpublished: bool,
+        maintenance: bool,
     ) -> Result<Option<DfsWriteIntentRecord>, DfsError> {
         let record = self
             .metadata_backend
@@ -75,7 +84,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         match record.status {
             DfsPreparedOperationStatus::Prepared if !reject_if_unpublished => {
-                self.recover_one_prepared_operation(record.clone())?;
+                if !maintenance
+                    || matches!(
+                        self.recover_browser_write_step(&record, true)?,
+                        crate::service_prepare_recovery::BrowserWriteRecovery::Ordinary
+                    )
+                {
+                    self.recover_one_prepared_operation(record.clone())?;
+                }
                 self.metadata_backend
                     .as_ref()
                     .expect("reconciliation backend")

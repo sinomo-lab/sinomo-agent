@@ -48,6 +48,8 @@ mod budget_native_tests;
 #[cfg(test)]
 mod commit_native_tests;
 #[cfg(test)]
+pub(crate) use commit_native_tests::{raise_n, shrink, switch_services};
+#[cfg(test)]
 mod crossing_native_tests;
 #[cfg(test)]
 mod directory_move_takeover_native_tests;
@@ -81,6 +83,8 @@ mod takeover_loss_native_tests;
 mod takeover_native_tests;
 #[cfg(test)]
 mod single_round_native_tests;
+#[cfg(test)]
+pub(crate) use single_round_native_tests::{check_concurrent_takeover, hold_concurrent_commit};
 #[cfg(test)]
 mod successor_retry_native_tests;
 #[cfg(test)]

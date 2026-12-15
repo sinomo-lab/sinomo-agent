@@ -4,6 +4,7 @@
 //! share tombstone transaction handling, hardlink promotion, parent directory
 //! timestamp updates, and routed namespace wrappers.
 
+use super::links::hardlink_parent_versions;
 use super::{POSIX_RECURSIVE_CLEAR_JOB_BATCH_STEPS, now_unix_nanos};
 use crate::namespace::{namespace_transaction_id_for_versioned_path, next_version};
 use crate::posix_model::{DfsPosixError, DfsStat, Result};
@@ -235,6 +236,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             if let Some(parent_path) = parent_posix_path(&path) {
                 alias_objects.push(self.directory_modified_metadata(&parent_path)?);
             }
+            let versions = hardlink_parent_versions(&alias_objects);
             let alias_transaction = DfsNamespaceTransaction {
                 content_reference_identity: None,
                 extension_expectations: Vec::new(),
@@ -244,11 +246,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     "unlink-hardlink-alias",
                     &object.file_system_id,
                     &alias_objects,
-                    &[],
+                    &versions,
                 ),
                 file_system_id: object.file_system_id.clone(),
                 objects: alias_objects,
-                versions: Vec::new(),
+                versions,
                 advisory_lock_states: Vec::new(),
                 created_at: OffsetDateTime::now_utc(),
             };
@@ -266,6 +268,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             target.version = next_version(&target.version);
             target.namespace_link_count = Some(super::metadata::updated_namespace_link_count(&target, -1)?);
             let mut objects = alias_transaction.objects;
+            let versions = alias_transaction.versions;
             objects.push(target);
             self.apply_namespace_transaction(DfsNamespaceTransaction {
                 content_reference_identity: None,
@@ -276,11 +279,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     "unlink-hardlink-alias-local",
                     &object.file_system_id,
                     &objects,
-                    &[],
+                    &versions,
                 ),
                 file_system_id: object.file_system_id.clone(),
                 objects,
-                versions: Vec::new(),
+                versions,
                 advisory_lock_states: Vec::new(),
                 created_at: alias_transaction.created_at,
             })?;
@@ -1041,8 +1044,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 &source.path,
             ),
             file_system_id: source.file_system_id.clone(),
+            versions: if source_hardlink_requires_coordination {
+                hardlink_parent_versions(&transaction_objects)
+            } else {
+                Vec::new()
+            },
             objects: transaction_objects,
-            versions: Vec::new(),
             advisory_lock_states: Vec::new(),
             created_at: time::OffsetDateTime::now_utc(),
         };
@@ -1193,8 +1200,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 old_path,
             ),
             file_system_id: object.file_system_id.clone(),
+            versions: hardlink_parent_versions(&objects),
             objects,
-            versions: Vec::new(),
             advisory_lock_states: Vec::new(),
             created_at: time::OffsetDateTime::now_utc(),
         })?;
