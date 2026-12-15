@@ -522,7 +522,42 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// the original request. No transfer or receipt is installed here.
     pub(crate) fn plan_inline_successor(
         &mut self,
-        ready: &crate::inline_preparation::ReadyOverwrite,
+        ready: &crate::inline_preparation::ReadyInlineWrite,
+        predecessor: &DfsPreparedOperationPayload,
+    ) -> Result<Option<DfsPreparedOperationPayload>, DfsError> {
+        let object = &ready.plan.object;
+        let creating = ready.plan.create_parent.is_some();
+        if creating {
+            let backend = self.metadata_backend.as_ref().expect("admitted writer");
+            if self.metadata.object(&object.object_id).is_some()
+                || backend.get_object(&object.object_id)?.is_some()
+                || backend
+                    .get_object_by_path(&object.file_system_id, &object.path)?
+                    .is_some()
+                || crate::intent::stable_create_object_id(
+                    &ready.request.requester_node_id,
+                    &object.path,
+                    &ready.request.request_id,
+                ) != object.object_id
+            {
+                return Ok(None);
+            }
+            // Use the ordinary creation planner; its overlay is never
+            // retained by this caller or visible outside its lane.
+            self.add_transient_object_metadata(object.clone())?;
+        }
+        let result = self.plan_inline_with_target(ready, predecessor, creating);
+        if creating {
+            self.remove_transient_object_metadata(&object.object_id);
+        }
+        result
+    }
+
+    fn plan_inline_with_target(
+        &mut self,
+        ready: &crate::inline_preparation::ReadyInlineWrite,
+        predecessor: &DfsPreparedOperationPayload,
+        creating: bool,
     ) -> Result<Option<DfsPreparedOperationPayload>, DfsError> {
         let plan = &ready.plan;
         let object = &plan.object;
@@ -535,7 +570,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             || self.transport.delegates_local_namespace_authority()
             || self.writes.pending_writes.contains_key(&intent_id)
             || self.coordinator.intent(&intent_id).is_some()
-            || ready.target
+            || plan.target
                 != crate::intent::stable_write_target_version(owner, &object.object_id, id)
         {
             return Ok(None);
@@ -573,7 +608,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let request = DfsWriteRequest {
             file_system_id: object.file_system_id.clone(),
             object_id: object.object_id.clone(),
-            target_version: ready.target.clone(),
+            target_version: plan.target.clone(),
             requesting_node_id: owner.clone(),
         };
         let placement = self.plan_distributed_eventual_replicas(
@@ -585,12 +620,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &request,
             placement.desired_replica_nodes,
             plan.options.policy.clone(),
-            false,
-            DfsWriteCreation::Upsert,
+            creating,
+            DfsWriteCreation::from_namespace_resolution(false, creating),
             DfsWriteRepair::Background,
         )?;
         if prepared.object != *object
-            || prepared.touch_parent_on_create
+            || prepared.touch_parent_on_create != creating
             || prepared.create_predecessor_object_id.is_some()
             || !prepared.desired_replica_nodes.contains(&self.node_id)
             || !matches!(prepared.policy.min_commit_replicas, 1 | 2)
@@ -603,7 +638,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         self.validate_distributed_write_admission(
             &request,
-            Some(&object.version),
+            (!creating).then_some(&object.version),
             object,
             &prepared.desired_replica_nodes,
             &prepared.policy,
@@ -612,13 +647,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let intent = self.coordinator.plan_intent_for_publication(
             request.file_system_id,
             request.object_id,
-            Some(object.version.clone()),
+            (!creating).then(|| object.version.clone()),
             request.target_version,
             request.requesting_node_id,
             plan.shard.epoch,
             prepared.desired_replica_nodes,
             prepared.policy,
-            false,
+            creating,
             None,
             Some(intent_id),
             Some(id.clone()),
@@ -640,7 +675,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         else {
             return Ok(None);
         };
-        self.inline_successor_payload(ready, &intent, &holders)
+        self.inline_successor_payload(ready, &intent, &holders, predecessor)
             .map(Some)
     }
 

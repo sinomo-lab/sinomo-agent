@@ -211,10 +211,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return Ok(false);
         };
-        if record.expected_journal_sequence.is_some()
-            || record.transaction.objects.len() != 1
-            || record.transaction.file_version_pins.is_some()
-            || !record.transaction.extension_expectations.is_empty()
+        if !crate::inline_preparation::independent_body(record)
             || !record
                 .completed_request_completion
                 .as_ref()

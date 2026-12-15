@@ -46,12 +46,21 @@ pub(crate) struct Claim {
     window: Option<Arc<Semaphore>>,
     permit: std::sync::OnceLock<OwnedSemaphorePermit>,
     object: std::sync::OnceLock<DfsObjectId>,
+    parent: std::sync::OnceLock<ParentTurn>,
     prepare: std::sync::OnceLock<crate::DfsPreparedOperationDigest>,
     // A predecessor only advises when the content disk is likely free.
     // Its result, proof and authorization never pass to this request.
     predecessor: Option<watch::Receiver<Progress>>,
     progress: watch::Sender<Progress>,
-    ready: std::sync::OnceLock<Weak<ReadyOverwrite>>,
+    ready: std::sync::OnceLock<Weak<ReadyInlineWrite>>,
+}
+
+/// Only creates change a directory. Register the parent after resolving
+/// the actual directory row under admission, before yielding its lane.
+#[derive(Debug)]
+struct ParentTurn {
+    id: DfsObjectId,
+    prior: Vec<watch::Receiver<Progress>>,
 }
 
 /// The mutation scheduler owns this bounded set. A worker (or the RPC
@@ -171,6 +180,7 @@ impl crate::DfsMutationScheduler {
             window,
             permit: Default::default(),
             object: Default::default(),
+            parent: Default::default(),
             prepare: Default::default(),
             predecessor,
             progress: watch::channel(Progress::Planned).0,
@@ -285,8 +295,10 @@ pub(crate) enum InlineWrite {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct OverwritePlan {
+pub(crate) struct InlineWritePlan {
     pub(crate) object: DfsObjectMetadata,
+    pub(crate) target: DfsVersion,
+    pub(crate) create_parent: Option<DfsObjectMetadata>,
     pub(crate) candidates: Vec<NodeId>,
     pub(crate) options: crate::DfsWriteOptions,
     pub(crate) shard: crate::DfsMetadataShardConfig,
@@ -296,17 +308,16 @@ pub(crate) struct OverwritePlan {
 }
 
 #[derive(Debug)]
-pub(crate) struct ReadyOverwrite {
-    pub(crate) plan: OverwritePlan,
+pub(crate) struct ReadyInlineWrite {
+    pub(crate) plan: InlineWritePlan,
     pub(crate) request: DfsNamespaceRequestRecord,
-    pub(crate) target: DfsVersion,
     pub(crate) binding: PreparedBinding,
     pub(crate) authority: Weak<crate::DfsMetadataAuthorityRuntime>,
     pub(crate) generation: u64,
     served: crate::DfsServedRequestScope,
 }
 
-impl ReadyOverwrite {
+impl ReadyInlineWrite {
     pub(crate) fn accept(&self) -> bool {
         self.served.accept_grouped_prepare()
     }
@@ -323,7 +334,7 @@ impl ReadyOverwrite {
 /// Keep both the exact request and its claim alive through the physical
 /// append even if the connection drops after the writer accepts the work.
 pub(crate) struct Successor {
-    pub(crate) ready: Arc<ReadyOverwrite>,
+    pub(crate) ready: Arc<ReadyInlineWrite>,
     claim: Arc<Claim>,
 }
 
@@ -335,12 +346,12 @@ impl Successor {
 
 #[derive(Debug)]
 pub(crate) struct ContentWork {
-    plan: OverwritePlan,
+    plan: InlineWritePlan,
     request: DfsNamespaceRequestRecord,
     claim: Arc<Claim>,
     store: LocalContentStore,
     object: DfsObjectId,
-    base: DfsVersion,
+    base: Option<DfsVersion>,
     target: DfsVersion,
     bytes: bytes::Bytes,
 }
@@ -349,16 +360,33 @@ pub(crate) struct ContentWork {
 pub(crate) struct StoredContent {
     pub(crate) exchange: crate::service_replica::InlineExchange,
     claim: Arc<Claim>,
-    base: DfsVersion,
+    base: Option<DfsVersion>,
     object: DfsObjectId,
     target: DfsVersion,
-    result: crate::content_store::Result<Option<Arc<ReadyOverwrite>>>,
+    result: crate::content_store::Result<Option<Arc<ReadyInlineWrite>>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct PreparedBinding(ContentManifest);
 
 impl StoredContent {
+    /// Storage can run independently of the preceding sibling's peer
+    /// round. Its parent update must observe the preceding publication.
+    #[tracing::instrument(
+        target = "sinomo.perf",
+        level = "trace",
+        name = "dfs.write.parent_turn",
+        skip_all,
+        fields(stage = "dfs.write.parent_turn")
+    )]
+    pub(crate) async fn wait_for_parent(&self) {
+        if let Some(parent) = self.claim.parent.get() {
+            for mut prior in parent.prior.iter().cloned() {
+                while prior.changed().await.is_ok() {}
+            }
+        }
+    }
+
     pub(crate) fn matches_prepare(&self, record: &crate::DfsPreparedOperationRecord) -> bool {
         let Ok(Some(ready)) = &self.result else {
             return false;
@@ -375,7 +403,8 @@ impl StoredContent {
             || !crate::posix::owner_write::proves_completion(&record.payload, completion)
             || !record.prepared_intent.as_ref().is_some_and(|i| {
                 i.object_id == self.object
-                    && i.base_version.as_ref() == Some(&self.base)
+                    && i.base_version == self.base
+                    && i.touch_parent_on_create == self.base.is_none()
                     && i.target_version == self.target
                     && i.content_hash.as_ref() == Some(&ready.binding.manifest().content_hash)
             })
@@ -401,6 +430,29 @@ impl PreparedBinding {
 }
 
 impl Claim {
+    fn register_parent(&self, id: &DfsObjectId) {
+        let claims = self
+            ._scheduler
+            .preparations
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prior = claims
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|other| {
+                other.lane == self.lane && other.parent.get().is_some_and(|p| &p.id == id)
+            })
+            .map(|other| other.progress.subscribe())
+            .collect();
+        self.parent
+            .set(ParentTurn {
+                id: id.clone(),
+                prior,
+            })
+            .expect("one parent per create");
+    }
+
     fn earlier_conflict(&self) -> Option<watch::Receiver<Progress>> {
         let claims = self
             ._scheduler
@@ -506,7 +558,7 @@ impl ContentWork {
 
     fn finish(
         self,
-        result: crate::content_store::Result<Option<Arc<ReadyOverwrite>>>,
+        result: crate::content_store::Result<Option<Arc<ReadyInlineWrite>>>,
     ) -> Box<StoredContent> {
         Box::new(StoredContent {
             exchange: Default::default(),
@@ -538,10 +590,9 @@ impl ContentWork {
             &self.bytes,
         );
         let result = manifest.map(|manifest| {
-            let ready = Arc::new(ReadyOverwrite {
+            let ready = Arc::new(ReadyInlineWrite {
                 plan: self.plan,
                 request: self.request,
-                target: self.target.clone(),
                 binding: PreparedBinding(manifest),
                 served,
                 authority: Arc::downgrade(authority),
@@ -561,6 +612,60 @@ impl ContentWork {
             target: self.target,
             result,
         })
+    }
+}
+
+/// Restrict independent publication to complete, simple file mutations.
+/// A create writes exactly one additional row, its direct parent.
+pub(crate) fn independent_body(record: &crate::DfsPreparedOperationRecord) -> bool {
+    let Some(intent) = &record.prepared_intent else {
+        return false;
+    };
+    let Some(target) = record
+        .transaction
+        .objects
+        .iter()
+        .find(|r| r.object_id == intent.object_id)
+    else {
+        return false;
+    };
+    if record.expected_journal_sequence.is_some()
+        || record.journal_operation_id.is_some()
+        || record.transaction.file_version_pins.is_some()
+        || !record.transaction.extension_expectations.is_empty()
+        || record.transaction.content_reference_identity.is_some()
+        || !record.transaction.advisory_lock_states.is_empty()
+        || record.transaction.contribution_digest.is_some()
+        || !matches!(intent.publication, crate::DfsWritePublication::Current)
+        || intent.create_predecessor_object_id.is_some()
+        || target.kind != crate::DfsObjectKind::File
+        || target.namespace_link_count != Some(1)
+        || target.policy != sinomo_core::DfsObjectPolicy::ReplicatedEventual
+        || record.transaction.versions.len() != record.transaction.objects.len()
+        || record.metadata_effects.iter().any(|effect| {
+            !matches!(
+                effect,
+                crate::DfsPreparedMetadataEffect::ResolvePreparedOperation {
+                    status: crate::DfsPreparedOperationStatus::Superseded,
+                    ..
+                }
+            )
+        })
+    {
+        return false;
+    }
+    if intent.touch_parent_on_create {
+        intent.base_version.is_none()
+            && record.transaction.objects.len() == 2
+            && record.transaction.objects.iter().any(|r| {
+                r.kind == crate::DfsObjectKind::Directory
+                    && target
+                        .path
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, _)| parent == r.path.trim_end_matches('/'))
+            })
+    } else {
+        intent.base_version.is_some() && record.transaction.objects.len() == 1
     }
 }
 
@@ -608,7 +713,7 @@ impl InlineWrite {
         requester: &NodeId,
         id: &str,
         path: &str,
-    ) -> Option<&OverwritePlan> {
+    ) -> Option<&InlineWritePlan> {
         let Self::Stored(stored) = self else {
             return None;
         };
@@ -657,15 +762,40 @@ impl InlineWrite {
         }
     }
 
+    pub(crate) fn allows_create(&self) -> bool {
+        match self {
+            Self::Candidate(c) => c.window.is_some(),
+            Self::Stored(s) => s.base.is_none(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn base_changed(
         &self,
         requester: &NodeId,
         id: &str,
         path: &str,
         current: Option<&DfsObjectMetadata>,
+        parent: Option<&DfsObjectMetadata>,
     ) -> bool {
-        matches!(self, Self::Stored(s) if s.claim.matches(requester, id, path)
-            && current.is_none_or(|row| row.object_id != s.object || row.version != s.base))
+        let Self::Stored(s) = self else { return false };
+        if !s.claim.matches(requester, id, path) {
+            return false;
+        }
+        match &s.base {
+            Some(base) => {
+                current.is_none_or(|row| row.object_id != s.object || &row.version != base)
+            }
+            None => {
+                current.is_some()
+                    || parent.is_none_or(|row| {
+                        s.claim
+                            .parent
+                            .get()
+                            .is_none_or(|bound| row.object_id != bound.id)
+                    })
+            }
+        }
     }
 
     pub(crate) fn is_yielded(&self) -> bool {
@@ -693,7 +823,7 @@ impl InlineWrite {
         object: &DfsObjectMetadata,
         target: &DfsVersion,
         bytes: &[u8],
-        plan: impl FnOnce() -> OverwritePlan,
+        plan: impl FnOnce() -> InlineWritePlan,
     ) -> crate::content_store::Result<Option<ContentManifest>> {
         let DfsNamespaceOperation::WriteFile {
             path,
@@ -720,19 +850,26 @@ impl InlineWrite {
         match std::mem::take(self) {
             Self::Candidate(claim) => {
                 let _ = claim.object.set(object.object_id.clone());
+                let plan = plan();
+                let base = if let Some(parent) = &plan.create_parent {
+                    claim.register_parent(&parent.object_id);
+                    None
+                } else {
+                    Some(object.version.clone())
+                };
                 *self = Self::Store(Box::new(ContentWork {
-                    plan: plan(),
+                    plan,
                     request: request.clone(),
                     claim,
                     store: store.clone(),
                     object: object.object_id.clone(),
-                    base: object.version.clone(),
+                    base,
                     target: target.clone(),
                     bytes: body.clone(),
                 }));
             }
             Self::Stored(s)
-                if s.base == object.version
+                if s.base.as_ref().is_none_or(|v| v == &object.version)
                     && s.object == object.object_id
                     && s.target == *target =>
             {

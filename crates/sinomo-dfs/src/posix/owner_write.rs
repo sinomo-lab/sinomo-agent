@@ -2,7 +2,7 @@
 //! write. The namespace receipt remains usable after rename, deletion, or a
 //! subsequent write. It contains the content digest rather than a second blob.
 use super::*;
-use crate::inline_preparation::OverwritePlan;
+use crate::inline_preparation::InlineWritePlan;
 use crate::{
     DaemonDfsBrowserWriteReceipt, DfsNamespaceObjectPrecondition, DfsNamespaceRequestCompletion,
     DfsNamespaceRequestRecord, DfsNamespaceResult, DfsPosixCoordinationResult,
@@ -307,14 +307,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// A different writer may offer this plan for a grouped prepare. Its
     /// namespace observations must neither justify the plan nor acquire the
     /// offered path as a predicate of the writer's own commit.
-    pub(crate) fn validated_inline_overwrite_plan(&mut self, plan: &OverwritePlan) -> bool {
+    pub(crate) fn validated_inline_write_plan(&mut self, plan: &InlineWritePlan) -> bool {
         let _planning = self.namespace_execution.begin_independent_planning();
         let context = self.namespace_execution.replace_context(None);
         self.clear_metadata_lookup_cache();
         let valid = self.with_metadata_lookup_cache_mut(|service| {
             let fs = &plan.object.file_system_id;
             let path = &plan.object.path;
-            service.inline_overwrite_matches(plan).unwrap_or(false)
+            service.inline_plan_matches(plan).unwrap_or(false)
                 && service
                     .ensure_path_not_in_cross_shard_flight(fs, path)
                     .is_ok()
@@ -331,11 +331,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         valid
     }
 
-    /// Recheck the precise inputs of the plain overwrite. Other commits on
+    /// Recheck the precise inputs of the inline write. Other commits on
     /// this shard need not invalidate the selection. A changed path, base or
     /// configuration returns to ordinary planning, including its conflict
     /// checks. The caller still has to admit the ID and verify the binding.
-    fn inline_overwrite_matches(&mut self, plan: &OverwritePlan) -> Result<bool> {
+    fn inline_plan_matches(&mut self, plan: &InlineWritePlan) -> Result<bool> {
         let object = &plan.object;
         let fs = &object.file_system_id;
         let path = object.path.as_str();
@@ -348,8 +348,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .contains(&object.object_id)
             || object.kind != DfsObjectKind::File
             || object.policy != DfsObjectPolicy::ReplicatedEventual
-            || object.content_hash.is_none()
-            || object.namespace_link_count.unwrap_or(1) != 1
+            || (object.content_hash.is_none() != plan.create_parent.is_some())
+            || object.namespace_link_count != Some(1)
             || !plan.candidates.contains(&self.node_id)
         {
             return Ok(false);
@@ -404,14 +404,27 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 return Ok(false);
             }
         }
-        let Some(mut current) =
-            self.lookup_metadata_path_with_known_live_ancestors(fs, path, true)?
-        else {
+        let current = self.lookup_metadata_path_with_known_live_ancestors(fs, path, true)?;
+        let mut current = if let Some(parent) = &plan.create_parent {
+            if current.is_some()
+                || self
+                    .lookup_metadata_path_with_known_live_ancestors(fs, &parent.path, true)?
+                    .as_ref()
+                    != Some(parent)
+                || self
+                    .ensure_new_entry_not_in_cross_shard_flight(fs, path)
+                    .is_err()
+            {
+                return Ok(false);
+            }
+            object.clone()
+        } else if let Some(current) = current
+            && current == *object
+        {
+            current
+        } else {
             return Ok(false);
         };
-        if current != *object {
-            return Ok(false);
-        }
         self.apply_managed_policy_to_new_object(
             &mut current,
             plan.options.replica_candidates.len(),
@@ -439,12 +452,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 return Ok(true);
             }
         }
+        let creating = plan.create_parent.is_some();
         Ok(self.posix_replica_candidates_for_write_creation(
             object,
             &plan.options,
             false,
-            DfsWriteCreation::Upsert,
-            None,
+            DfsWriteCreation::from_namespace_resolution(false, creating),
+            creating.then_some(&plan.target),
         )? == plan.candidates)
     }
 
@@ -511,8 +525,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 })
                 .cloned();
             let (directory, configuration, options, verified) = if let Some(plan) = retained
-                && service.inline_overwrite_matches(&plan).unwrap_or(false)
+                && service.inline_plan_matches(&plan).unwrap_or(false)
             {
+                let creating = plan.create_parent.is_some();
+                if creating {
+                    service.add_transient_object_metadata(plan.object.clone())?;
+                }
                 let target = PosixWriteTarget {
                     path: path.into(),
                     target_version: stable_write_target_version(
@@ -522,10 +540,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     ),
                     object: plan.object,
                     candidates: plan.candidates,
-                    creation: DfsWriteCreation::Upsert,
-                    transient_create: false,
+                    creation: DfsWriteCreation::from_namespace_resolution(false, creating),
+                    transient_create: creating,
                 };
-                (None, plan.configuration, plan.options, Some(target))
+                (
+                    plan.create_parent,
+                    plan.configuration,
+                    plan.options,
+                    Some(target),
+                )
             } else {
                 if service.resolve_posix_path_distributed(path, true)? != path {
                     return Ok(DfsPosixCoordinationResult::FileWriteNeedsPathResolution);

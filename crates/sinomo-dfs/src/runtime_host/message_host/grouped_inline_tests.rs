@@ -1,6 +1,6 @@
 use super::*;
+use crate::DfsPreparedOperationStatus;
 use crate::inline_preparation::{AFTER_GROUP_SYNC, AFTER_INLINE_FANOUT};
-use crate::{DfsMetadataBackend as _, DfsPreparedOperationStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 

@@ -3810,6 +3810,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 id,
                 &path,
                 current_object.as_ref(),
+                opened_parent,
             )
         {
             return Err(DfsPosixError::Conflict {
@@ -4084,11 +4085,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let owner_copy = requester.is_some() && candidates.contains(&self.node_id);
             let binding = if let Some(owner) = owner.as_ref()
                 && owner_copy
-                && !transient_create
                 && object.kind == DfsObjectKind::File
                 && object.policy == DfsObjectPolicy::ReplicatedEventual
-                && object.content_hash.is_some()
-                && object.namespace_link_count.unwrap_or(1) == 1
+                && matches!(options.policy.min_commit_replicas, 1 | 2)
+                && ((!transient_create && object.content_hash.is_some())
+                    || (transient_create
+                        && touch_parent_on_create
+                        && opened_parent.is_some()
+                        && self.namespace_execution.inline_write.allows_create()
+                        && !self
+                            .transient_metadata_predecessor_object_ids
+                            .contains_key(&object.object_id)))
+                && object.namespace_link_count == Some(1)
                 && expected_existing.is_none()
             {
                 self.namespace_execution.prepare_inline_content(
@@ -4096,7 +4104,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     &object,
                     &target_version,
                     bytes,
-                    || crate::inline_preparation::OverwritePlan {
+                    || crate::inline_preparation::InlineWritePlan {
+                        target: target_version.clone(),
+                        create_parent: opened_parent.filter(|_| transient_create).cloned(),
                         object: object.clone(),
                         options: options.clone(),
                         candidates: candidates.clone(),
@@ -4114,6 +4124,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Ok(None)
             };
             if self.namespace_execution.inline_write.is_yielded() {
+                if transient_create {
+                    // The caller owns the immutable plan. No other user of
+                    // the resident lane may see this provisional dentry.
+                    self.remove_transient_object_metadata(&object.object_id);
+                }
                 // The host takes the storage work after restoring the planning
                 // context. No receipt or intent exists yet.
                 return Err(DfsError::Distributed {
@@ -4141,8 +4156,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let manifest = match manifest {
             Ok(manifest) => manifest,
             Err(crate::content_store::ContentStoreError::VersionHashConflict { .. })
-                if requester.is_some() && !transient_create && operation_id.is_some() =>
+                if requester.is_some() && operation_id.is_some() =>
             {
+                if transient_create {
+                    self.remove_transient_object_metadata(&object.object_id);
+                }
                 self.namespace_execution.inline_write =
                     crate::inline_preparation::InlineWrite::BindingConflict;
                 return Err(DfsPosixError::Conflict {

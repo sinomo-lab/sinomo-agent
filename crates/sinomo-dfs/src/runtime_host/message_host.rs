@@ -6783,6 +6783,8 @@ async fn handle_served_daemon_dfs_message(
                 })??;
                 command = original;
                 metadata_authority_preflight = preflight;
+                drop(_execution);
+                content.wait_for_parent().await;
                 stored_content = Some(InlineWrite::Stored(content));
                 continue;
             }
@@ -7391,6 +7393,8 @@ fn handle_daemon_dfs_message_on_runtime_with_native_return(
     Ok(message_response)
 }
 
+#[cfg(test)]
+mod concurrent_create_tests;
 #[cfg(test)]
 mod genesis_cache_lookup_tests;
 #[cfg(test)]

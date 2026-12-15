@@ -383,7 +383,7 @@ impl DfsNamespaceExecution {
         object: &DfsObjectMetadata,
         target: &DfsVersion,
         bytes: &[u8],
-        plan: impl FnOnce() -> crate::inline_preparation::OverwritePlan,
+        plan: impl FnOnce() -> crate::inline_preparation::InlineWritePlan,
     ) -> crate::content_store::Result<Option<crate::content_store::ContentManifest>> {
         let Some(request) = self.request.as_ref() else {
             return Ok(None);

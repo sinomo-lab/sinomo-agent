@@ -2016,6 +2016,23 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         };
         let ready = &owner.ready;
         let next = &ready.plan;
+        if next.create_parent.as_ref().is_some_and(|parent| {
+            current
+                .transaction
+                .objects
+                .iter()
+                .any(|o| o.object_id == parent.object_id)
+        }) && self
+            .metadata_backend
+            .as_ref()
+            .expect("admitted writer")
+            .prepared_operation_digest(&current.operation_id)?
+            .is_none()
+        {
+            // This parent is still reserved by the first create. It can
+            // hand off only in a commit-plus-prepare writer session.
+            return Ok(None);
+        }
         let Some(provider) = self.publication_provider.current() else {
             return Ok(None);
         };
@@ -2029,7 +2046,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 .is_none()
             || self.source_adoption.offer().is_some()
             || self.source_adoption.witness().is_some()
-            || !self.validated_inline_overwrite_plan(next)
+            || !self.validated_inline_write_plan(next)
         {
             return Ok(None);
         }
@@ -2042,7 +2059,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         if !fs.retention_policies.is_empty() {
             return Ok(None);
         }
-        let Some(mut payload) = self.plan_inline_successor(ready)? else {
+        let Some(mut payload) = self.plan_inline_successor(ready, current)? else {
             return Ok(None);
         };
         let (stored, existing) = self
@@ -2227,16 +2244,13 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 .ok_or_else(|| crate::DfsError::Metadata {
                     message: "publication prepare frame is unavailable".into(),
                 })?;
-            // Only yield the caller's own plain overwrite. Recovery of a
+            // Only yield the caller's own inline write. Recovery of a
             // different intent reached during this request cannot take its
             // continuation, even if both use this shard and write set.
             if let crate::inline_preparation::InlineWrite::Exchanging(stored) =
                 &self.namespace_execution.inline_write
                 && (!stored.matches_prepare(&record)
-                    || payload.expected_journal_sequence.is_some()
-                    || payload.transaction.objects.len() != 1
-                    || payload.transaction.file_version_pins.is_some()
-                    || !payload.transaction.extension_expectations.is_empty()
+                    || !crate::inline_preparation::independent_body(&record)
                     || self.source_adoption.offer().is_some()
                     || self.source_adoption.witness().is_some())
             {
