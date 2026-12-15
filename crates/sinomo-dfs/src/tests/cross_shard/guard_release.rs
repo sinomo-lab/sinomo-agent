@@ -942,10 +942,8 @@ fn request_read_refusal(name: &str, lose_notice: bool) {
             && !crate::read_handoff::due_owners(&r_root).contains(&step)
             && parked_owners(&r_root).get(&step) == Some(&true)
     });
-    assert!(
-        calls_to(&cluster, &r, &s).0 <= 2,
-        "the request's read and the job's"
-    );
+    let reads_before_resume = calls_to(&cluster, &r, &s).0;
+    assert!(reads_before_resume <= 2, "the request's read and the job's");
     // The request becomes due while its step is parked, as a released step
     // claim or a served call's end makes it. It runs: its read is refused
     // again and parks the step again. A due request left to the step's
@@ -960,7 +958,10 @@ fn request_read_refusal(name: &str, lose_notice: bool) {
     let deadline = Instant::now() + EVENT_BOUND;
     loop {
         let (started, decoded) = calls_to(&cluster, &r, &s);
-        if !crate::read_handoff::due_owners(&r_root).contains(&request)
+        // The request clears its due flag before handing off its next read.
+        // Until that read starts, the previous refusal can still look parked.
+        if started > reads_before_resume
+            && !crate::read_handoff::due_owners(&r_root).contains(&request)
             && !crate::read_handoff::waiting(&r_root, &request)
             && started == decoded
             && parked_owners(&r_root).get(&step) == Some(&true)
