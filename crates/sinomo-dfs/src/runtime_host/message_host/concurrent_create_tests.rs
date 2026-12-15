@@ -153,10 +153,14 @@ fn creates(name: &str, siblings: bool) {
         .expect("first create reached the actual receiver");
     let (stored, ready) = mpsc::channel();
     let (paired, pair) = mpsc::channel();
+    let (parked, waiting_for_parent) = mpsc::channel();
     let hook = install_daemon_dfs_pre_dispatch_test_hook(
         data,
         Arc::new(move |point, message, _| {
             match (message.map(|m| m.request_id.as_str()), point) {
+                (Some("mkdir"), DaemonDfsPreDispatchTestPoint::InlineWriteClaimPending) => {
+                    let _ = parked.send(());
+                }
                 (Some("birth-b"), DaemonDfsPreDispatchTestPoint::AfterInlineContentPersistence) => {
                     let _ = stored.send(());
                 }
@@ -181,10 +185,36 @@ fn creates(name: &str, siblings: bool) {
             Ok(())
         }),
     );
+    // An ordinary mutation of a different name still updates A's
+    // resolved parent. It must wait without attempting to finish A on
+    // the shard, including while B stores its own independent binding.
+    let mut mkdir = messages[0].clone();
+    mkdir.request_id = "mkdir".into();
+    mkdir.routed_message.frame_id = 50;
+    mkdir.routed_message.message_id = 50;
+    let DfsNetworkMessage::NamespaceRequest(ns) = &mut mkdir.routed_message.message else {
+        unreachable!()
+    };
+    ns.request_id = "mkdir".into();
+    ns.operation = DfsNamespaceOperation::Mkdir {
+        path: format!("{}/barrier", dirs[0]),
+    };
+    let other = runtime.spawn(native.rpc_result_future(
+        caller,
+        primary,
+        sinomo_core::network::ObjectRpcCall::value(crate::dfs_message_rpc_request(&mkdir).unwrap()),
+        remaining(),
+    ));
+    waiting_for_parent
+        .recv_timeout(remaining())
+        .expect("mkdir waits on the same parent");
     let b = runtime.spawn(rpc(1, false));
     ready
         .recv_timeout(remaining())
         .expect("second create stored its own bytes");
+    assert!(!other.is_finished());
+    other.abort();
+    assert!(matches!(runtime.block_on(other), Err(error) if error.is_cancelled()));
     let (a, b) = if siblings {
         let store = native.node_metadata(primary).unwrap();
         assert!(store.get_object(&objects[0]).unwrap().is_none());

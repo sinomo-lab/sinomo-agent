@@ -180,7 +180,7 @@ impl crate::DfsMutationScheduler {
         let mut blocked = false;
         for prior in claims.iter().filter_map(Weak::upgrade) {
             let same_request = &prior.requester == requester && &prior.id == id;
-            if same_request || prior.conflicts_with(message) {
+            if same_request || prior.conflicts_with(message, concurrent) {
                 if !concurrent {
                     return Err(InlineWait::Conflict(prior.progress.subscribe()));
                 }
@@ -569,7 +569,19 @@ impl Claim {
         None
     }
 
-    fn conflicts_with(&self, command: &DfsMessageCommand) -> bool {
+    /// A create reserves the resolved directory as well as its name.
+    /// An independent candidate can still stage its binding and join the
+    /// parent queue. Ordinary entry mutations have no such handoff.
+    fn changes_claimed_parent(&self, path: &str) -> bool {
+        self.parent.get().is_some()
+            && self.path.rsplit_once('/').is_some_and(|(parent, _)| {
+                path.trim_end_matches('/')
+                    .rsplit_once('/')
+                    .is_some_and(|(other, _)| other == parent)
+            })
+    }
+
+    fn conflicts_with(&self, command: &DfsMessageCommand, concurrent: bool) -> bool {
         use DfsNamespaceOperation as Op;
         use DfsNetworkMessage as Message;
         match &command.routed_message.message {
@@ -577,6 +589,9 @@ impl Claim {
                 match &ns.operation {
                     Op::WriteFile { path, expected, .. } => {
                         path == &self.path
+                            || (!concurrent
+                                && expected.is_none()
+                                && self.changes_claimed_parent(path))
                             || expected
                                 .as_ref()
                                 .is_some_and(|e| Some(&e.object_id) == self.object.get())
@@ -603,6 +618,27 @@ impl Claim {
                     op => op.involved_paths().into_iter().any(|path| {
                         let path = path.trim_end_matches('/');
                         self.path == path
+                            || (matches!(
+                                op,
+                                Op::Mkdir { .. }
+                                    | Op::MkdirWithAttrs { .. }
+                                    | Op::MkdirAtNoLinks { .. }
+                                    | Op::MkdirAtNoLinksWithAttrs(_)
+                                    | Op::MkdirAll { .. }
+                                    | Op::Rmdir { .. }
+                                    | Op::ConditionalRmdir { .. }
+                                    | Op::Unlink { .. }
+                                    | Op::ConditionalUnlink { .. }
+                                    | Op::Rename { .. }
+                                    | Op::ConditionalRename { .. }
+                                    | Op::RenameSingleNamespaceAtomic { .. }
+                                    | Op::RenameDirectoryBounded { .. }
+                                    | Op::AdoptHardlinkAlias { .. }
+                                    | Op::AdoptObjectAtPath { .. }
+                                    | Op::BeginContentCopy { .. }
+                            ) && self.changes_claimed_parent(path))
+                            || (matches!(op, Op::Hardlink {link_path, ..} if path == link_path)
+                                && self.changes_claimed_parent(path))
                             || self
                                 .path
                                 .strip_prefix(path)
