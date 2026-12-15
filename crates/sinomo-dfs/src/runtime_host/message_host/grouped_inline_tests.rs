@@ -80,6 +80,11 @@ fn concurrent_inline_direct_silence_allows_an_exact_routed_answer() {
 }
 
 #[test]
+fn concurrent_inline_same_epoch_recovery_of_a_departed_caller_does_not_block_b() {
+    grouped_overwrites("inline-orphan", Interrupt::Recovery);
+}
+
+#[test]
 fn concurrent_inline_budget_exhaustion_preserves_the_durable_prepare() {
     grouped_overwrites("inline-expiry", Interrupt::Budget);
 }
@@ -127,6 +132,7 @@ enum Interrupt {
     Conflicts,
     Hedge,
     Budget,
+    Recovery,
     ReadyPair,
     Replies,
     Optional,
@@ -501,6 +507,43 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("outside holder received A");
         }
+        if interrupt == Interrupt::Recovery {
+            a.abort();
+            assert!(matches!(runtime.block_on(a), Err(error) if error.is_cancelled()));
+            // Distinguish the post-departure recovery request from the
+            // original fanout and any direct or routed hedges.
+            native.clear_faults();
+            let (gate, resumed, _) = hold_reply(&base_a.object_id, "write-a");
+            crate::runtime_host::request_daemon_dfs_maintenance_reconciliation(
+                &crate::runtime_host::DfsRuntimePaths::new(data),
+            )
+            .unwrap();
+            resumed
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("same-epoch recovery reached the member");
+            let b = receipt(runtime.block_on(rpc(&second)), "write-b");
+            assert_eq!(
+                client.posix_read_file_distributed(B).unwrap(),
+                vec![2; 4096]
+            );
+            assert_eq!(pending(&op_a), seq);
+            gate_a.add_permits(32);
+            gate.add_permits(32);
+            let a = receipt(runtime.block_on(rpc(&replay_a)), "write-a");
+            assert_eq!(a.object_id, base_a.object_id);
+            assert_eq!(receipt(runtime.block_on(rpc(&replay_b)), "write-b"), b);
+            let resolved = native
+                .node_metadata(primary)
+                .unwrap()
+                .prepared_operation_record(&op_a)
+                .unwrap()
+                .unwrap();
+            assert_eq!(resolved.digest.prepare_sequence, seq);
+            assert_eq!(resolved.status, DfsPreparedOperationStatus::Committed);
+            drop((client, scheduler));
+            native.close().unwrap();
+            return;
+        }
         if interrupt == Interrupt::ReadyPair {
             // B is still outside the lane after its binding sync. Only
             // A's prepare flush could have occupied the adjacent slot.
@@ -599,7 +642,24 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
                 call.abort();
                 assert!(matches!(runtime.block_on(call),Err(e) if e.is_cancelled()));
             }
-            for message in [&same, &changed, &replay_a] {
+            let mut conditional = same.clone();
+            let crate::DfsNetworkMessage::NamespaceRequest(ns) =
+                &mut conditional.routed_message.message
+            else {
+                unreachable!()
+            };
+            ns.request_id = "conditional".into();
+            conditional.request_id = ns.request_id.clone();
+            conditional.routed_message.frame_id = 40;
+            conditional.routed_message.message_id = 40;
+            let Op::WriteFile { expected, .. } = &mut ns.operation else {
+                unreachable!()
+            };
+            *expected = Some(crate::DfsNamespaceObjectPrecondition {
+                object_id: crate::DfsObjectId::new(&base_a.object_id).unwrap(),
+                version: crate::DfsVersion::new(&base_a.version).unwrap(),
+            });
+            for message in [&same, &changed, &conditional, &replay_a] {
                 let call = runtime.spawn(rpc(message));
                 assert_eq!(
                     observed
@@ -806,18 +866,20 @@ fn grouped_overwrites(name: &str, interrupt: Interrupt) {
         if !duplicates.is_empty() {
             let identical = runtime.block_on(duplicates.pop().unwrap()).unwrap();
             assert_eq!(receipt(identical, "write-a"), answer_a);
-            let altered = runtime
-                .block_on(duplicates.pop().unwrap())
-                .unwrap()
-                .unwrap();
-            let rejected: crate::DfsMessageResponse = runtime
-                .block_on(altered.into_materialized_value_response(64 * 1024))
-                .unwrap()
-                .decode_body()
-                .unwrap();
-            assert!(rejected.outbound_messages.iter().any(|m| matches!(&m.message,
-                crate::DfsNetworkMessage::NamespaceResponse(answer) if matches!(answer.result,
-                    crate::DfsNamespaceResult::Rejected { posix_error: Some(crate::DfsNamespacePosixError::Conflict {..}), .. }))));
+            // Both the changed body and the conditional write against
+            // the original base must be rejected, for their own reasons.
+            assert_eq!(duplicates.len(), 2);
+            for call in duplicates {
+                let answer = runtime.block_on(call).unwrap().unwrap();
+                let rejected: crate::DfsMessageResponse = runtime
+                    .block_on(answer.into_materialized_value_response(64 * 1024))
+                    .unwrap()
+                    .decode_body()
+                    .unwrap();
+                assert!(rejected.outbound_messages.iter().any(|m| matches!(&m.message,
+                    crate::DfsNetworkMessage::NamespaceResponse(answer) if matches!(answer.result,
+                        crate::DfsNamespaceResult::Rejected { posix_error: Some(crate::DfsNamespacePosixError::Conflict {..}), .. }))), "{rejected:?}");
+            }
         }
         assert_eq!(answer_a.object_id, base_a.object_id);
         assert_eq!(answer_b.object_id, base_b.object_id);

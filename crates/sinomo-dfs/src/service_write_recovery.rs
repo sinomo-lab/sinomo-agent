@@ -84,7 +84,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         match record.status {
             DfsPreparedOperationStatus::Prepared if !reject_if_unpublished => {
-                if !maintenance || !self.recover_browser_write_step(&record)? {
+                if !maintenance
+                    || matches!(
+                        self.recover_browser_write_step(&record)?,
+                        crate::service_prepare_recovery::BrowserWriteRecovery::Ordinary
+                    )
+                {
                     self.recover_one_prepared_operation(record.clone())?;
                 }
                 self.metadata_backend
