@@ -403,6 +403,12 @@ pub(crate) struct Successor {
     claim: Arc<Claim>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum InlineAppend {
+    Prepare,
+    Commit,
+}
+
 impl Successor {
     pub(crate) fn reserved(&self, digest: &crate::DfsPreparedOperationDigest) {
         self.claim.prepare.get_or_init(|| digest.clone());
@@ -553,6 +559,46 @@ pub(crate) fn changes_parent_entry(op: &DfsNamespaceOperation, path: &str) -> bo
 }
 
 impl Claim {
+    // Sample readiness at the actual decision. Inferring it from overlapping
+    // RPCs misses deferred turns, cancelled callers and earlier prepares.
+    fn ready_successor(&self) -> Result<Successor, &'static str> {
+        let signal = self.progress.subscribe();
+        let claims = self
+            ._scheduler
+            .preparations
+            .claims
+            .try_lock()
+            .map_err(|_| "registry_busy")?;
+        let claim = claims
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|next| {
+                next.lane == self.lane
+                    && next
+                        .predecessor
+                        .as_ref()
+                        .is_some_and(|prior| prior.same_channel(&signal))
+            })
+            .ok_or("no_successor")?;
+        if claim.prepare.get().is_some() {
+            return Err("prepared");
+        }
+        let Some(ready) = claim.ready.get() else {
+            return Err(if claim.window.is_some() && claim.permit.get().is_none() {
+                "queued"
+            } else if matches!(*claim.progress.borrow(), Progress::Storing) {
+                "storing"
+            } else {
+                "planning"
+            });
+        };
+        let ready = ready.upgrade().ok_or("released")?;
+        if !ready.active() {
+            return Err("inactive");
+        }
+        Ok(Successor { ready, claim })
+    }
+
     fn register_parent(&self, id: &DfsObjectId) {
         let claims = self
             ._scheduler
@@ -846,6 +892,7 @@ impl InlineWrite {
     pub(crate) fn ready_successor(
         &self,
         payload: &crate::DfsPreparedOperationPayload,
+        append: InlineAppend,
     ) -> Option<Successor> {
         let current = match self {
             Self::Publishing(current) => current,
@@ -857,18 +904,11 @@ impl InlineWrite {
         {
             return None;
         }
-        let signal = current.progress.subscribe();
-        let claims = current._scheduler.preparations.claims.try_lock().ok()?;
-        let claim = claims.iter().filter_map(Weak::upgrade).find(|next| {
-            next.lane == current.lane
-                && next.prepare.get().is_none()
-                && next
-                    .predecessor
-                    .as_ref()
-                    .is_some_and(|prior| prior.same_channel(&signal))
-        })?;
-        let ready = claim.ready.get()?.upgrade()?;
-        ready.active().then_some(Successor { ready, claim })
+        let candidate = current.ready_successor();
+        tracing::trace!(target: "sinomo.perf", inline_append = ?append,
+            successor_state = candidate.as_ref().err().copied().unwrap_or("ready"),
+            "inline successor selection");
+        candidate.ok()
     }
 
     pub(crate) fn stored_plan(

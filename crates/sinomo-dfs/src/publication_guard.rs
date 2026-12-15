@@ -1,4 +1,5 @@
 //! Owned capabilities for one prepared metadata publication.
+use crate::inline_preparation::InlineAppend;
 use crate::metadata_error::{MetadataBackendError, Result};
 use crate::metadata_lock::MetadataWriteLock;
 use crate::runtime_admission::DfsMutationAdmission;
@@ -1437,10 +1438,11 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             && payload.completed_request_completion.is_some()
             && payload.terminal_intent.is_some()
         {
-            self.inline_successor_for_append(&payload).unwrap_or_else(|error| {
-                tracing::debug!(target: "sinomo.dfs.metadata", %error, "preparing successor separately");
-                None
-            })
+            self.inline_successor_for_append(&payload, InlineAppend::Prepare)
+                .unwrap_or_else(|error| {
+                    tracing::debug!(target: "sinomo.dfs.metadata", %error, "preparing successor separately");
+                    None
+                })
         } else {
             None
         };
@@ -1730,11 +1732,12 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
     fn inline_successor_for_append(
         &mut self,
         current: &crate::DfsPreparedOperationPayload,
+        append: InlineAppend,
     ) -> std::result::Result<Option<Box<InlineSuccessor>>, crate::DfsError> {
         let Some(owner) = self
             .namespace_execution
             .inline_write
-            .ready_successor(current)
+            .ready_successor(current, append)
         else {
             return Ok(None);
         };
@@ -2023,7 +2026,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             && payload.terminal_intent.is_some()
             && authorization.is_some()
         {
-            match self.inline_successor_for_append(&payload) {
+            match self.inline_successor_for_append(&payload, InlineAppend::Commit) {
                 Ok(next) => next,
                 Err(error) => {
                     tracing::debug!(target: "sinomo.dfs.metadata", %error, "inline successor requires ordinary admission");

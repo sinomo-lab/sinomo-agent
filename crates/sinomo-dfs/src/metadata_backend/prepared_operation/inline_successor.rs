@@ -17,6 +17,14 @@ impl LocalSobjMetadataBackend {
         let Some(slot) = self.next_sequence.checked_add(1) else {
             return false;
         };
+        tracing::trace!(target: "sinomo.perf", inline_append = "Writer",
+            successor_state = if current.digest.prepare_sequence == self.next_sequence {
+                "new_prepare"
+            } else if current.digest.prepare_sequence == self.materialized_through_sequence {
+                "tail_prepare"
+            } else {
+                "non_tail_prepare"
+            }, "inline successor writer check");
         if slot == u64::MAX
             || journal_segment_id(self.next_sequence) != journal_segment_id(slot)
             || self.materialized_through_sequence.checked_add(1) != Some(self.next_sequence)

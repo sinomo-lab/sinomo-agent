@@ -261,6 +261,7 @@ def trace_events(capture, report):
     capture_id = read(capture / "manifest.json")["capture_id"]
     peaks = collections.defaultdict(dict)
     phases = collections.defaultdict(list)
+    successors = collections.Counter()
     seen = set()
     for node in {s["node"] for s in report["spans"]}:
         for path in (capture / node).glob("traces-*.json"):
@@ -279,9 +280,17 @@ def trace_events(capture, report):
                         current = peaks[node, process]
                         current[k] = max(current.get(k, 0), int(fields[k]))
                 event = PHASE.fullmatch(fields.get("detail", ""))
-                if event and (node, process, record["sequence"]) not in seen:
-                    seen.add((node, process, record["sequence"]))
+                append, state = fields.get("inline_append"), fields.get("successor_state")
+                if not event and not (append and state):
+                    continue
+                key = node, process, record["sequence"]
+                if key in seen:
+                    continue
+                seen.add(key)
+                if event:
                     phases[node, process, event[1], event[2]].append(int(event[3]))
+                if append and state:
+                    successors[node, process, append, state] += 1
     rows = []
     for (node, process, operation, phase), values in sorted(phases.items()):
         summary = tables.latency_summary(values)
@@ -326,6 +335,30 @@ def trace_events(capture, report):
     )
     if not rows:
         lines.append("No matching phase events were observed.")
+    decisions = [
+        {"node": node, "process": process, "point": point, "state": state, "count": count}
+        for (node, process, point, state), count in sorted(successors.items())
+    ]
+    save(capture / "successors.json", decisions)
+    lines += ["", "## Inline journal grouping", ""]
+    if decisions:
+        lines += [
+            (
+                "Prepare and Commit sample the next claim before revalidation. Writer reports the first "
+                "operation’s prepare position for offers reaching the journal. Only the journal append "
+                "spans in [the workload tables](WORKLOAD.md) show actual paired appends."
+            ),
+            "",
+        ]
+        lines += tables.table(
+            ["Node", "Role / PID / start", "Decision", "State", "Events"],
+            [
+                [r["node"], " / ".join(map(str, r["process"][1:])), r["point"], r["state"], r["count"]]
+                for r in decisions
+            ],
+        )
+    else:
+        lines.append("No inline successor decisions were observed.")
     (capture / "PHASES.md").write_text("\n".join(lines) + "\n")
     return peaks
 

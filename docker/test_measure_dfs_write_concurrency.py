@@ -260,7 +260,12 @@ class Trace(unittest.TestCase):
             def record(capture, span, active):
                 return {
                     "capture_id": capture,
-                    "fields": {"active_writes": active},
+                    "sequence": active,
+                    "fields": {
+                        "active_writes": active,
+                        "inline_append": "Commit",
+                        "successor_state": "queued",
+                    },
                     "spans": [{"span_id": span}],
                 }
 
@@ -273,6 +278,7 @@ class Trace(unittest.TestCase):
                         "started_at": start,
                     },
                     "records": [
+                        record("selected", 2, start // 10),
                         record("selected", 2, start // 10),
                         record("old", 2, 14),
                         record("selected", 18, 9),
@@ -324,6 +330,18 @@ class Trace(unittest.TestCase):
             stats = driver["trace_stats"](root, report, {"A": 1}, {"A": 1})
             self.assertTrue(stats["complete"])
             self.assertEqual(stats["nodes"][0]["active_writes"], 1)
+            self.assertEqual(
+                driver["read"](root / "successors.json"),
+                [
+                    {
+                        "node": "A",
+                        "process": ["A", "agent", 4, 10],
+                        "point": "Commit",
+                        "state": "queued",
+                        "count": 1,
+                    }
+                ],
+            )
             self.assertEqual(stats["nodes"][0]["peak_exchange"], 2)
             self.assertEqual(stats["nodes"][0]["earliest_rpc_after_release_us"], 6 / 1000)
             for key in ("peak_workers", "peak_permit", "peak_lane", "peak_checkout"):
