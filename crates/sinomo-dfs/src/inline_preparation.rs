@@ -120,15 +120,7 @@ impl Preparations {
 
 impl crate::DfsMutationScheduler {
     pub(crate) fn concurrent_inline_enabled(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.concurrent_inline
-                .load(std::sync::atomic::Ordering::Acquire)
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
+        self.concurrent_inline.load(Ordering::Acquire)
     }
 
     /// Register under the scheduler's existing admission. The physical
@@ -1076,7 +1068,7 @@ mod tests {
         ));
         scheduler
             .concurrent_inline
-            .store(concurrent, std::sync::atomic::Ordering::Release);
+            .store(concurrent, Ordering::Release);
         if concurrent {
             let a = begin("a", "/a").unwrap();
             let b = begin("b", "/b").unwrap();
