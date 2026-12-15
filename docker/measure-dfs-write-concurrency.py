@@ -330,6 +330,48 @@ def trace_events(capture, report):
     return peaks
 
 
+def dispatch_intervals(groups, workers, held, rpc, issues):
+    """Verify launch, not just the later wait, on one server's process clock."""
+    launches = groups["dfs.write.dispatch"]
+    waits = groups["dfs.write.exchange"]
+    if not launches and not waits:
+        return None
+    calls = [
+        span
+        for span in groups["network.service_rpc"]
+        if any(route in (span.get("rpc_route") or "") for route in ("journal-batch", "stage-blob"))
+    ]
+    if not waits or len(waits) != len(launches) or not calls:
+        issues.append(f"incomplete replica dispatch coverage for {rpc}")
+        return None
+    if any(not call.get("rpc_request_id") for call in calls):
+        issues.append(f"missing outgoing replica RPC identity for {rpc}")
+    first = min(t["start_ns"] for t in launches)
+    ends = []
+    for label, intervals in {"worker": workers, **held}.items():
+        before = [s["start_ns"] + s["duration_ns"] for s in intervals if s["start_ns"] <= first]
+        if not before:
+            issues.append(f"missing {label} release before replica dispatch for {rpc}")
+            return None
+        ends.append(max(before))
+        for span in [*launches, *waits]:
+            if any(
+                s["start_ns"] < span["start_ns"] + span["duration_ns"]
+                and span["start_ns"] < s["start_ns"] + s["duration_ns"]
+                for s in intervals
+            ):
+                issues.append(f"{label} held during replica dispatch or wait for {rpc}")
+                break
+    first_call = min(s["start_ns"] for s in calls)
+    if first_call < first or first < max(ends):
+        issues.append(f"replica call or dispatch preceded release for {rpc}")
+    return {
+        "launches": launches,
+        "replica_requests": [s["rpc_request_id"] for s in calls],
+        "first_rpc_after_release_ns": first_call - max(ends),
+    }
+
+
 def owner_intervals(report, expected, issues):
     """Use only the primary's own handler for each verified browser call."""
     spans = report["spans"]
@@ -384,6 +426,7 @@ def owner_intervals(report, expected, issues):
         held = {name: groups["dfs.write." + name + "_held"] for name in ("permit", "lane", "checkout")}
         if groups["dfs.write.exchange"] and not all(held.values()):
             issues.append(f"incomplete owner hold intervals for {rpc}")
+        dispatch = dispatch_intervals(groups, workers, held, rpc, issues)
         peer = groups["dfs.write.exchange"] or groups["dfs.metadata.authority"]
         storage = groups["dfs.write.prepare_content"]
         attributable = all(
@@ -392,6 +435,7 @@ def owner_intervals(report, expected, issues):
             + scheduler
             + other
             + peer
+            + groups["dfs.write.dispatch"]
             + storage
             + list(itertools.chain.from_iterable(held.values()))
         )
@@ -431,6 +475,7 @@ def owner_intervals(report, expected, issues):
                 "pre_storage": gaps,
                 "other_waits": other,
                 "rounds": peer,
+                "dispatch": dispatch,
                 "wait_ns": total,
             }
         )
@@ -470,6 +515,11 @@ def trace_stats(capture, report, expected_by_node, primaries):
                 **holds,
                 "worker_stage": ", ".join(sorted({s["stage"] for s in workers})),
                 "peak_exchange": peak(rounds) if rounds else None,
+                "dispatched": sum(r["dispatch"] is not None for r in group),
+                "earliest_rpc_after_release_us": min(
+                    (r["dispatch"]["first_rpc_after_release_ns"] / 1000 for r in group if r["dispatch"]),
+                    default=None,
+                ),
                 "peer_stage": ", ".join(sorted({s["stage"] for s in rounds})) or None,
                 "wait_ms": sum(r["wait_ns"] for r in group) / 1e6,
                 "pre_storage_ms": sum(s["duration_ns"] for r in group for s in r["pre_storage"]) / 1e6,
@@ -868,6 +918,8 @@ def render(root, result):
                         node.get("peak_checkout"),
                         node["peak_exchange"],
                         node["peer_stage"],
+                        node["dispatched"],
+                        node["earliest_rpc_after_release_us"],
                         node["wait_ms"],
                         node["pre_storage_ms"],
                         f"[{node['owner_count']}]({path}/capture/owner-intervals.json)",
@@ -944,7 +996,10 @@ def render(root, result):
             "The worker interval uses dfs.write.worker_held when available. On older binaries it uses "
             "dfs.message.work, whose lifetime can include inherited work. The unentered hold spans end "
             "on actual release even when a peer task retains its parent context. "
-            "A peer interval is the detached exchange when present and the synchronous authority call otherwise. "
+            "A peer interval is the detached wait when present and the synchronous authority call otherwise. "
+            "For detached calls, each launch and wait must be outside this request's worker, permit, lane and "
+            "checkout holds. The reported gap runs from the last of those releases to the first outgoing "
+            "replica RPC. Older builds lack the dispatch and release markers. "
             "Active and queued writes are per-shard observations at admission. Peer reservations include "
             "hedge slots and conservative payload budgets across this primary's shards."
         ),
@@ -961,6 +1016,8 @@ def render(root, result):
             "Peak checkouts",
             "Peak rounds",
             "Peer stage",
+            "Detached owners",
+            "Minimum release to RPC µs",
             "Admission total ms",
             "Of which before storage ms",
             "Primary RPCs",

@@ -213,6 +213,44 @@ class Trace(unittest.TestCase):
         driver["owner_intervals"]({"spans": [root, call, server, wrong, admit]}, {"B": 1}, issues)
         self.assertTrue(issues)
 
+    def test_network_dispatch_cannot_get_a_head_start_on_checkout_release(self):
+        def interval(start, length):
+            return {"start_ns": start, "duration_ns": length}
+
+        worker = interval(0, 10)
+        checkout = interval(2, 7)
+        groups = {
+            "dfs.write.dispatch": [interval(11, 2)],
+            "dfs.write.exchange": [interval(13, 40)],
+            "network.service_rpc": [
+                dict(interval(12, 35), rpc_route="/dfs/metadata/journal-batch", rpc_request_id="direct"),
+                dict(interval(14, 38), rpc_route="/dfs/data/stage-blob", rpc_request_id="outside"),
+            ],
+        }
+        issues = []
+        check = driver["dispatch_intervals"]
+        held = {"checkout": [checkout], "permit": [interval(0, 10)], "lane": [interval(1, 9)]}
+        evidence = check(groups, [worker], held, "owner", issues)
+        self.assertFalse(issues)
+        self.assertEqual(evidence["first_rpc_after_release_ns"], 2)
+        self.assertEqual(evidence["replica_requests"], ["direct", "outside"])
+        for call in groups["network.service_rpc"]:
+            with self.subTest(call=call["rpc_request_id"]):
+                early = dict(groups, **{"network.service_rpc": [dict(call, start_ns=8)]})
+                issues = []
+                check(early, [worker], held, "owner", issues)
+                self.assertIn("replica call or dispatch preceded release for owner", issues)
+        for missing in ["dfs.write.dispatch", "network.service_rpc"]:
+            issues = []
+            self.assertIsNone(check({**groups, missing: []}, [worker], held, "owner", issues))
+            self.assertTrue(issues)
+        issues = []
+        check(groups, [worker], {**held, "checkout": [interval(2, 10)]}, "owner", issues)
+        self.assertIn("checkout held during replica dispatch or wait for owner", issues)
+        issues = []
+        check(groups, [worker, interval(52, 8)], held, "owner", issues)
+        self.assertIn("worker held during replica dispatch or wait for owner", issues)
+
     def test_maxima_do_not_join_across_processes_captures_or_other_calls(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -257,7 +295,7 @@ class Trace(unittest.TestCase):
 
             report = {
                 "spans": [
-                    span(10, "network.server", 0),
+                    dict(span(10, "network.server", 0), duration_ns=15),
                     span(1, "dfs.browser.write", 0),
                     span(9, "dfs.message.work", 1),
                     span(11, "dfs.write.worker_held", 1),
@@ -266,9 +304,17 @@ class Trace(unittest.TestCase):
                     span(14, "dfs.write.checkout_held", 1),
                     span(8, "dfs.admission/initial-scheduler", 0),
                     span(7, "dfs.write.prepare_content", 5),
-                    span(2, "dfs.write.exchange", 1),
-                    span(3, "dfs.write.exchange", 2),
-                    span(4, "dfs.write.exchange", 3),
+                    span(16, "dfs.write.dispatch", 7),
+                    span(17, "dfs.write.dispatch", 8),
+                    span(26, "dfs.write.dispatch", 9),
+                    span(2, "dfs.write.exchange", 10),
+                    span(3, "dfs.write.exchange", 11),
+                    span(4, "dfs.write.exchange", 12),
+                    dict(
+                        span(19, "network.service_rpc", 9),
+                        rpc_route="/dfs/metadata/journal-batch",
+                        rpc_request_id="replica",
+                    ),
                 ],
                 "complete": True,
                 "issues": [],
@@ -279,6 +325,7 @@ class Trace(unittest.TestCase):
             self.assertTrue(stats["complete"])
             self.assertEqual(stats["nodes"][0]["active_writes"], 1)
             self.assertEqual(stats["nodes"][0]["peak_exchange"], 2)
+            self.assertEqual(stats["nodes"][0]["earliest_rpc_after_release_us"], 6 / 1000)
             for key in ("peak_workers", "peak_permit", "peak_lane", "peak_checkout"):
                 self.assertEqual(stats["nodes"][0][key], 1)
             incomplete = dict(report, spans=[s for s in report["spans"] if s["span_id"] != 14])
