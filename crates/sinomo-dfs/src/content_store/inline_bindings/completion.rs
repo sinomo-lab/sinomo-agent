@@ -25,6 +25,13 @@ impl LocalContentStore {
         self.try_complete_current_inline_manifest(prepared.manifest())
     }
 
+    #[tracing::instrument(
+        target = "sinomo.perf",
+        level = "trace",
+        name = "dfs.inline.verify_binding",
+        skip_all,
+        fields(stage = "dfs.inline.verify_binding")
+    )]
     fn try_complete_current_inline_manifest(
         &self,
         manifest: &ContentManifest,

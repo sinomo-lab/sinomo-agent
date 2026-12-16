@@ -14,6 +14,13 @@ use crate::*;
 /// or else a readable blob with that hash. A node's own write is a blob until
 /// its version is published, and a blob is the same bytes whichever version
 /// names them.
+#[tracing::instrument(
+    target = "sinomo.perf",
+    level = "trace",
+    name = "dfs.content.held_size",
+    skip_all,
+    fields(stage = "dfs.content.held_size")
+)]
 pub(crate) fn held_content_size(
     content: &LocalContentStore,
     object_id: &DfsObjectId,

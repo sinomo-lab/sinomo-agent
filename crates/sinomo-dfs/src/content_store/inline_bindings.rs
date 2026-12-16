@@ -439,6 +439,9 @@ impl ContentMutationGuard {
             })?;
             Some(append)
         } else {
+            let _wait = tracing::trace_span!(target: "sinomo.perf", "dfs.inline.owner_wait",
+                stage = "dfs.inline.owner_wait")
+            .entered();
             FileExt::lock_exclusive(&file).map_err(|source| ContentStoreError::Io {
                 path: path.clone(),
                 source,
