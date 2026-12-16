@@ -164,9 +164,34 @@ impl LocalContentStore {
         Ok(Some(file))
     }
 
+    /// Only answer positively from the durable view preceding a concurrent
+    /// append. A miss says nothing about the pending frames or an import.
+    pub(crate) fn held_inline_size_during_append(
+        &self,
+        object: &str,
+        version: &str,
+        hash: &str,
+    ) -> Result<Option<u64>> {
+        if !self.inline_store.owner.appending.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        self.prepare_version_if_missing(object, version)?;
+        Ok(self
+            .open_during_inline_append(hash, Some((object, version)))?
+            .map(|reader| reader.size_bytes()))
+    }
+
     pub(in crate::content_store) fn read_during_inline_append(
         &self,
         hash: &str,
+    ) -> Result<Option<BlobReader>> {
+        self.open_during_inline_append(hash, None)
+    }
+
+    fn open_during_inline_append(
+        &self,
+        hash: &str,
+        binding: Option<(&str, &str)>,
     ) -> Result<Option<BlobReader>> {
         let owner = &self.inline_store.owner;
         if !owner.appending.load(Ordering::Acquire) {
@@ -183,9 +208,24 @@ impl LocalContentStore {
             if !owner.appending.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            state.view.blobs.get(hash).cloned()
+            let Some(entry) = state.view.blobs.get(hash) else {
+                return Ok(None);
+            };
+            if let Some((object, version)) = binding
+                && (state.view.deleted_blobs.contains(hash)
+                    || state
+                        .view
+                        .live_manifest(object, version)
+                        .is_none_or(|manifest| {
+                            manifest.content_hash != hash
+                                || manifest.size_bytes != entry.size_bytes
+                                || !manifest.extents.is_empty()
+                        }))
+            {
+                return Ok(None);
+            }
+            entry.clone()
         };
-        let Some(entry) = entry else { return Ok(None) };
         let (bytes, generation) = self.pin_verified_entry(hash, entry)?;
         #[cfg(test)]
         self.blob_stream_open_count.fetch_add(1, Ordering::Relaxed);

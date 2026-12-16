@@ -14,12 +14,27 @@ use crate::*;
 /// or else a readable blob with that hash. A node's own write is a blob until
 /// its version is published, and a blob is the same bytes whichever version
 /// names them.
+#[tracing::instrument(
+    target = "sinomo.perf",
+    level = "trace",
+    name = "dfs.content.held_size",
+    skip_all,
+    fields(stage = "dfs.content.held_size")
+)]
 pub(crate) fn held_content_size(
     content: &LocalContentStore,
     object_id: &DfsObjectId,
     version: &DfsVersion,
     expected_hash: &str,
 ) -> Option<u64> {
+    // A concurrent append pins its certified predecessor view. A miss
+    // still needs normal lookup. A failed verification cannot certify W.
+    if let Some(size) = content
+        .held_inline_size_during_append(object_id.as_str(), version.as_str(), expected_hash)
+        .ok()?
+    {
+        return Some(size);
+    }
     if let Some(size_bytes) = content
         .read_manifest(object_id.as_str(), version.as_str())
         .ok()

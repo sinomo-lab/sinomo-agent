@@ -493,7 +493,7 @@ fn strict_reopen_refuses_corrupt_foreign_hint_and_missing_canonical_source() {
 }
 
 /// A copy of the pre-write shard. Only the original native writers generate
-/// the frames, including the two independent compact request completions.
+/// the frames, including the independent compact request completions.
 pub(crate) struct ConcurrentWriteCuts {
     shard: DfsMetadataShardId,
     source: std::path::PathBuf,
@@ -503,7 +503,7 @@ pub(crate) struct ConcurrentWriteCuts {
 
 impl ConcurrentWriteCuts {
     pub(crate) fn capture(shard: DfsMetadataShardId, source: std::path::PathBuf) -> Self {
-        let copy = sinomo_testdir::TestDir::new("dfs-before-two-writes");
+        let copy = sinomo_testdir::TestDir::new("dfs-before-concurrent-writes");
         let mut view =
             LocalSobjMetadataBackend::open_for_inspection(shard.clone(), &source).unwrap();
         let _fence = view.metadata_write_lock().unwrap();
@@ -518,39 +518,59 @@ impl ConcurrentWriteCuts {
         }
     }
 
-    pub(crate) fn check(self, first: u64) {
+    /// Entries identify each request and its prepare and commit offsets.
+    /// Each flush ends at the next offset, except for the named frame pair.
+    pub(crate) fn check(self, first: u64, entries: &[(&str, usize, usize)], paired_at: usize) {
         use crate::metadata_journal::{self, JournalAppendFault, fail_journal_append_for_test};
         assert_eq!(first, self.base.journal_sequence + 1);
-        let frames = [0, 1, 2, 3].map(|offset| {
-            read_segmented_journal_frame_at_sequence(&self.source, first + offset)
-                .unwrap()
-                .expect("retained compact write frame")
-        });
-        let prepared = [0, 1].map(|i| {
-            let crate::DfsMetadataMutation::PrepareOperationV7 { record, .. } =
-                &frames[i].entry().mutation
-            else {
-                panic!("expected prepare at {i}")
-            };
-            let crate::DfsMetadataMutation::CommitPreparedOperationV7 { digest, .. } =
-                &frames[3 - i].entry().mutation
-            else {
-                panic!("expected reverse-order commit")
-            };
-            assert_eq!(digest, &record.digest);
-            assert_eq!(
-                record
-                    .completed_request_completion
-                    .as_ref()
+        let frames = (0..(entries.len() * 2) as u64)
+            .map(|offset| {
+                read_segmented_journal_frame_at_sequence(&self.source, first + offset)
                     .unwrap()
-                    .request_id,
-                ["write-a", "write-b"][i]
-            );
-            record
-        });
-        // Cut during either prepare, after their shared sync and on each
-        // side of each commit sync. Never fabricate an ACK or a table row.
-        for (skip, complete) in [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (2, 0), (2, 1)] {
+                    .expect("retained compact write frame")
+            })
+            .collect::<Vec<_>>();
+        let prepared = entries
+            .iter()
+            .map(|&(id, prepare, commit)| {
+                let crate::DfsMetadataMutation::PrepareOperationV7 { record, .. } =
+                    &frames[prepare].entry().mutation
+                else {
+                    panic!("expected prepare at {prepare}")
+                };
+                let crate::DfsMetadataMutation::CommitPreparedOperationV7 { digest, .. } =
+                    &frames[commit].entry().mutation
+                else {
+                    panic!("expected commit at {commit}")
+                };
+                assert_eq!(digest, &record.digest);
+                assert_eq!(
+                    record
+                        .completed_request_completion
+                        .as_ref()
+                        .unwrap()
+                        .request_id,
+                    id
+                );
+                (prepare, commit, record)
+            })
+            .collect::<Vec<_>>();
+        // Inject a torn frame at every offset, including between the two
+        // records in the pair, and lose each complete flush response.
+        let mut flushes = Vec::new();
+        let mut start = 0;
+        while start < frames.len() {
+            let end = start + 1 + usize::from(start == paired_at);
+            flushes.push((start, &frames[start..end]));
+            start = end;
+        }
+        let cuts = flushes
+            .iter()
+            .enumerate()
+            .flat_map(|(skip, &(before, batch))| {
+                (0..=batch.len()).map(move |complete| (skip, complete, before + complete))
+            });
+        for (skip, complete, kept) in cuts {
             let root = sinomo_testdir::TestDir::new("dfs-concurrent-write-cut");
             copy_files(self.copy.path(), root.path());
             let mut next = first;
@@ -560,25 +580,22 @@ impl ConcurrentWriteCuts {
                 complete_frames: complete,
                 partial_frame_bytes: 13,
             });
-            let result = metadata_journal::write_local_journal_pair_with_bytes(
-                root.path(),
-                &mut next,
-                &frames[0],
-                &frames[1],
-            )
-            .and_then(|_| {
-                metadata_journal::write_local_journal_frame_with_bytes(
-                    root.path(),
-                    &mut next,
-                    &frames[2],
-                )
-            })
-            .and_then(|_| {
-                metadata_journal::write_local_journal_frame_with_bytes(
-                    root.path(),
-                    &mut next,
-                    &frames[3],
-                )
+            let result = flushes.iter().try_for_each(|&(_, batch)| {
+                match batch {
+                    [one] => metadata_journal::write_local_journal_frame_with_bytes(
+                        root.path(),
+                        &mut next,
+                        one,
+                    ),
+                    [one, two] => metadata_journal::write_local_journal_pair_with_bytes(
+                        root.path(),
+                        &mut next,
+                        one,
+                        two,
+                    ),
+                    _ => unreachable!(),
+                }
+                .map(|_| ())
             });
             assert!(
                 result
@@ -586,7 +603,6 @@ impl ConcurrentWriteCuts {
                     .to_string()
                     .contains("injected authored journal append/sync failure")
             );
-            let kept = [0, 2, 3][skip] + complete;
             let mut expected = self.base.clone();
             for frame in frames.iter().take(kept) {
                 expected = frame.prefix_proof_after(&expected).unwrap();
@@ -595,9 +611,9 @@ impl ConcurrentWriteCuts {
                 let backend =
                     LocalSobjMetadataBackend::new(self.shard.clone(), root.path()).unwrap();
                 assert_eq!(backend.metadata_prefix_proof().unwrap(), expected);
-                for (i, record) in prepared.iter().enumerate() {
+                for &(prepare, commit, record) in &prepared {
                     let open = record.prepared_intent.as_ref().unwrap();
-                    let visible = kept >= 4 - i;
+                    let visible = kept > commit;
                     let object = backend.tables.objects.get(&open.object_id).unwrap();
                     assert_eq!(
                         &object.version,
@@ -631,14 +647,14 @@ impl ConcurrentWriteCuts {
                         durable
                             .map(|r| &r.digest)
                             .or_else(|| compact.map(|r| &r.digest)),
-                        (kept > i).then_some(&record.digest)
+                        (kept > prepare).then_some(&record.digest)
                     );
                     if let Some(compact) = compact {
                         assert!(visible);
                         assert_eq!(compact.status, crate::DfsPreparedOperationStatus::Committed);
                         assert_eq!(
                             compact.committed_entry.as_ref().unwrap().journal_entry(),
-                            *frames[3 - i].entry()
+                            *frames[commit].entry()
                         );
                     }
                     if let Some(durable) = durable {

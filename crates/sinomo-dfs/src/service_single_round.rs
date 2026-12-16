@@ -381,12 +381,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// them and they fit one message.
     pub(crate) fn holder_round_content(&self, round: &mut DfsHolderRound) -> Option<bytes::Bytes> {
         if round.content.is_none() {
-            let fits = |size: u64| size <= crate::protocol::DFS_SINGLE_ROUND_CONTENT_MAX_BYTES;
-            let loaded = (round.content_size_bytes.is_none_or(fits))
+            let _load = tracing::trace_span!(target: "sinomo.perf", "dfs.write.holder_content",
+                stage = "dfs.write.holder_content")
+            .entered();
+            let limit = crate::protocol::DFS_SINGLE_ROUND_CONTENT_MAX_BYTES;
+            let loaded = (round.content_size_bytes.is_none_or(|size| size <= limit))
                 .then(|| self.content.open_blob_stream(&round.write.content_hash).ok())
                 .flatten()
-                .filter(|reader| fits(reader.size_bytes()))
-                .and_then(|_| self.content.read_blob(&round.write.content_hash).ok())
+                .and_then(|reader| reader.into_bytes_if_fits(limit).ok().flatten())
                 .filter(|bytes| crate::content_hash(bytes) == round.write.content_hash)
                 .map(bytes::Bytes::from);
             round.content = Some(loaded);

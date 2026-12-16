@@ -453,6 +453,7 @@ def owner_intervals(report, expected, issues):
         scheduler = groups["dfs.admission/initial-scheduler"] + groups["dfs.write.reentry"]
         other = (
             groups["dfs.write.wait_turn"]
+            + groups["dfs.write.wait_prepare"]
             + groups["dfs.write.parent_turn"]
             + groups["dfs.write.peer_capacity"]
         )
@@ -1033,7 +1034,9 @@ def render(root, result):
             "For detached calls, each launch and wait must be outside this request's worker, permit, lane and "
             "checkout holds. The reported gap runs from the last of those releases to the first outgoing "
             "replica RPC. Older builds lack the dispatch and release markers. "
-            "Active and queued writes are per-shard observations at admission. Peer reservations include "
+            "Active counts occupied staging places, including a place waiting to plan a sibling create. "
+            "Queued writes are waiting for a place. Both counts are sampled per shard at admission. "
+            "Peak rounds counts overlapping peer waits. Peer reservations include "
             "hedge slots and conservative payload budgets across this primary's shards."
         ),
         "",

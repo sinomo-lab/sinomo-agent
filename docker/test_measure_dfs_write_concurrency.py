@@ -197,12 +197,15 @@ class Trace(unittest.TestCase):
             self.assertEqual(bool(issues), bool(overrides))
         issues = []
         short = span(6, "dfs.write.worker_held", "B", parents=[3])
+        turn = span(7, "dfs.write.wait_prepare", "B", parents=[3])
         inherited = dict(worker, duration_ns=100)
         result = driver["owner_intervals"](
-            {"spans": [root, call, server, inherited, admit, short]}, {"B": 1}, issues
+            {"spans": [root, call, server, inherited, admit, short, turn]}, {"B": 1}, issues
         )
         self.assertFalse(issues)
         self.assertEqual(result[0]["workers"], [short])
+        self.assertEqual(result[0]["other_waits"], [turn])
+        self.assertEqual(result[0]["wait_ns"], 2)
         exchange = span(7, "dfs.write.exchange", "B", parents=[3])
         driver["owner_intervals"](
             {"spans": [root, call, server, inherited, admit, exchange]}, {"B": 1}, issues

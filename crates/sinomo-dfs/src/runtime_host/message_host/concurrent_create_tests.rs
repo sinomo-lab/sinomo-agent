@@ -7,15 +7,25 @@ use std::sync::mpsc;
 
 #[test]
 fn concurrent_inline_creates_in_different_directories_publish_independently() {
-    creates("inline-independent-dirs", false);
+    creates(
+        "inline-independent-dirs",
+        ["/services/left", "/services/right"],
+    );
 }
 
 #[test]
 fn concurrent_inline_sibling_creates_share_the_parent_handoff_and_replay_exact_results() {
-    creates("inline-siblings", true);
+    creates("inline-siblings", ["/services/left"; 2]);
 }
 
-fn creates(name: &str, siblings: bool) {
+#[test]
+fn concurrent_inline_third_sibling_plans_after_the_first_parent_handoff() {
+    creates("inline-three-siblings", ["/services/left"; 3]);
+}
+
+fn creates<const N: usize>(name: &str, dirs: [&str; N]) {
+    let siblings = dirs[0] == dirs[1];
+    let indices: [usize; N] = std::array::from_fn(|i| i);
     let (native, owner, shard) =
         crate::test_support::current_native_metadata_service(name, 3, "/services").unwrap();
     drop(owner);
@@ -27,28 +37,21 @@ fn creates(name: &str, siblings: bool) {
     let runtime = native.runtime_handle();
     let data = native.data_dir(primary);
     let mut client = native.client(caller).unwrap();
-    let dirs = [
-        "/services/left",
-        if siblings {
-            "/services/left"
-        } else {
-            "/services/right"
-        },
-    ];
     for dir in dirs {
         client.posix_mkdir_all(dir).unwrap();
     }
     let parents = dirs.map(|path| client.posix_stat_distributed(path).unwrap());
-    let paths = [format!("{}/one", dirs[0]), format!("{}/two", dirs[1])];
-    let ids = ["birth-a", "birth-b"];
-    let objects = [0, 1].map(|i| crate::intent::stable_create_object_id(caller, &paths[i], ids[i]));
-    let operations = [0, 1].map(|i| {
+    let paths = indices.map(|i| format!("{}/{}", dirs[i], ["one", "two", "three"][i]));
+    let ids = ["birth-a", "birth-b", "birth-c"];
+    let objects =
+        indices.map(|i| crate::intent::stable_create_object_id(caller, &paths[i], ids[i]));
+    let operations = indices.map(|i| {
         format!(
             "write:{}",
             crate::intent::stable_write_intent_id(caller, &objects[i], ids[i])
         )
     });
-    let messages = [0, 1].map(|i| {
+    let messages = indices.map(|i| {
         let (request, _) = client
             .prepare_routed_namespace_request(
                 ids[i],
@@ -153,6 +156,7 @@ fn creates(name: &str, siblings: bool) {
         .expect("first create reached the actual receiver");
     let (stored, ready) = mpsc::channel();
     let (paired, pair) = mpsc::channel();
+    let (third, next) = mpsc::channel();
     let (parked, waiting_for_parent) = mpsc::channel();
     let hook = install_daemon_dfs_pre_dispatch_test_hook(
         data,
@@ -164,19 +168,28 @@ fn creates(name: &str, siblings: bool) {
                 (Some("birth-b"), DaemonDfsPreDispatchTestPoint::AfterInlineContentPersistence) => {
                     let _ = stored.send(());
                 }
-                (Some("birth-a"), DaemonDfsPreDispatchTestPoint::BeforeExecute { .. })
-                    if siblings =>
-                {
+                (Some("birth-c"), DaemonDfsPreDispatchTestPoint::InlineWriteClaimPending) => {
+                    let _ = third.send("waiting");
+                }
+                (Some("birth-c"), DaemonDfsPreDispatchTestPoint::AfterInlineContentPersistence) => {
+                    let _ = third.send("stored");
+                }
+                (
+                    Some(id @ ("birth-a" | "birth-b")),
+                    DaemonDfsPreDispatchTestPoint::BeforeExecute { .. },
+                ) if siblings => {
                     let notify = paired.clone();
+                    let id = id.to_owned();
                     crate::inline_preparation::AFTER_GROUP_SYNC.with(|slot| {
                         *slot.borrow_mut() = Some(Box::new(move || {
-                            let _ = notify.send(());
+                            let _ = notify.send(id);
                         }))
                     });
                 }
-                (Some("birth-a"), DaemonDfsPreDispatchTestPoint::AfterReport { .. })
-                    if siblings =>
-                {
+                (
+                    Some("birth-a" | "birth-b"),
+                    DaemonDfsPreDispatchTestPoint::AfterReport { .. },
+                ) if siblings => {
                     crate::inline_preparation::AFTER_GROUP_SYNC
                         .with(|slot| slot.borrow_mut().take());
                 }
@@ -215,7 +228,12 @@ fn creates(name: &str, siblings: bool) {
     assert!(!other.is_finished());
     other.abort();
     assert!(matches!(runtime.block_on(other), Err(error) if error.is_cancelled()));
-    let (a, b) = if siblings {
+    let results = if siblings {
+        let c = (N == 3).then(|| {
+            let c = runtime.spawn(rpc(2, false));
+            assert_eq!(next.recv_timeout(remaining()).unwrap(), "waiting");
+            c
+        });
         let store = native.node_metadata(primary).unwrap();
         assert!(store.get_object(&objects[0]).unwrap().is_none());
         assert!(store.get_object(&objects[1]).unwrap().is_none());
@@ -242,6 +260,10 @@ fn creates(name: &str, siblings: bool) {
             .recv_timeout(remaining())
             .expect("the sibling required its own peer exchange");
         assert!(!b.is_finished());
+        assert_eq!(pair.try_recv().unwrap(), ids[0]);
+        if c.is_some() {
+            assert_eq!(next.recv_timeout(remaining()).unwrap(), "stored");
+        }
         let view = native.node_metadata(primary).unwrap();
         let first = view
             .prepared_operation_record(&operations[0])
@@ -265,9 +287,12 @@ fn creates(name: &str, siblings: bool) {
         drop(view);
         second.add_permits(32);
         let b = receipt(1, runtime.block_on(b).unwrap());
-        pair.try_recv()
-            .expect("parent commit and next prepare were in the same physical sync");
-        (a, b)
+        let mut results = vec![a, b];
+        if let Some(c) = c {
+            assert_eq!(pair.try_recv().unwrap(), ids[1]);
+            results.push(receipt(2, runtime.block_on(c).unwrap()));
+        }
+        results
     } else {
         let b = receipt(1, runtime.block_on(b).unwrap());
         assert_eq!(
@@ -291,10 +316,10 @@ fn creates(name: &str, siblings: bool) {
         assert!(store.get_object(&objects[0]).unwrap().is_none());
         drop(store);
         gate.add_permits(32);
-        (receipt(0, runtime.block_on(a).unwrap()), b)
+        vec![receipt(0, runtime.block_on(a).unwrap()), b]
     };
     drop(hook);
-    let records = [0, 1].map(|i| {
+    let records = indices.map(|i| {
         native
             .node_metadata(primary)
             .unwrap()
@@ -302,7 +327,7 @@ fn creates(name: &str, siblings: bool) {
             .unwrap()
             .unwrap()
     });
-    let touched = [0, 1].map(|i| {
+    let touched = indices.map(|i| {
         records[i]
             .transaction
             .objects
@@ -310,11 +335,11 @@ fn creates(name: &str, siblings: bool) {
             .find(|o| o.object_id == parents[i].object_id)
             .unwrap()
     });
-    let results = [a, b];
+    assert_eq!(results.len(), N);
     for (i, result) in results.iter().enumerate() {
         assert_eq!(records[i].status, DfsPreparedOperationStatus::Committed);
-        let expected_parent = if i == 1 && siblings {
-            &touched[0].version
+        let expected_parent = if i > 0 && siblings {
+            &touched[i - 1].version
         } else {
             &parents[i].version
         };
@@ -335,16 +360,18 @@ fn creates(name: &str, siblings: bool) {
         assert_eq!(parent.link_count, parents[i].link_count);
         assert_eq!(
             parent.version,
-            touched[if siblings { 1 } else { i }].version
+            touched[if siblings { N - 1 } else { i }].version
         );
         assert!(parent.modified_at_unix_nanos > parents[i].modified_at_unix_nanos);
     }
     if siblings {
-        assert_eq!(
-            records[0].committed_entry.as_ref().unwrap().sequence + 1,
-            records[1].digest.prepare_sequence
-        );
-        assert!(touched[1].modified_at_unix_nanos > touched[0].modified_at_unix_nanos);
+        for i in 1..N {
+            assert_eq!(
+                records[i - 1].committed_entry.as_ref().unwrap().sequence + 1,
+                records[i].digest.prepare_sequence
+            );
+            assert!(touched[i].modified_at_unix_nanos > touched[i - 1].modified_at_unix_nanos);
+        }
     }
     drop((client, scheduler));
     native.clear_faults();
@@ -370,7 +397,7 @@ fn creates(name: &str, siblings: bool) {
         let parent = fresh.posix_stat_distributed(dirs[i]).unwrap();
         assert_eq!(
             parent.version,
-            touched[if siblings { 1 } else { i }].version
+            touched[if siblings { N - 1 } else { i }].version
         );
         assert_eq!(
             fresh.posix_read_file_distributed(&paths[i]).unwrap(),
