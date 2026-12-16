@@ -620,13 +620,19 @@ async fn run_daemon_dfs_maintenance_tick_kind_inner(
             }
         }
     } else {
-        warm_daemon_dfs_metadata_authority_for_identity_async(
+        let preflight = warm_daemon_dfs_metadata_authority_for_identity_async(
             &cluster_paths,
             &preflight_cluster_state.cluster_id,
             &preflight_cluster_state.local_node_id,
             runtime,
-        )
-        .await?
+        );
+        #[cfg(test)]
+        let preflight = super::preflight_wait_test::observe(
+            data_dir.root(),
+            super::preflight_wait_test::Site::MaintenanceTurn,
+            preflight,
+        );
+        preflight.await?
     };
     if executor_only
         && let Some(outcome) = run_scoped_repair_turn(
