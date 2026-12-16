@@ -53,7 +53,7 @@ pub(crate) struct Claim {
     window: Option<Arc<Semaphore>>,
     _slot: Option<PendingSlot>,
     permit: std::sync::OnceLock<OwnedSemaphorePermit>,
-    prepare_after: std::sync::OnceLock<[watch::Receiver<Progress>; MAX_CONCURRENT_WRITES]>,
+    wait: std::sync::OnceLock<StageWait>,
     object: std::sync::OnceLock<DfsObjectId>,
     parent: std::sync::OnceLock<ParentTurn>,
     prepare: std::sync::OnceLock<crate::DfsPreparedOperationDigest>,
@@ -65,6 +65,14 @@ pub(crate) struct Claim {
     predecessor: Option<watch::Receiver<Progress>>,
     progress: watch::Sender<Progress>,
     ready: std::sync::OnceLock<Weak<ReadyInlineWrite>>,
+}
+
+type EarlierWrites = [watch::Receiver<Progress>; MAX_CONCURRENT_WRITES];
+
+#[derive(Debug)]
+enum StageWait {
+    Plan(EarlierWrites),
+    Prepare(EarlierWrites),
 }
 
 /// Only creates change a directory. Register the parent after resolving
@@ -235,7 +243,7 @@ impl crate::DfsMutationScheduler {
             window,
             _slot: slot,
             permit: Default::default(),
-            prepare_after: Default::default(),
+            wait: Default::default(),
             object: Default::default(),
             parent: Default::default(),
             prepare: Default::default(),
@@ -247,16 +255,14 @@ impl crate::DfsMutationScheduler {
         claims.push(Arc::downgrade(&claim));
         if let Some(window) = &claim.window {
             if !blocked && let Ok(permit) = Arc::clone(window).try_acquire_owned() {
-                claim
-                    .permit
-                    .set(permit)
-                    .expect("one permit per inline write");
+                claim.grant(permit, &claims);
             }
             let active = MAX_STAGED_WRITES - window.available_permits();
             tracing::trace!(target: "sinomo.perf", shard = %claim.lane.shard_id.0,
                 queued_writes = (count + 1).saturating_sub(active),
                 active_writes = active, "inline write admission");
-            if claim.permit.get().is_none() {
+            if claim.permit.get().is_none() || matches!(claim.wait.get(), Some(StageWait::Plan(_)))
+            {
                 return Err(InlineWait::Turn(claim));
             }
         }
@@ -288,6 +294,16 @@ pub(crate) enum InlineWait {
 
 async fn released(mut progress: watch::Receiver<Progress>) {
     while progress.changed().await.is_ok() {}
+}
+
+async fn any_released(prior: &EarlierWrites) {
+    use futures_util::StreamExt as _;
+    let mut releases = prior
+        .iter()
+        .cloned()
+        .map(released)
+        .collect::<futures_util::stream::FuturesUnordered<_>>();
+    releases.next().await;
 }
 
 impl InlineWait {
@@ -328,20 +344,28 @@ impl InlineWait {
                 None
             }
             Self::Turn(claim) => {
-                // A queued predecessor can itself depart while waiting.
-                // Check the ordered queue again before taking capacity.
-                while let Some(wait) = claim.earlier_conflict() {
-                    released(wait).await;
+                if claim.permit.get().is_none() {
+                    // A queued predecessor can itself depart while waiting.
+                    // Check the ordered queue again before taking capacity.
+                    while let Some(wait) = claim.earlier_conflict() {
+                        released(wait).await;
+                    }
+                    let window = claim.window.as_ref().expect("queued inline claim");
+                    let permit = Arc::clone(window)
+                        .acquire_owned()
+                        .await
+                        .expect("window never closed");
+                    let claims = claim
+                        ._scheduler
+                        .preparations
+                        .claims
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    claim.grant(permit, &claims);
                 }
-                let window = claim.window.as_ref().expect("queued inline claim");
-                let permit = Arc::clone(window)
-                    .acquire_owned()
-                    .await
-                    .expect("window never closed");
-                claim
-                    .permit
-                    .set(permit)
-                    .expect("one permit per inline write");
+                if let Some(StageWait::Plan(prior)) = claim.wait.get() {
+                    any_released(prior).await;
+                }
                 Some(InlineWrite::Candidate(claim))
             }
         }
@@ -553,17 +577,48 @@ pub(crate) fn changes_parent_entry(op: &DfsNamespaceOperation, path: &str) -> bo
 }
 
 impl Claim {
-    async fn wait_for_prepare(&self) {
-        if let Some(prior) = self.prepare_after.get() {
-            use futures_util::StreamExt as _;
-            let mut releases = prior
+    /// Record the other occupants while the claim registry is locked. The
+    /// extra place waits for *any* departure. Capturing these dependencies
+    /// once, in grant order, keeps a later arrival from delaying a waiter.
+    fn grant(&self, permit: OwnedSemaphorePermit, claims: &[Weak<Claim>]) {
+        if permit.semaphore().available_permits() == 0 {
+            let prior: Vec<_> = claims
                 .iter()
-                .cloned()
-                .map(released)
-                .collect::<futures_util::stream::FuturesUnordered<_>>();
+                .filter_map(Weak::upgrade)
+                .filter(|other| {
+                    other
+                        .permit
+                        .get()
+                        .is_some_and(|p| Arc::ptr_eq(p.semaphore(), permit.semaphore()))
+                })
+                .collect();
+            if prior.len() == MAX_CONCURRENT_WRITES {
+                let signals = std::array::from_fn(|i| prior[i].progress.subscribe());
+                // A third sibling would observe the parent before the first
+                // update, too early for the second commit to use its plan.
+                // A path match only delays planning. The resolved directory
+                // and the writer's full row checks still govern publication.
+                let wait = if prior
+                    .iter()
+                    .any(|p| p.object.get().is_none() || p.changes_claimed_parent(&self.path))
+                {
+                    StageWait::Plan(signals)
+                } else {
+                    StageWait::Prepare(signals)
+                };
+                self.wait.set(wait).expect("one turn per plan");
+            }
+        }
+        self.permit
+            .set(permit)
+            .expect("one permit per inline write");
+    }
+
+    async fn wait_for_prepare(&self) {
+        if let Some(StageWait::Prepare(prior)) = self.wait.get() {
             let wait = tracing::trace_span!(target: "sinomo.perf",
                 "dfs.write.wait_prepare", stage = "dfs.write.wait_prepare");
-            tracing::Instrument::instrument(releases.next(), wait).await;
+            tracing::Instrument::instrument(any_released(prior), wait).await;
         }
         self.wait_for_parent().await;
     }
@@ -643,10 +698,8 @@ impl Claim {
         let departed = |prior: &watch::Receiver<Progress>| {
             prior.has_changed().is_err() || retiring && prior.same_channel(&signal)
         };
-        if claim
-            .prepare_after
-            .get()
-            .is_some_and(|prior| !prior.iter().any(departed))
+        if let Some(StageWait::Prepare(prior)) = claim.wait.get()
+            && !prior.iter().any(departed)
         {
             return Err("window_full");
         }
@@ -664,51 +717,30 @@ impl Claim {
         Ok(Successor { ready, claim })
     }
 
-    /// Register at the end of the actual plan under the shard lane. Ordering
-    /// earlier, when a waiter wakes, could put a sibling ahead of the very
-    /// parent turn it needs. With just one extra binding, releasing *any*
-    /// earlier claim admits this writer. Later arrivals cannot take its place.
     fn register_content(&self, object: &DfsObjectId, parent: Option<&DfsObjectId>) {
-        let full = self
-            .window
-            .as_ref()
-            .is_some_and(|w| w.available_permits() == 0);
-        if full || parent.is_some() {
+        if let Some(id) = parent {
             let claims = self
                 ._scheduler
                 .preparations
                 .claims
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let prior = || {
-                claims
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .filter(|other| other.lane == self.lane && other.object.get().is_some())
-            };
-            if full {
-                let active: Vec<_> = prior()
-                    .filter(|other| other.window.is_some())
-                    .map(|other| other.progress.subscribe())
-                    .collect();
-                if active.len() >= MAX_CONCURRENT_WRITES {
-                    let before = active.try_into().expect("only one extra staging place");
-                    self.prepare_after.set(before).expect("one turn per plan");
-                }
-            }
-            if let Some(id) = parent {
-                let prior = prior()
-                    .filter(|other| other.parent.get().is_some_and(|p| &p.id == id))
-                    .map(|other| other.progress.subscribe())
-                    .collect();
-                self.parent
-                    .set(ParentTurn {
-                        id: id.clone(),
-                        prior,
-                    })
-                    .expect("one parent per create");
-            }
+            let prior = claims
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|other| {
+                    other.lane == self.lane && other.parent.get().is_some_and(|p| &p.id == id)
+                })
+                .map(|other| other.progress.subscribe())
+                .collect();
+            self.parent
+                .set(ParentTurn {
+                    id: id.clone(),
+                    prior,
+                })
+                .expect("one parent per create");
         }
+        // A new turn must see the parent before it sees a resolved target.
         self.object
             .set(object.clone())
             .expect("one target per plan");
@@ -1214,41 +1246,57 @@ mod tests {
         exercise_window(true).await;
     }
 
-    // Waking from admission and registering a resolved plan need not
-    // happen in the same order. Both waits must follow the latter order.
+    // Both an unresolved earlier plan and a known sibling must delay the
+    // third snapshot. Actual parent updates follow resolution order.
     async fn check_sibling_turns(begin: impl Fn(&str, &str) -> Result<InlineWrite, InlineWait>) {
-        let [a, b, c] = ["/a", "/b", "/c"].map(|path| {
-            let InlineWrite::Candidate(claim) = begin(path, path).unwrap() else {
-                panic!("expected an inline claim")
+        for known in [false, true] {
+            let [a, b] = ["/a", "/b"].map(|path| {
+                let InlineWrite::Candidate(claim) = begin(path, path).unwrap() else {
+                    panic!("expected an inline claim")
+                };
+                claim
+            });
+            let parent = DfsObjectId::generate();
+            let register = || {
+                for claim in [&b, &a] {
+                    claim.register_content(&DfsObjectId::generate(), Some(&parent));
+                }
             };
-            claim
-        });
-        let parent = DfsObjectId::generate();
-        for claim in [&c, &b, &a] {
-            claim.register_content(&DfsObjectId::generate(), Some(&parent));
+            if known {
+                register()
+            }
+            let mut third = Box::pin(begin("c", "/c").unwrap_err().wait());
+            if !known {
+                register()
+            }
+            let deadline = std::time::Duration::from_secs(1);
+            tokio::time::timeout(deadline, b.wait_for_prepare())
+                .await
+                .unwrap();
+            let mut first = Box::pin(a.wait_for_prepare());
+            std::future::poll_fn(|cx| {
+                assert!(first.as_mut().poll(cx).is_pending());
+                assert!(third.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(b);
+            tokio::time::timeout(deadline, first).await.unwrap();
+            let Some(InlineWrite::Candidate(c)) =
+                tokio::time::timeout(deadline, third).await.unwrap()
+            else {
+                panic!("missing next parent turn")
+            };
+            c.register_content(&DfsObjectId::generate(), Some(&parent));
+            let mut last = Box::pin(c.wait_for_prepare());
+            std::future::poll_fn(|cx| {
+                assert!(last.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(a);
+            tokio::time::timeout(deadline, last).await.unwrap();
         }
-        let deadline = std::time::Duration::from_secs(1);
-        tokio::time::timeout(deadline, c.wait_for_prepare())
-            .await
-            .unwrap();
-        let mut first = Box::pin(a.wait_for_prepare());
-        let mut second = Box::pin(b.wait_for_prepare());
-        std::future::poll_fn(|cx| {
-            assert!(first.as_mut().poll(cx).is_pending());
-            assert!(second.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        drop(c);
-        tokio::time::timeout(deadline, second).await.unwrap();
-        // A free position alone cannot release the shared parent.
-        std::future::poll_fn(|cx| {
-            assert!(first.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        drop(b);
-        tokio::time::timeout(deadline, first).await.unwrap();
     }
 
     async fn exercise_window(concurrent: bool) {
@@ -1304,7 +1352,7 @@ mod tests {
             .concurrent_inline
             .store(concurrent, Ordering::Release);
         if concurrent {
-            check_sibling_turns(&begin).await;
+            check_sibling_turns(begin).await;
             let staged = |id: &str, path: &str| {
                 let InlineWrite::Candidate(claim) = begin(id, path).unwrap() else {
                     panic!("missing staging slot")
