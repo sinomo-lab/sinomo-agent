@@ -694,6 +694,67 @@ fn inline_readers_serve_only_the_bytes_verified_at_open() {
 }
 
 #[test]
+fn held_content_uses_a_durable_binding_while_an_unrelated_append_is_paused() {
+    use std::sync::mpsc;
+    let (_root, _owner, store) = active_store("dfs-held-inline-content");
+    let object = crate::DfsObjectId::generate();
+    let version = crate::DfsVersion::generate();
+    let bound = store
+        .put_owner_write_content(object.as_str(), version.as_str(), b"first")
+        .unwrap();
+    let other = store
+        .put_owner_write_content("other", "v1", b"other")
+        .unwrap();
+    let (started, paused) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let (checked, result) = mpsc::channel();
+    let timeout = Duration::from_secs(10);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            binding_writer::BEFORE_SYNC.with(|slot| {
+                slot.replace(Some(Box::new(move |n| {
+                    started.send(n).unwrap();
+                    wait.recv_timeout(timeout).expect("release pending binding");
+                })))
+            });
+            store.put_owner_write_content("pending", "v1", b"second")
+        });
+        assert_eq!(paused.recv_timeout(timeout).unwrap(), 1);
+        for (id, v, hash) in [
+            ("pending", "v1", content_hash(b"second")),
+            (object.as_str(), "wrong", bound.content_hash.clone()),
+            ("wrong", version.as_str(), bound.content_hash.clone()),
+            (object.as_str(), version.as_str(), other.content_hash),
+        ] {
+            assert!(
+                store
+                    .held_inline_size_during_append(id, v, &hash)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let reader = scope.spawn(|| {
+            checked
+                .send(crate::service_content::held_content_size(
+                    &store,
+                    &object,
+                    &version,
+                    &bound.content_hash,
+                ))
+                .unwrap();
+        });
+        let answer = result.recv_timeout(Duration::from_secs(3));
+        resume.send(()).unwrap();
+        reader.join().unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(
+            answer.expect("a confirmed local copy is independent of the new sync"),
+            Some(5)
+        );
+    });
+}
+
+#[test]
 fn independent_inline_bindings_share_a_sync_and_preserve_each_outcome() {
     use std::sync::mpsc;
     let (_root, _owner, store) = active_store("dfs-binding-group");
