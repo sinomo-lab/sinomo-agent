@@ -663,10 +663,16 @@ pub(super) async fn ensure_daemon_dfs_idle_resident_generation_after_preflight(
             {
                 daemon_dfs_record_authority_replan(&data_dir, "publish-idle", replan + 1, stale)
                     .map_err(|error| error.to_string())?;
-                preflight = warm_daemon_dfs_metadata_authority_for_peer_snapshot_async(
+                // The replan waits within the caller's budget, as the first
+                // preflight did; lane discovery has none, so its replan
+                // waits for the publication itself.
+                preflight = warm_daemon_dfs_metadata_authority_for_peer_snapshot_before(
                     &cluster_paths,
                     &peer_snapshot,
                     &runtime,
+                    deadline,
+                    #[cfg(test)]
+                    None,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -1459,11 +1465,17 @@ pub(super) async fn run_daemon_dfs_smoke_async(
         let Some(peer_snapshot) = read_daemon_dfs_message_peer_snapshot(&cluster_paths)? else {
             return Err(DaemonError::ClusterOrphan);
         };
+        // The smoke waits for the local authority's publication; the
+        // operator's request owns any bound on it, and its cancellation ends
+        // the wait.
         Some(
-            warm_daemon_dfs_metadata_authority_for_peer_snapshot_async(
+            warm_daemon_dfs_metadata_authority_for_peer_snapshot_before(
                 &cluster_paths,
                 &peer_snapshot,
                 runtime,
+                None,
+                #[cfg(test)]
+                None,
             )
             .await?,
         )

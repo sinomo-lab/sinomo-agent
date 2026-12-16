@@ -4052,6 +4052,9 @@ pub(crate) use placement_environment::{
     subscribe_daemon_dfs_remote_placement_observation,
 };
 
+#[cfg(test)]
+pub(crate) mod preflight_wait_test;
+
 mod message_host;
 pub(crate) use message_host::*;
 

@@ -618,6 +618,12 @@ pub(super) fn try_take_daemon_dfs_message_mutation_service_for_maintenance(
 /// member (joins, switch evidence, alignment) runs under its shard's exact
 /// admission instead, because a peer's answer to it must not wait for this
 /// node's global writer.
+///
+/// The authority preflight is warmed before the admission is taken: its wait
+/// for the local authority's publication holds nothing another admission
+/// needs. It has no deadline; the node's shutdown ends it. A publication that
+/// moved between the warm and the admission releases the admission and warms
+/// again, so each retry follows a new publication.
 pub(crate) fn with_daemon_dfs_main_maintenance_service<R>(
     data_dir: &SinomoDataDir,
     runtime: &tokio::runtime::Handle,
@@ -629,31 +635,46 @@ pub(crate) fn with_daemon_dfs_main_maintenance_service<R>(
         .map_err(|error| invalid(error.to_string()))?;
     let peer = read_daemon_dfs_message_peer_snapshot(&cluster_paths)?
         .ok_or_else(|| invalid("Main has no current peer snapshot".into()))?;
-    let admission = runtime
-        .block_on(
-            daemon_dfs_mutation_scheduler(data_dir)
-                .map_err(|error| invalid(error.to_string()))?
-                .admit(&DfsMessageExecutionScope::GlobalExclusive),
-        )
+    let scheduler =
+        daemon_dfs_mutation_scheduler(data_dir).map_err(|error| invalid(error.to_string()))?;
+    let data_owner = require_daemon_dfs_data_owner_lock(&DfsRuntimePaths::new(data_dir))
         .map_err(|error| invalid(error.to_string()))?;
-    let owners = sinomo_dfs::publication_guard::DfsPublicationExecutionOwners::from_runtime(
-        data_dir.root(),
-        DfsMessageExecutionScope::GlobalExclusive,
-        admission,
-        require_daemon_dfs_data_owner_lock(&DfsRuntimePaths::new(data_dir))
-            .map_err(|error| invalid(error.to_string()))?,
-    );
-    // An authority generation that advanced after its preflight is ordinary
-    // churn; warm a fresh preflight, as a maintenance tick does.
-    let mut attempts = 0;
-    let mut retained = loop {
-        let preflight = runtime.block_on(
-            warm_daemon_dfs_metadata_authority_for_peer_snapshot_async(
-                &cluster_paths,
-                &peer,
-                runtime,
-            ),
-        )?;
+    let host = registered_dfs_runtime_host(data_dir)
+        .map_err(|error| invalid(error.to_string()))?
+        .ok_or_else(|| invalid("Main maintenance has no live runtime host".into()))?;
+    let (owners, mut retained) = loop {
+        let preflight = warm_daemon_dfs_metadata_authority_for_peer_snapshot_before(
+            &cluster_paths,
+            &peer,
+            runtime,
+            None,
+            #[cfg(test)]
+            None,
+        );
+        #[cfg(test)]
+        let preflight = super::preflight_wait_test::observe(
+            data_dir.root(),
+            super::preflight_wait_test::Site::MainMaintenance,
+            preflight,
+        );
+        let preflight = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                () = host.wait_for_shutdown() => {
+                    Err(invalid("the node stopped while Main maintenance warmed".into()))
+                }
+                preflight = preflight => preflight,
+            }
+        })?;
+        let admission = runtime
+            .block_on(scheduler.admit(&DfsMessageExecutionScope::GlobalExclusive))
+            .map_err(|error| invalid(error.to_string()))?;
+        let owners = sinomo_dfs::publication_guard::DfsPublicationExecutionOwners::from_runtime(
+            data_dir.root(),
+            DfsMessageExecutionScope::GlobalExclusive,
+            admission,
+            Arc::clone(&data_owner),
+        );
         match try_take_daemon_dfs_message_mutation_service_for_maintenance(
             data_dir,
             &cluster_paths,
@@ -661,10 +682,10 @@ pub(crate) fn with_daemon_dfs_main_maintenance_service<R>(
             runtime,
             Some(&preflight),
         ) {
-            Ok(retained) => break retained,
-            Err(DaemonDfsAuthorityPreExecutionError::AuthorityPreflightStale(_)) if attempts < 8 => {
-                attempts += 1;
-            }
+            Ok(retained) => break (owners, retained),
+            // The publication moved after the warm: the admission is
+            // released, and the next warm waits for the newer publication.
+            Err(DaemonDfsAuthorityPreExecutionError::AuthorityPreflightStale(_)) => drop(owners),
             Err(error) => return Err(error.into_dfs_error()),
         }
     };
@@ -3174,24 +3195,28 @@ pub(crate) fn rebind_daemon_dfs_resident_shard_for_answer(
     ))
 }
 
-/// Complete or join the one bounded metadata-authority ReadIndex before an
-/// async owner hands work to synchronous lane/cache code. The generation is
-/// revalidated after the await, so callers never mistake a proof for a
-/// topology generation which advanced while the request was in flight.
+/// Complete or join the metadata-authority refresh before an async owner
+/// hands work to synchronous lane/cache code. The generation is revalidated
+/// after the await, so callers never mistake a proof for a topology
+/// generation which advanced while the request was in flight.
+///
+/// The wait ends with the authority's publication, not at a deadline: its
+/// owners are maintenance turns, which run for no caller, and the turn's
+/// shutdown ends it. The authority's refresh owner re-sends a failed
+/// refresh until one lands.
 pub(crate) async fn warm_daemon_dfs_metadata_authority_for_identity_async(
     cluster_paths: &ClusterPaths,
     cluster_id: &sinomo_core::Id,
     local_node_id: &NodeId,
     runtime: &tokio::runtime::Handle,
 ) -> Result<DaemonDfsMetadataAuthorityPreflight, sinomo_dfs::DfsError> {
-    let deadline = tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
     let authority_generation = daemon_dfs_metadata_authority_generation_for_identity(
         cluster_paths,
         cluster_id,
         local_node_id,
         Some(runtime),
     )?;
-    warm_daemon_dfs_metadata_authority_before_deadline(authority_generation, deadline).await
+    warm_daemon_dfs_metadata_authority_before_deadline(authority_generation, None).await
 }
 
 /// The caller owns one projection budget across native reads, generation

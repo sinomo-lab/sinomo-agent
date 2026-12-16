@@ -46,6 +46,9 @@ mod handoff_acknowledgements;
 #[path = "tests/reconciliation_preflight_wait.rs"]
 mod reconciliation_preflight_wait;
 
+#[path = "tests/maintenance_preflight_wait.rs"]
+mod maintenance_preflight_wait;
+
 #[test]
 fn daemon_dfs_peer_transport_traits_share_one_adapter() {
     let root = temp_root("daemon-dfs-shared-peer-transport");
