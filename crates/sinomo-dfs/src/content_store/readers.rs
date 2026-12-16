@@ -93,6 +93,23 @@ impl BlobReader {
         self.size_bytes
     }
 
+    /// Consume only a complete, untouched blob. Inline readers already own
+    /// the verified payload. Loose files must return their full declared size.
+    pub(crate) fn into_bytes_if_fits(mut self, limit: u64) -> io::Result<Option<Vec<u8>>> {
+        if self.size_bytes > limit || self.remaining_bytes != self.size_bytes {
+            return Ok(None);
+        }
+        let Ok(size) = usize::try_from(self.size_bytes) else {
+            return Ok(None);
+        };
+        if let Some(BlobFile::Inline(cursor)) = self.file {
+            return Ok(Some(cursor.into_inner()));
+        }
+        let mut bytes = vec![0; size];
+        self.read_exact(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
     pub(super) fn retain_store(mut self, lease: InlineStoreLease) -> Self {
         self.store_lease = Some(lease);
         self
@@ -447,6 +464,39 @@ impl Read for ManifestExtentRangeReader {
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom};
+
+    #[test]
+    fn bounded_handoff_reuses_verified_bytes_and_rejects_partial_or_oversized_input() {
+        let bytes = b"payload".to_vec();
+        let original = bytes.as_ptr();
+        let full = BlobReader::inline(bytes, 0, usize::MAX)
+            .into_bytes_if_fits(7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full, b"payload");
+        assert_eq!(full.as_ptr(), original);
+        let inline = |offset, limit| BlobReader::inline(full.clone(), offset, limit);
+        assert!(inline(1, 7).into_bytes_if_fits(7).unwrap().is_none());
+        assert!(inline(0, 6).into_bytes_if_fits(7).unwrap().is_none());
+        assert!(inline(0, 7).into_bytes_if_fits(6).unwrap().is_none());
+        let mut used = inline(0, 7);
+        used.read_exact(&mut [0]).unwrap();
+        assert!(used.into_bytes_if_fits(7).unwrap().is_none());
+        assert_eq!(
+            BlobReader::empty().into_bytes_if_fits(0).unwrap(),
+            Some(Vec::new())
+        );
+        let root = sinomo_testdir::TestDir::new("bounded-blob-handoff");
+        let path = root.join("blob");
+        fs::write(&path, &full).unwrap();
+        let loose = |n| BlobReader::new(fs::File::open(&path).unwrap(), n);
+        assert_eq!(loose(7).into_bytes_if_fits(7).unwrap(), Some(full));
+        assert!(loose(8).into_bytes_if_fits(7).unwrap().is_none());
+        assert_eq!(
+            loose(8).into_bytes_if_fits(8).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
 
     #[test]
     fn full_loose_reader_preserves_bytes_bounds_and_empty_reads() {
